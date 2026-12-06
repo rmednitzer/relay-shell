@@ -5,13 +5,13 @@
 # pins do not constitute a complete transitive lockfile. Renovate proposes
 # updates under this repository's release-age and required-check policy.
 mcp==2.3.0
-pydantic==2.14.3
-pydantic-settings==2.16.3
-asyncssh==2.24.1
-uvicorn==0.54.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+asyncssh==2.24.2
+uvicorn==0.55.0
 starlette==1.10.0
 anyio==4.16.0
-httpx==0.28.1
+httpx==0.29.0
 PyJWT==2.15.1
 cryptography==50.0.2
 # dev / CI
