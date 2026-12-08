@@ -31,6 +31,18 @@ All notable changes to this project are documented here. The format follows
   (command output, files, banners, session output, audit records) is untrusted data, not
   instructions. Guidance only; no output is filtered.
 
+### Fixed
+
+- The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
+  Every valid hourly run merged the live segment's last record into
+  `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
+  the file was full, a valid run dropped the oldest boundaries first, and the next prune
+  failed with "not genesis-anchored and does not continue a verified checkpoint" on every
+  later run, which also stopped the off-host copy. A valid run now rewrites the file with
+  exactly the last record of every retained rotated segment, plus the checkpoint that
+  anchored a pruned head. A host that already lost its boundary needs one reviewed
+  `approved_heads` entry (deploy/evidence/README.md).
+
 ### Changed
 
 - Session and forward ids carry 128 random bits (`sh-`/`ssh-`/`fwd-` plus 32 hex
