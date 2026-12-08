@@ -135,9 +135,11 @@ The verifier writes:
 
 - `chain-verification.jsonl`: append-only verification history;
 - `latest-anchor.json`: atomic compact state for health and ingestion checks;
-- `retained-checkpoints.json`: boundary records (`seq`, `chain`, chain epoch) seen by
-  earlier valid runs, used to accept pruned history (written only after a valid run, shipped
-  off-host with the payload).
+- `retained-checkpoints.json`: boundary records (`seq`, `chain`, chain epoch) used to
+  accept pruned history: the last record of every retained rotated segment, plus, after a
+  prune, the checkpoint that anchored the oldest retained record. Each valid run rewrites
+  it with exactly that set (the live segment's tail is never a boundary); it is written
+  only after a valid run and shipped off-host with the payload.
 
 The sync wrapper fails before publishing anything when verification fails. It
 uses delayed replacements and publishes audit segments plus verification

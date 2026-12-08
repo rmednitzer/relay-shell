@@ -559,6 +559,66 @@ def test_verifier_does_not_checkpoint_an_invalid_run(tmp_path: Path) -> None:
     assert not (tmp_path / "retained-checkpoints.json").exists()
 
 
+def _saved_checkpoints(log_dir: Path) -> list[tuple[int, str]]:
+    saved = json.loads((log_dir / "retained-checkpoints.json").read_text(encoding="utf-8"))
+    return [(entry["seq"], entry["chain"]) for entry in saved["checkpoints"]]
+
+
+def test_verifier_checkpoints_rotated_boundaries_not_the_live_tail(tmp_path: Path) -> None:
+    # EVID-2: the live segment's last record moves every run and is never a boundary.
+    parts = _rotated_history(tmp_path, segments=4)
+    assert _run_verifier(tmp_path, retain=3)[0].returncode == 0
+    rotated_ends = [(part[-1]["seq"], part[-1]["chain"]) for part in parts[:-1]]
+    assert _saved_checkpoints(tmp_path) == rotated_ends
+
+    # More live records and more hourly runs add nothing to the checkpoint file.
+    tail = _chain(1, start_seq=parts[-1][-1]["seq"] + 1, prev=parts[-1][-1]["chain"])
+    _write_segment(tmp_path / "audit.jsonl", parts[-1] + tail)
+    for _ in range(3):
+        assert _run_verifier(tmp_path, retain=3)[0].returncode == 0
+    assert _saved_checkpoints(tmp_path) == rotated_ends
+
+
+def test_verifier_keeps_the_anchor_of_a_pruned_head_across_runs(tmp_path: Path) -> None:
+    # The checkpoint that anchors the pruned head is needed by every run until the
+    # next prune, even though its segment is gone.
+    parts = _rotated_history(tmp_path, segments=4)
+    assert _run_verifier(tmp_path, retain=3)[0].returncode == 0
+    (tmp_path / "audit.jsonl.4").unlink()
+    for _ in range(3):
+        result, evidence = _run_verifier(tmp_path, retain=3)
+        assert result.returncode == 0, result.stderr
+        assert evidence is not None and evidence["retention_pruned_head"] == "checkpoint"
+    saved = _saved_checkpoints(tmp_path)
+    assert saved[0] == (parts[0][-1]["seq"], parts[0][-1]["chain"])
+    assert saved[1:] == [(part[-1]["seq"], part[-1]["chain"]) for part in parts[1:-1]]
+
+
+def test_verifier_survives_a_checkpoint_file_full_of_live_tails(tmp_path: Path) -> None:
+    # EVID-2 regression: hourly runs used to merge the live tail into a list capped at
+    # MAX_CHECKPOINTS by insertion order. Once full, a valid run evicted the oldest
+    # boundaries, exactly the ones the next prune needs, and every later run failed.
+    _rotated_history(tmp_path, segments=5)
+    assert _run_verifier(tmp_path, retain=3)[0].returncode == 0
+    path = tmp_path / "retained-checkpoints.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["checkpoints"] += [
+        {"seq": 100_000 + n, "chain": f"{n:064x}", "epoch": None}
+        for n in range(_VERIFIER_MOD.MAX_CHECKPOINTS)
+    ]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert _run_verifier(tmp_path, retain=3)[0].returncode == 0  # rewrites the file
+
+    # Two consecutive prunes, each anchored by the boundary the previous run kept.
+    for oldest in ("audit.jsonl.5", "audit.jsonl.4"):
+        (tmp_path / oldest).unlink()
+        for _ in range(2):  # and the hourly runs in between
+            result, evidence = _run_verifier(tmp_path, retain=3)
+            assert result.returncode == 0, result.stderr
+            assert evidence is not None and evidence["retention_pruned_head"] == "checkpoint"
+    assert len(_saved_checkpoints(tmp_path)) == 4  # anchor + three rotated boundaries
+
+
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() != 0, reason="ledger must be root-owned")
 def test_verifier_accepts_a_root_approved_pruned_head(tmp_path: Path) -> None:
     # Bootstrap for hosts that crossed the retention window before checkpoints existed.

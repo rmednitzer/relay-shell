@@ -45,7 +45,8 @@ def _retain_segments() -> tuple[int, str | None]:
 
 
 RETAIN_SEGMENTS, RETAIN_ERROR = _retain_segments()
-# Keep every endpoint a full retention window can still need (plus the active segment).
+# Defensive bound on the checkpoint file: a full window needs one boundary per rotated
+# segment plus the anchor of a pruned head.
 MAX_CHECKPOINTS = max(512, 2 * RETAIN_SEGMENTS + 16)
 GENESIS = "0" * 64
 # The live, actively-appended segment. Rotated segments carry a numeric/date
@@ -203,19 +204,27 @@ def load_checkpoints() -> tuple[dict[tuple[int, str], str | None], str | None]:
         return {}, f"ignoring unreadable checkpoint file {CHECKPOINTS}: {exc}"
 
 
-def save_checkpoints(
-    existing: dict[tuple[int, str], str | None], fresh: list[dict[str, Any]]
-) -> None:
-    merged: dict[tuple[int, str], dict[str, Any]] = {
-        (seq, chain): {"seq": seq, "chain": chain, "epoch": epoch}
-        for (seq, chain), epoch in existing.items()
-    }
-    for entry in fresh:
-        merged[(entry["seq"], entry["chain"])] = entry
-    entries = list(merged.values())[-MAX_CHECKPOINTS:]
+def save_checkpoints(entries: list[dict[str, Any]]) -> None:
+    """Replace the checkpoint file with exactly the boundaries the next runs can need.
+
+    ``entries`` holds the last record of every retained ROTATED segment plus, after a
+    prune, the checkpoint that anchored this run. Nothing else is kept: the live
+    segment's tail moves every run and is never a rotation boundary, and boundaries
+    older than the retention window can no longer anchor anything. Merging every
+    run's tail into a count-capped list evicted the oldest boundaries first, which
+    are exactly the ones the next prune needs (EVID-2).
+    """
+    unique: dict[tuple[int, str], dict[str, Any]] = {}
+    for entry in entries:
+        unique[(entry["seq"], entry["chain"])] = entry
+    kept = list(unique.values())
+    if len(kept) > MAX_CHECKPOINTS:
+        # Defensive bound only; a full window is far below it. Keep the newest
+        # boundaries but never drop the anchor (always first in ``entries``).
+        kept = kept[:1] + kept[1:][-(MAX_CHECKPOINTS - 1) :]
     temporary = CHECKPOINTS.with_suffix(".tmp")
     temporary.write_text(
-        json.dumps({"version": 1, "checkpoints": entries}, indent=1) + "\n", encoding="utf-8"
+        json.dumps({"version": 1, "checkpoints": kept}, indent=1) + "\n", encoding="utf-8"
     )
     temporary.chmod(0o600)
     temporary.replace(CHECKPOINTS)
@@ -337,6 +346,9 @@ def main() -> int:
     latest_epoch: str | None = None
     rotated_count = sum(1 for segment in verified if segment["path"].name != ACTIVE_LOG)
     pruned_head: str | None = None
+    # The checkpoint that anchored a pruned head this run. It must survive the
+    # rewrite: every run until the next prune needs it again.
+    anchor_checkpoint: dict[str, Any] | None = None
     fresh_checkpoints: list[dict[str, Any]] = []
 
     for segment in verified:
@@ -361,6 +373,11 @@ def main() -> int:
                     # drops the count below it and fails here).
                     pruned_head = "checkpoint"
                     latest_epoch = checkpoints[before]
+                    anchor_checkpoint = {
+                        "seq": before[0],
+                        "chain": before[1],
+                        "epoch": checkpoints[before],
+                    }
                 else:
                     errors.append(
                         f"{path.name}: retained history is not genesis-anchored and does "
@@ -398,14 +415,17 @@ def main() -> int:
         )
         total += count
         previous_last = last
-        fresh_checkpoints.append(
-            {
-                "seq": last["seq"],
-                "chain": last["chain"],
-                "epoch": latest_epoch,
-                "ts": last.get("ts"),
-            }
-        )
+        if path.name != ACTIVE_LOG:
+            # Only a rotated segment's last record is a boundary a later prune can
+            # need; the live tail changes every run (EVID-2).
+            fresh_checkpoints.append(
+                {
+                    "seq": last["seq"],
+                    "chain": last["chain"],
+                    "epoch": latest_epoch,
+                    "ts": last.get("ts"),
+                }
+            )
 
     if not segments:
         errors.append("no chained audit records found")
@@ -416,7 +436,7 @@ def main() -> int:
         # record them would publish a valid anchor and then stall for good once logrotate
         # removes the genesis segment, so it must fail loudly now.
         try:
-            save_checkpoints(checkpoints, fresh_checkpoints)
+            save_checkpoints(([anchor_checkpoint] if anchor_checkpoint else []) + fresh_checkpoints)
         except OSError as exc:
             errors.append(f"could not write {CHECKPOINTS}: {exc}")
 
