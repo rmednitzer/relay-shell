@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -241,3 +243,33 @@ def test_missing_bootstrap_lock_refuses_before_account_changes(
     assert not target.exists()
     if not bootstrap_present:
         assert "bootstrap lock missing" in result.stderr
+
+
+_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+_DOC_NETS = tuple(
+    ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+)
+
+
+def test_shipped_texts_carry_no_deployment_addresses() -> None:
+    """Templates and docs use loopback or RFC 5737 documentation addresses only.
+
+    A real address in ``deploy/`` or ``docs/`` would publish one deployment's topology.
+    """
+    roots = [ROOT / "deploy", ROOT / "docs"]
+    files = [p for r in roots for p in r.rglob("*") if p.is_file()]
+    files += [ROOT / n for n in ("README.md", "SECURITY.md", "NOTICE", ".env.example")]
+    found = []
+    for path in files:
+        if "__pycache__" in path.parts or path.suffix in {".pyc", ".png", ".svg", ".ico"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for match in _IPV4.finditer(text):
+            try:
+                addr = ipaddress.ip_address(match.group())
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_unspecified or any(addr in n for n in _DOC_NETS):
+                continue
+            found.append(f"{path.relative_to(ROOT)}: {addr}")
+    assert found == []

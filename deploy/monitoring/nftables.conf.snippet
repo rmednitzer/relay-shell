@@ -1,4 +1,6 @@
 # Place inside table inet filter / chain input after invalid-state rejection.
-# Only the verified Talos-host egress used by the Axiom-cluster vmagent may
-# scrape the Relay exporter. The exporter separately binds only 100.97.186.72.
-iifname "tailscale0" ip saddr 100.122.61.42 tcp dport 9100 accept
+# Only the monitoring scraper may reach the node exporter. Replace "mgmt0" with
+# the private (management or overlay) interface the scrape arrives on, and
+# 192.0.2.20 with the scraper's source address. The exporter separately binds
+# only the relay's private address (see the exporter drop-in).
+iifname "mgmt0" ip saddr 192.0.2.20 tcp dport 9100 accept

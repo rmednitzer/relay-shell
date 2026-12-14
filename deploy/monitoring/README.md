@@ -6,18 +6,20 @@ This deployment adds host metrics without exposing the exporter publicly.
   operator-pinned version.
 - Copy the exporter hardening drop-in to
   /etc/systemd/system/prometheus-node-exporter.service.d/override.conf.
-  The checked-in deployment binds the verified Relay Tailscale address only.
+  It binds the relay's private address only; replace the placeholder
+  `192.0.2.10` with that address.
 - Create /var/lib/prometheus/node-exporter as relay-shell:prometheus mode 0750.
   The health collector writes one atomic, non-sensitive relay.prom file;
   node_exporter only reads it.
 - Install relay-health-metrics.py as /usr/local/libexec/relay-health-metrics,
   its service/timer under /etc/systemd/system, and a root-owned mode 0644
   /etc/relay-shell/relay-monitoring.env based on the example.
-- Restrict TCP/9100 in the host firewall to the monitoring scraper's verified
-  Tailscale source address. Binding to the Tailscale address remains mandatory
-  defense in depth.
-- Validate with systemd-analyze verify, ss -lntp, a local Tailscale-address
-  scrape, and a rejected connection to the public address.
+- Restrict TCP/9100 in the host firewall to the monitoring scraper's source
+  address on that private interface (nftables.conf.snippet; replace its
+  placeholder interface and `192.0.2.20`). Binding to the private address
+  remains mandatory defense in depth.
+- Validate with systemd-analyze verify, ss -lntp, a scrape of the private
+  address, and a rejected connection to the public address.
 
 The collector runs every minute and validates the Relay units (`relay_service_up` for
 `relay-shell.service`, `caddy.service` and `relay-audit-evidence.timer`), the canonical HTTP
@@ -40,7 +42,7 @@ Rollback: disable the health timer and exporter, restore the backed-up systemd
 and nftables files, reload systemd/nftables, and remove the distribution
 package only after confirming no other service depends on it.
 
-The exact persistent firewall line is tracked in nftables.conf.snippet. On this
-host it is installed inside the input chain in /etc/nftables.conf after invalid
-state rejection and before the final drop. Validate the complete file with
+The persistent firewall line is in nftables.conf.snippet. Install it inside the
+input chain in /etc/nftables.conf after invalid-state rejection and before the
+final drop. Validate the complete file with
 nft -c -f /etc/nftables.conf before changing the live ruleset.

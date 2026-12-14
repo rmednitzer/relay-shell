@@ -48,6 +48,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The monitoring templates (`deploy/monitoring/`) use documentation addresses
+  (`192.0.2.10` for the exporter bind, `192.0.2.20` for the scraper) and a placeholder
+  interface instead of one deployment's addresses; set your own before installing.
 - A tool call that did not do what was asked now sets the MCP `isError` flag on its
   result (ADR 0016): a policy refusal (deny list, mode or `RELAY_SHELL_MAX_INPUT`), a
   Tier-3 confirmation request, a contained `[ERROR: ...]` and a `[TIMEOUT after Ns]`.
