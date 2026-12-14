@@ -23,7 +23,9 @@ The collector validates the Relay services, canonical HTTP redirect, OAuth
 metadata, expected unauthenticated MCP rejection (HTTP 401 from the app, or 403 from the
 edge CIDR gate when the probing host's own address is not in
 `RELAY_SHELL_EDGE_CLIENT_CIDRS`; `relay_mcp_probe_http_status` says which), HSTS, verified TLS
-certificate expiry, and the latest retained audit-chain evidence anchor. It
+certificate expiry, the latest retained audit-chain evidence anchor, and the
+application's own readiness from `/readyz` on the relay host
+(`RELAY_MONITOR_READY_URL`, exported as `relay_app_ready`; ADR 0021). It
 never exports OAuth tokens, command data, certificate keys, or audit payloads.
 
 Rollback: disable the health timer and exporter, restore the backed-up systemd

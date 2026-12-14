@@ -28,6 +28,8 @@ import re
 import shlex
 import signal
 import socket
+import stat
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -212,6 +214,19 @@ def _confirm_op_key(policy_text: str, audit_args: dict[str, Any]) -> str:
         audit_args, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False
     )
     return f"{policy_text}\x00{canonical}"
+
+
+def _private_dir_usable(path: str) -> bool:
+    """True if ``path`` is a real directory, private to its owner, that this process can use."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and not st.st_mode & 0o077
+        and os.access(path, os.R_OK | os.W_OK | os.X_OK)
+    )
 
 
 def _binding_lines(binding: ContentBinding) -> str:
@@ -596,6 +611,19 @@ class Relay:
                     support.reason,
                 )
 
+    def readiness(self) -> dict[str, Any]:
+        """The ``/readyz`` checks (ADR 0021): booleans only, no paths or detail.
+
+        ``audit``: the sink is open and has not degraded (ADR 0006), so calls are
+        being recorded. ``auth_state`` (only with OAuth on): the token-store
+        directory is a private directory the relay can use, the same condition
+        the store itself fails closed on. Readiness reports; it never refuses a call.
+        """
+        checks: dict[str, bool] = {"audit": not self.audit.degraded}
+        if self.settings.transport == "http" and self.settings.auth_enabled:
+            checks["auth_state"] = _private_dir_usable(self.settings.auth_state_dir)
+        return {"ready": all(checks.values()), "checks": checks}
+
     def clamp_timeout(self, timeout: int) -> int:
         return clamp(timeout, 1, self.settings.max_timeout)
 
@@ -623,6 +651,7 @@ class Relay:
     ) -> str:
         """Admit, run and audit one call. ``extra_notices`` are tool-specific unsafe facts;
         ``json_notices`` puts the notices inside a JSON-object result instead of after it."""
+        started = time.monotonic()  # call duration for /metrics (ADR 0021)
         request_id, client_id = _ctx_ids(ctx)
         red = redact_args(audit_args)
         mode = self.settings.policy_mode
@@ -644,7 +673,13 @@ class Relay:
                 client_id=client_id,
                 denied=True,
             )
-            self.metrics.inc_tool_call(tool=tool, tier=int(tier), mode=mode, outcome="denied")
+            self.metrics.inc_tool_call(
+                duration=time.monotonic() - started,
+                tool=tool,
+                tier=int(tier),
+                mode=mode,
+                outcome="denied",
+            )
             mark_failed()
             return body
         decision = self.policy.check(tool, policy_text, min_tier)
@@ -661,7 +696,11 @@ class Relay:
                 denied=True,
             )
             self.metrics.inc_tool_call(
-                tool=tool, tier=int(decision.tier), mode=mode, outcome="denied"
+                duration=time.monotonic() - started,
+                tool=tool,
+                tier=int(decision.tier),
+                mode=mode,
+                outcome="denied",
             )
             mark_failed()
             return body
@@ -735,7 +774,11 @@ class Relay:
                     content=binding.audit_view(),
                 )
                 self.metrics.inc_tool_call(
-                    tool=tool, tier=int(decision.tier), mode=mode, outcome="confirm_required"
+                    duration=time.monotonic() - started,
+                    tool=tool,
+                    tier=int(decision.tier),
+                    mode=mode,
+                    outcome="confirm_required",
                 )
                 # Nothing ran: the caller has to act before the call can succeed.
                 mark_failed()
@@ -749,7 +792,7 @@ class Relay:
         lane = self.lane if tool in EXECUTION_LANE_TOOLS else None
         if lane is not None:
             try:
-                await lane.acquire(on_wait=self.metrics.inc_execution_queued)
+                waited = await lane.acquire(on_wait=self.metrics.inc_execution_queued)
             except LaneFull:
                 # Nothing ran. A confirmation token consumed above stays consumed
                 # (fails closed), as for a call cancelled while it waited.
@@ -765,7 +808,11 @@ class Relay:
                     action="queue_full",
                 )
                 self.metrics.inc_tool_call(
-                    tool=tool, tier=int(decision.tier), mode=mode, outcome="queue_full"
+                    duration=time.monotonic() - started,
+                    tool=tool,
+                    tier=int(decision.tier),
+                    mode=mode,
+                    outcome="queue_full",
                 )
                 mark_failed()
                 return body
@@ -783,9 +830,14 @@ class Relay:
                     action="cancelled_queued",
                 )
                 self.metrics.inc_tool_call(
-                    tool=tool, tier=int(decision.tier), mode=mode, outcome="cancelled_queued"
+                    duration=time.monotonic() - started,
+                    tool=tool,
+                    tier=int(decision.tier),
+                    mode=mode,
+                    outcome="cancelled_queued",
                 )
                 raise
+            self.metrics.observe_execution_wait(waited)
         try:
             if confirm_action and binding.refs:
                 # A confirmed call can wait in the lane: check the bound files again
@@ -812,7 +864,11 @@ class Relay:
                         content=current.audit_view(),
                     )
                     self.metrics.inc_tool_call(
-                        tool=tool, tier=int(decision.tier), mode=mode, outcome="denied"
+                        duration=time.monotonic() - started,
+                        tool=tool,
+                        tier=int(decision.tier),
+                        mode=mode,
+                        outcome="denied",
                     )
                     mark_failed()
                     return body
@@ -857,7 +913,11 @@ class Relay:
                     action="cancelled",
                 )
                 self.metrics.inc_tool_call(
-                    tool=tool, tier=int(decision.tier), mode=mode, outcome="cancelled"
+                    duration=time.monotonic() - started,
+                    tool=tool,
+                    tier=int(decision.tier),
+                    mode=mode,
+                    outcome="cancelled",
                 )
                 raise
             except RelayError as exc:
@@ -899,8 +959,16 @@ class Relay:
             action=confirm_action,
             content=binding.audit_view() if confirm_action else None,
         )
-        outcome = "error" if errored else "ok"
-        self.metrics.inc_tool_call(tool=tool, tier=int(decision.tier), mode=mode, outcome=outcome)
+        # A timeout or a contained failure counts as an error, matching the isError
+        # flag (ADR 0016, ADR 0021); a non-zero exit is the command's result: ok.
+        outcome = "error" if failed_call else "ok"
+        self.metrics.inc_tool_call(
+            duration=time.monotonic() - started,
+            tool=tool,
+            tier=int(decision.tier),
+            mode=mode,
+            outcome=outcome,
+        )
         if self.settings.unsafe_notices:
             # A message to the caller, appended after the audit record was written from
             # `final`: the record and the output hash do not change (ADR 0013).
@@ -2145,7 +2213,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             work=_work,
         )
 
-    # --- /metrics (HTTP transport only) -------------------------------------
+    # --- /metrics, /healthz, /readyz (HTTP transport only) -------------------
     #
     # MCPServer.custom_route bypasses the OAuth layer by design (upstream intends
     # it for health-check style endpoints). The audit log is the source of truth;
@@ -2153,7 +2221,18 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     # supported deployment.
     if cfg.transport == "http":
         from starlette.requests import Request
-        from starlette.responses import Response
+        from starlette.responses import JSONResponse, Response
+
+        # Liveness and readiness (ADR 0021). Unauthenticated like /metrics and
+        # behind the same edge gate; the bodies carry booleans only.
+        @mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+        async def _healthz(_request: Request) -> Response:
+            return JSONResponse({"status": "ok"})
+
+        @mcp.custom_route("/readyz", methods=["GET"], include_in_schema=False)
+        async def _readyz(_request: Request) -> Response:
+            state = app.readiness()
+            return JSONResponse(state, status_code=200 if state["ready"] else 503)
 
         @mcp.custom_route("/metrics", methods=["GET"], include_in_schema=False)
         async def _metrics(_request: Request) -> Response:

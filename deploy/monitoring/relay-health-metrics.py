@@ -248,6 +248,25 @@ def main() -> int:
         audit_sequence,
     )
 
+    # The application's own readiness (ADR 0021), read on the relay host itself:
+    # /readyz is not one of the edge's public OAuth paths.
+    app_ready = 0.0
+    ready_url = os.environ.get("RELAY_MONITOR_READY_URL", "http://127.0.0.1:8080/readyz").strip()
+    if not ready_url.startswith(("http://", "https://")):
+        errors.append("RELAY_MONITOR_READY_URL must be an http(s) URL")
+    else:
+        try:
+            code, _, body = request(ready_url)
+            document = json.loads(body)
+            app_ready = float(code == 200 and document.get("ready") is True)
+        except (OSError, ValueError, AttributeError) as exc:
+            errors.append(f"readiness: {exc}")
+    add(
+        "relay_app_ready",
+        "Whether the Relay application reports ready on /readyz (ADR 0021).",
+        app_ready,
+    )
+
     add(
         "relay_monitor_collection_errors",
         "Number of exceptions encountered during the latest Relay health collection.",

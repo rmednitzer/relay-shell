@@ -271,6 +271,9 @@ curl -sk -I "https://${RELAY_SHELL_EDGE_DOMAIN}/.well-known/oauth-protected-reso
 
 `scripts/healthcheck.sh` is the local liveness probe: a non-zero exit is
 alertable; any HTTP response (including 401/403/404) means the listener is up.
+`scripts/healthcheck.sh --ready` is the readiness probe: it requires `GET /readyz`
+to answer 200, so a degraded audit sink or an unusable OAuth state directory
+fails it (ADR 0021).
 
 ### 2.9 Audit-log hygiene
 
@@ -604,6 +607,7 @@ RELAY_SHELL_TRANSPORT=http RELAY_SHELL_AUDIT_PATH=/tmp/a.jsonl \
 SERVER_PID=$!
 sleep 1
 scripts/healthcheck.sh
+scripts/healthcheck.sh --ready   # 200 from /readyz: audit recording
 curl -s http://127.0.0.1:8080/.well-known/oauth-protected-resource \
   | jq .   # only meaningful if RELAY_SHELL_AUTH_ENABLED=true
 kill $SERVER_PID

@@ -788,8 +788,8 @@ annotated template. Operator-relevant ones not covered above:
   `RELAY_SHELL_TRANSPORT=http` on a non-loopback `RELAY_SHELL_HTTP_HOST` (anything
   other than `localhost` or a loopback address) unless `RELAY_SHELL_AUTH_ENABLED=true`
   or `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`. The override is for deployments where an
-  authenticating proxy is the only route to the port; `/metrics` is outside OAuth by
-  design, so it is exposed to whoever can reach the port.
+  authenticating proxy is the only route to the port; `/metrics`, `/healthz` and `/readyz`
+  are outside OAuth by design, so they are exposed to whoever can reach the port.
 - **SSH:** `RELAY_SHELL_SSH_CONFIG` (default `~/.ssh/config`) and `RELAY_SHELL_INVENTORY`
   (JSON inventory) say where hosts come from; `RELAY_SHELL_SSH_KNOWN_HOSTS` and
   `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS` set host-key verification (§7). The server
@@ -812,9 +812,25 @@ To check the effective bounds against the deployment posture, see [`runbook.md`]
 
 ## 9. Health
 
-`scripts/healthcheck.sh` checks the local HTTP port. For stdio, liveness is
-the supervising client's concern. `server_info` reports effective limits and
-whether the audit sink is degraded (a degraded audit sink is an alert).
+`scripts/healthcheck.sh` checks the local HTTP port: any HTTP answer means the
+listener is up (liveness). `scripts/healthcheck.sh --ready` instead requires
+`GET /readyz` to return 200. For stdio, liveness is the supervising client's
+concern. `server_info` reports effective limits and whether the audit sink is
+degraded (a degraded audit sink is an alert).
+
+The HTTP transport serves two unauthenticated probe routes
+([ADR 0021](adr/0021-readiness-and-call-latency.md)), behind the same edge CIDR
+gate as `/metrics`:
+
+| route      | answer |
+|------------|--------|
+| `/healthz` | `200 {"status":"ok"}` while the process serves HTTP. |
+| `/readyz`  | `200` or `503` with `{"ready": bool, "checks": {"audit": bool, "auth_state": bool}}`. `audit` is false when the audit sink is degraded; `auth_state` (present only with OAuth on) is false when the token-store directory is missing, not private (mode wider than 0700) or not usable by the service account. |
+
+Readiness reports and never refuses: a relay that answers 503 still runs calls
+(ADR 0013). Alert on it rather than restarting on it. The host health collector
+(`deploy/monitoring`) reads `/readyz` on the relay host and exports
+`relay_app_ready`.
 The end-to-end HTTP smoke (start the transport, hit
 `/.well-known/oauth-protected-resource`, stop it) is in
 [`runbook.md`](runbook.md) §4.6.
@@ -832,24 +848,30 @@ metrics are for dashboards only and reset on restart.
 | `relay_shell_seccomp_notify_events_total`    | counter | One per observed syscall when the §6b channel is on. Label: `syscall` (bounded set). |
 | `relay_shell_seccomp_notify_overflow_total`  | counter | One per tool call that hit `RELAY_SHELL_SECCOMP_NOTIFY_CAP`.         |
 | `relay_shell_execution_queued_total`         | counter | One per run-to-completion call that joined the execution-lane queue, counted on arrival whether it was later admitted or cancelled (ADR 0017). |
+| `relay_shell_tool_call_duration_seconds`     | histogram | Seconds from admission to result, including any slot wait. Labels: `tool`, `outcome`. Buckets 5 ms to 1 h (ADR 0021). |
+| `relay_shell_execution_wait_seconds`         | histogram | Seconds each run-to-completion call waited for an execution slot (0 when one was free). Buckets 10 ms to 5 min (ADR 0021). |
 | `relay_shell_active_sessions`                | gauge   | Live local + SSH PTY sessions.                                      |
 | `relay_shell_active_forwards`                | gauge   | Live SSH port forwards.                                             |
 | `relay_shell_audit_degraded`                 | gauge   | 1 if the audit sink is degraded, 0 otherwise. Should always be 0.   |
 | `relay_shell_execution_in_flight`            | gauge   | Run-to-completion calls holding an execution slot (at most `RELAY_SHELL_MAX_CONCURRENT_CALLS`). |
 | `relay_shell_execution_queued`               | gauge   | Run-to-completion calls waiting for a slot. Sustained non-zero means the limit is too low for the load. |
 
-`outcome` is one of `ok` (work returned), `denied` (policy refused),
-`error` (work raised), `cancelled` (the call was cancelled or the client disconnected),
+`outcome` is one of `ok` (work returned, a non-zero exit included), `denied` (policy refused),
+`error` (work raised, or the call timed out or failed with the `isError` flag; ADR 0016, ADR 0021),
+`cancelled` (the call was cancelled or the client disconnected),
 `cancelled_queued` (cancelled while it waited for an execution slot, so it never started;
 ADR 0017), `queue_full` (refused because `RELAY_SHELL_MAX_QUEUED_CALLS` calls already
 waited, so it never started; ADR 0017), or `confirm_required` (a Tier-3 call returned a
 confirmation token instead of running; only emitted when the Tier-3
 confirmation broker is on, §8a). Combine `mode + tier + outcome` for the
 classic "denied tier-3 calls per minute" panel, or alert on a rising
-`confirm_required` rate to see irreversible operations being challenged.
+`confirm_required` rate to see irreversible operations being challenged. Use
+`histogram_quantile` over `relay_shell_tool_call_duration_seconds_bucket` for
+per-tool latency, and over `relay_shell_execution_wait_seconds_bucket` to see
+whether `RELAY_SHELL_MAX_CONCURRENT_CALLS` is too low for the load.
 
-The stdio transport does not expose `/metrics`; the route is gated on
-`RELAY_SHELL_TRANSPORT=http`.
+The stdio transport does not expose `/metrics`, `/healthz` or `/readyz`; the routes
+are gated on `RELAY_SHELL_TRANSPORT=http`.
 
 ## 10. Drift detection
 

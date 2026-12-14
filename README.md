@@ -63,7 +63,8 @@ The server also exposes three read-only MCP resources (`relay-shell://inventory`
 `relay-shell://inventory/{host}`, `relay-shell://ssh-config`) and one prompt,
 `operating_guide`, with guidance on which tool to use when; resource reads and prompt fetches
 are audited too. Full reference: [`docs/tools.md`](docs/tools.md). Over HTTP, `GET /metrics`
-serves Prometheus counters and gauges ([`docs/deployment.md`](docs/deployment.md) §9a).
+serves Prometheus counters, gauges and call-latency histograms, and `GET /healthz` / `GET /readyz`
+answer liveness and readiness ([`docs/deployment.md`](docs/deployment.md) §9).
 
 ## Quickstart
 

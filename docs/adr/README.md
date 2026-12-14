@@ -40,6 +40,7 @@ top. Status values:
 | [0018](0018-failure-output-and-unknown-outcomes.md) | Failed calls keep the end of their output; lost SSH outcomes are named | Accepted | 2026-12-14 | A failed call or non-zero exit keeps a bounded tail of its output (head + tail marker), a timeout returns what was printed, the executors keep a rolling tail while capturing, and an SSH connection lost after the command was requested is reported as `OutcomeUnknownError` instead of a plain error or `UNREACHABLE`. Success output is unchanged. |
 | [0019](0019-shared-audit-chain.md) | Several relay processes can share one chained audit log | Accepted | 2026-12-14 | With `RELAY_SHELL_AUDIT_CHAIN=true`, chained writers serialize on an advisory `flock` of `.<log name>.lock` and continue from the log's tail when another process appended, so the processes stdio clients start no longer fork the chain. Unchained logs are unchanged; `server_info.audit.chain_lock` reports the lock. |
 | [0020](0020-confirmation-content-binding.md) | Tier-3 confirmations bind the local files a command runs or reads | Accepted | 2026-12-14 | Under the opt-in broker, the scripts, `source` files, programs run by path and `dd if=` inputs a Tier-3 command names are hashed into the token's operation key, listed in the plan and the signed challenge (unbound references with the reason), re-checked before the call runs (`confirm_stale` on change) and recorded in a `content` audit field. Broker off: unchanged. |
+| [0021](0021-readiness-and-call-latency.md) | Readiness endpoint and call-latency metrics | Accepted | 2026-12-14 | HTTP `GET /healthz` (liveness) and `GET /readyz` (200/503; audit not degraded, OAuth state directory usable; booleans only, never refuses calls), `healthcheck.sh --ready`, `relay_app_ready` in the host collector, call-duration and execution-wait histograms, and timeouts counted as `outcome="error"`. |
 
 ## When to write an ADR
 
@@ -57,7 +58,7 @@ recipes per case.
 
 ## How to write one
 
-1. Number sequentially. Next free number is **0021**.
+1. Number sequentially. Next free number is **0022**.
 2. Filename pattern: `NNNN-short-slug.md`.
 3. Required header:
 

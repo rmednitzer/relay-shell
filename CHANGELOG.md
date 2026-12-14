@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Readiness endpoint and call-latency metrics (ADR 0021). The HTTP transport serves
+  `GET /healthz` (liveness) and `GET /readyz` (200 or 503 with boolean checks: the audit
+  sink is not degraded and, with OAuth on, the token-store directory is usable). Readiness
+  never refuses a call. `scripts/healthcheck.sh --ready` probes it, and the host health
+  collector exports it as `relay_app_ready` (`RELAY_MONITOR_READY_URL`). `/metrics` gains
+  `relay_shell_tool_call_duration_seconds{tool,outcome}` and
+  `relay_shell_execution_wait_seconds` histograms.
 - Tier-3 confirmations bind the local files a command runs or reads (ADR 0020). Under
   `RELAY_SHELL_CONFIRM_TIER3`, the script of an interpreter, the file of `source`/`.`, a
   program run by path and the `if=` input of `dd` are hashed into the token's operation key,
@@ -28,8 +35,6 @@ All notable changes to this project are documented here. The format follows
   could not prevent. Verification uses asyncssh's SSHSIG support. The arm record adds
   `approver` and `signature_sha256`, and `server_info.confirm` adds `approval` and
   `signers`. The default (`client`) is unchanged.
-
-### Added
 
 - Every tool advertises MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`) so clients can auto-allow read-only diagnostics and
@@ -63,6 +68,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A timed-out or otherwise failed call (one returned with the `isError` flag) now counts as
+  `outcome="error"` on `relay_shell_tool_calls_total`, not `ok` (ADR 0021). A non-zero exit
+  still counts as `ok`.
 - A tool call that did not do what was asked now sets the MCP `isError` flag on its
   result (ADR 0016): a policy refusal (deny list, mode or `RELAY_SHELL_MAX_INPUT`), a
   Tier-3 confirmation request, a contained `[ERROR: ...]` and a `[TIMEOUT after Ns]`.

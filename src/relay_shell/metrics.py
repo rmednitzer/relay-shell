@@ -2,9 +2,9 @@
 
 The audit log is the source of truth for what happened (one JSONL record per
 tool call, output-hashed). Metrics are *only* for dashboards: low-cardinality
-counters for tool-call volume by tool / tier / mode / outcome, plus liveness
-gauges (active sessions, active forwards, audit-degraded, execution-lane
-occupancy). They live
+counters for tool-call volume by tool / tier / mode / outcome, histograms of
+call duration and execution-slot wait (ADR 0021), plus liveness gauges (active
+sessions, active forwards, audit-degraded, execution-lane occupancy). They live
 in process memory, reset on restart, and are exposed at ``GET /metrics`` on
 the HTTP transport only.
 
@@ -30,6 +30,27 @@ AUDIT_DEGRADED = "relay_shell_audit_degraded"
 EXECUTION_QUEUED_TOTAL = "relay_shell_execution_queued_total"
 EXECUTION_IN_FLIGHT = "relay_shell_execution_in_flight"
 EXECUTION_QUEUED = "relay_shell_execution_queued"
+TOOL_CALL_DURATION_SECONDS = "relay_shell_tool_call_duration_seconds"
+EXECUTION_WAIT_SECONDS = "relay_shell_execution_wait_seconds"
+
+# Fixed histogram buckets (upper bounds in seconds; +Inf is implicit). A call
+# runs from milliseconds (a read) to the one-shot timeout ceiling; a wait for an
+# execution slot is usually zero and long only under load (ADR 0017).
+DURATION_BUCKETS: tuple[float, ...] = (
+    0.005,
+    0.025,
+    0.1,
+    0.25,
+    1.0,
+    2.5,
+    10.0,
+    30.0,
+    60.0,
+    300.0,
+    900.0,
+    3600.0,
+)
+WAIT_BUCKETS: tuple[float, ...] = (0.01, 0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 300.0)
 
 # One row per metric, in exposition order (counters first). The lookups below
 # derive from this table.
@@ -54,6 +75,16 @@ _METRICS: tuple[tuple[str, str, str], ...] = (
         "counter",
         "Total run-to-completion calls that joined the execution-lane queue.",
     ),
+    (
+        TOOL_CALL_DURATION_SECONDS,
+        "histogram",
+        "Seconds from admission to result of a tool call, labelled by tool/outcome.",
+    ),
+    (
+        EXECUTION_WAIT_SECONDS,
+        "histogram",
+        "Seconds a run-to-completion call waited for an execution slot.",
+    ),
     (ACTIVE_SESSIONS, "gauge", "Current count of live local/SSH PTY sessions."),
     (ACTIVE_FORWARDS, "gauge", "Current count of live SSH port forwards."),
     (AUDIT_DEGRADED, "gauge", "1 if the audit sink is degraded; 0 otherwise."),
@@ -64,6 +95,11 @@ _HELP: dict[str, str] = {name: text for name, _kind, text in _METRICS}
 _TYPES: dict[str, str] = {name: kind for name, kind, _text in _METRICS}
 _COUNTER_ORDER: tuple[str, ...] = tuple(n for n, kind, _t in _METRICS if kind == "counter")
 _GAUGE_ORDER: tuple[str, ...] = tuple(n for n, kind, _t in _METRICS if kind == "gauge")
+_HISTOGRAM_ORDER: tuple[str, ...] = tuple(n for n, kind, _t in _METRICS if kind == "histogram")
+_BUCKETS: dict[str, tuple[float, ...]] = {
+    TOOL_CALL_DURATION_SECONDS: DURATION_BUCKETS,
+    EXECUTION_WAIT_SECONDS: WAIT_BUCKETS,
+}
 
 _LabelKey = tuple[tuple[str, str], ...]
 
@@ -92,11 +128,16 @@ class Metrics:
         self._lock = Lock()
         self._counters: dict[str, dict[_LabelKey, int]] = defaultdict(lambda: defaultdict(int))
         self._gauge_providers: dict[str, Callable[[], float]] = {}
+        # {metric: {labels: [per-bucket counts..., +Inf count]}} and the sums.
+        self._hist_counts: dict[str, dict[_LabelKey, list[int]]] = defaultdict(dict)
+        self._hist_sums: dict[str, dict[_LabelKey, float]] = defaultdict(lambda: defaultdict(float))
 
     # --- writers -----------------------------------------------------------
 
-    def inc_tool_call(self, *, tool: str, tier: int, mode: str, outcome: str) -> None:
-        """Bump the per-tool counter.
+    def inc_tool_call(
+        self, *, tool: str, tier: int, mode: str, outcome: str, duration: float | None = None
+    ) -> None:
+        """Bump the per-tool counter, and observe ``duration`` (seconds) when given.
 
         ``outcome`` is one of ``ok|denied|error|confirm_required|cancelled|
         cancelled_queued|queue_full`` - a fixed, bounded label set
@@ -106,6 +147,8 @@ class Metrics:
         execution slot, so it never started; ``queue_full`` one refused because
         the lane's queue was full, so it never started either, ADR 0017), never a
         user-controlled string, so the counter's label cardinality stays bounded.
+        The duration histogram carries only ``tool`` and ``outcome`` (ADR 0021),
+        so its series count stays a small multiple of the tool count.
         """
         labels: _LabelKey = (
             ("mode", mode),
@@ -115,6 +158,24 @@ class Metrics:
         )
         with self._lock:
             self._counters[TOOL_CALLS_TOTAL][labels] += 1
+            if duration is not None:
+                self._observe(
+                    TOOL_CALL_DURATION_SECONDS, (("outcome", outcome), ("tool", tool)), duration
+                )
+
+    def observe_execution_wait(self, seconds: float) -> None:
+        """Record one execution-slot wait in seconds (0.0 when a slot was free; ADR 0021)."""
+        with self._lock:
+            self._observe(EXECUTION_WAIT_SECONDS, (), seconds)
+
+    def _observe(self, name: str, labels: _LabelKey, value: float) -> None:
+        # Caller holds the lock. Counts are per bucket here; render() accumulates.
+        value = max(0.0, float(value))
+        buckets = _BUCKETS[name]
+        counts = self._hist_counts[name].setdefault(labels, [0] * (len(buckets) + 1))
+        index = next((i for i, bound in enumerate(buckets) if value <= bound), len(buckets))
+        counts[index] += 1
+        self._hist_sums[name][labels] += value
 
     def inc_seccomp_event(self, *, syscall: str) -> None:
         """Bump the per-syscall seccomp-notify counter. ``syscall`` is from the
@@ -146,6 +207,17 @@ class Metrics:
         with self._lock:
             return {name: dict(values) for name, values in self._counters.items()}
 
+    def snapshot_histograms(self) -> dict[str, dict[_LabelKey, tuple[list[int], float]]]:
+        """``{metric: {labels: (per-bucket counts incl. +Inf, sum)}}``, a copy."""
+        with self._lock:
+            return {
+                name: {
+                    labels: (list(counts), self._hist_sums[name][labels])
+                    for labels, counts in rows.items()
+                }
+                for name, rows in self._hist_counts.items()
+            }
+
     def render(self) -> str:
         """Return the Prometheus text exposition (UTF-8, trailing newline)."""
         lines: list[str] = []
@@ -158,6 +230,23 @@ class Metrics:
             for label_tuple, value in sorted(counters.get(name, {}).items()):
                 labels = dict(label_tuple)
                 lines.append(f"{name}{_format_labels(labels)} {value}")
+
+        # Histogram block(s): cumulative `_bucket{le=...}` series, then `_sum` and
+        # `_count`, per label set.
+        histograms = self.snapshot_histograms()
+        for name in _HISTOGRAM_ORDER:
+            lines.append(f"# HELP {name} {_HELP[name]}")
+            lines.append(f"# TYPE {name} {_TYPES[name]}")
+            bounds = [*(repr(b) for b in _BUCKETS[name]), "+Inf"]
+            for label_tuple, (counts, total) in sorted(histograms.get(name, {}).items()):
+                labels = dict(label_tuple)
+                running = 0
+                for bound, count in zip(bounds, counts, strict=True):
+                    running += count
+                    bucket_labels = _format_labels({**labels, "le": bound})
+                    lines.append(f"{name}_bucket{bucket_labels} {running}")
+                lines.append(f"{name}_sum{_format_labels(labels)} {total!r}")
+                lines.append(f"{name}_count{_format_labels(labels)} {running}")
 
         # Gauge block(s). Each metric appears even if no provider is
         # registered so dashboards see the metric exists (samples omitted).

@@ -14,19 +14,32 @@ settings no command is refused for what it does. What it adds is a record and a 
 
 - **Per-call audit:** one JSON line with the redacted arguments, the output's SHA-256
   and length (never its body), the exit code, the client and the assessed tier; an optional
-  hash chain makes the log tamper-evident.
+  hash chain makes the log tamper-evident, and several relay processes can share one chained
+  log ([ADR 0019](adr/0019-shared-audit-chain.md)).
 - **Risk notices:** an admitted Tier 2 (changes state) or Tier 3 (irreversible)
   call, or an SSH call with host-key checking off, ends with a `[NOTICE ...]` line, and
   `server_info.warnings` lists the permissive settings in effect. The tier comes from a regex
   heuristic: a call without a notice is not thereby safe.
 - **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3
-  confirmation step are available and all off by default.
+  confirmation step are available and all off by default. The confirmation can require the
+  operator's SSH signature ([ADR 0015](adr/0015-signed-operator-approval.md)), and it binds
+  the local scripts and input files the command names, so a file changed after approval
+  needs a new one ([ADR 0020](adr/0020-confirmation-content-binding.md)).
+- **Clear failures:** a timed-out or failed call is returned with the MCP `isError` flag
+  ([ADR 0016](adr/0016-protocol-error-flag.md)); a failed command's output keeps its last lines,
+  where the cause usually is, and an SSH connection lost mid-command is reported as an
+  unknown outcome rather than a failure ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
 - **Resource bounds:** configured input/output caps, session/forward limits,
   a cap on concurrently running one-shot calls (further calls wait, up to a bounded
   queue past which a call is refused without running) and
   one-shot command timeouts. Persistent sessions have no maximum lifetime; SFTP
   transfers default to no per-call deadline. The SSH cache cap can be exceeded
-  temporarily when every connection is in use. See the [resource model](architecture.md#concurrency-and-resource-model).
+  temporarily when every connection is in use. See the [resource model](architecture.md#concurrency-and-resource-model)
+  and [ADR 0017](adr/0017-bounded-execution-lane.md).
+- **Observability:** over HTTP, `/metrics` serves Prometheus counters, gauges and
+  call-latency histograms, and `/healthz` / `/readyz` answer liveness and readiness; a relay
+  whose audit sink degraded answers 503 on `/readyz` but keeps running calls
+  ([ADR 0021](adr/0021-readiness-and-call-latency.md)).
 
 A crash can leave execution without a completion record; opt-in write-ahead
 `RELAY_SHELL_AUDIT_INTENT` records the intent first. Runtime audit-sink failures
@@ -40,14 +53,14 @@ the project overview and install steps see the
 [README](https://github.com/rmednitzer/relay-shell#readme); for the threat model
 and supported versions see
 [`SECURITY.md`](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md); for
-what changed in each release see the
+what changed in each release, and what is merged but not yet released, see the
 [`CHANGELOG`](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md).
 
 ## Guides
 
 - [Architecture](architecture.md): the request lifecycle, the module map, and the trust boundary.
 - [Tool reference](tools.md): every MCP tool, resource, and prompt, with tiers and tests.
-- [Deployment](deployment.md): service account, network edge (Caddy + ACME), OAuth, and audit shipping.
+- [Deployment](deployment.md): service account, network edge (Caddy + ACME), OAuth, audit shipping, health probes and metrics.
 - [Authentication](auth.md): the OAuth 2.1 lifecycle. OAuth is opt-in (off by default); once on, new clients need operator approval by default, and unauthenticated HTTP is refused off loopback.
 - [Audit shipping](audit-shipper.md): Vector, Fluent Bit, and `systemd-journal-remote` recipes.
 - [Release trust](release-trust.md): how release tags are verified, the signing evidence per release, and what a signature does and does not establish.
@@ -55,13 +68,16 @@ what changed in each release see the
 
 ## Architecture Decision Records
 
-The [ADR index](adr/README.md) records every decision with its status and date, among them
-the no-sandbox full-access posture (0002), tiered authority (0003), edge-TLS
-automation (0004), the seccomp-notify audit channel (0006), the audit hash
-chain (0007), the Tier-3 confirmation broker (0009), Windows targets over
-OpenSSH + PowerShell (0011), cancel-safe session teardown (0012) and the open-by-default
-posture with unsafe-operation notices (0013), and
-[fresh-process syscall auditing and installer recovery qualification](adr/0014-seccomp-launch-and-install-recovery.md) (0014).
+The [ADR index](adr/README.md) records every decision with its status and date. The ones
+that shape how the server behaves:
+
+| Area | Decisions |
+|------|-----------|
+| Posture | [no sandbox, full access](adr/0002-no-sandbox-full-access.md) (0002), [tiered authority](adr/0003-tiered-authority.md) (0003), [open by default with unsafe-operation notices](adr/0013-open-by-default-with-unsafe-notices.md) (0013) |
+| Audit | [seccomp-notify syscall channel](adr/0006-seccomp-notify-audit-channel.md) (0006), [hash chain](adr/0007-audit-hash-chain.md) (0007), [fresh-process syscall auditing](adr/0014-seccomp-launch-and-install-recovery.md) (0014), [shared chain across processes](adr/0019-shared-audit-chain.md) (0019) |
+| Tier-3 confirmation | [confirmation broker](adr/0009-tier3-confirmation-broker.md) (0009), [signed operator approval](adr/0015-signed-operator-approval.md) (0015), [content binding](adr/0020-confirmation-content-binding.md) (0020) |
+| Results and execution | [cancel-safe session teardown](adr/0012-cancel-safe-session-teardown.md) (0012), [`isError` flag](adr/0016-protocol-error-flag.md) (0016), [execution lane](adr/0017-bounded-execution-lane.md) (0017), [failure output and unknown outcomes](adr/0018-failure-output-and-unknown-outcomes.md) (0018) |
+| Operations | [edge TLS automation](adr/0004-edge-tls-automation.md) (0004), [Windows targets over OpenSSH + PowerShell](adr/0011-windows-openssh-powershell.md) (0011), [readiness and call latency](adr/0021-readiness-and-call-latency.md) (0021) |
 
 ---
 

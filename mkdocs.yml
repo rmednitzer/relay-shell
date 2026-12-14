@@ -108,3 +108,4 @@ nav:
       - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md
       - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md
       - 0020 · Confirmation content binding: adr/0020-confirmation-content-binding.md
+      - 0021 · Readiness and call latency: adr/0021-readiness-and-call-latency.md
