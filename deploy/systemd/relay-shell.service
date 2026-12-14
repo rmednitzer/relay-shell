@@ -11,7 +11,9 @@ Type=simple
 User=relay-shell
 Group=relay-shell
 WorkingDirectory=/var/lib/relay-shell
-# Configuration is environment-driven; keep secrets out of the unit.
+# Configuration is environment-driven; keep secrets out of the unit. Values in the
+# EnvironmentFile override the Environment= lines below, which pin the HTTP transport
+# on loopback behind the edge (docs/deployment.md section 4).
 EnvironmentFile=-/etc/relay-shell/relay-shell.env
 Environment=RELAY_SHELL_TRANSPORT=http
 Environment=RELAY_SHELL_HTTP_HOST=127.0.0.1

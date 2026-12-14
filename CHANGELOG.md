@@ -36,7 +36,6 @@ All notable changes to this project are documented here. The format follows
   could not prevent. Verification uses asyncssh's SSHSIG support. The arm record adds
   `approver` and `signature_sha256`, and `server_info.confirm` adds `approval` and
   `signers`. The default (`client`) is unchanged.
-
 - Every tool advertises MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`) so clients can auto-allow read-only diagnostics and
   prompt for the rest. `readOnlyHint` is derived from the policy's Tier-0 set;
@@ -47,38 +46,18 @@ All notable changes to this project are documented here. The format follows
   (command output, files, banners, session output, audit records) is untrusted data, not
   instructions. Guidance only; no output is filtered.
 
-### Fixed
-
-- With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log
-  (every stdio client starts its own) no longer fork the hash chain (ADR 0019). Chained
-  writers serialize on an advisory `flock` of `.<log name>.lock` beside the log (mode 0600,
-  outside the `audit.jsonl*` set the evidence tools read) and continue from the log's tail
-  when another process appended. A record that failed to write is never covered over: the
-  writer's next record keeps its own anchor, so `--verify-audit` reports the break where it
-  went missing. `server_info.audit.chain_lock` reports whether the lock is held; if it cannot
-  be opened the logger behaves as before. Unchained logs are unchanged.
-- The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
-  Every valid hourly run merged the live segment's last record into
-  `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
-  the file was full, a valid run dropped the oldest boundaries first, and the next prune
-  failed with "not genesis-anchored and does not continue a verified checkpoint" on every
-  later run, which also stopped the off-host copy. A valid run now rewrites the file with
-  exactly the last record of every retained rotated segment, plus the checkpoint that
-  anchored a pruned head. A host that already lost its boundary needs one reviewed
-  `approved_heads` entry (deploy/evidence/README.md).
-
 ### Changed
 
-- A timed-out or otherwise failed call (one returned with the `isError` flag) now counts as
-  `outcome="error"` on `relay_shell_tool_calls_total`, not `ok` (ADR 0021). A non-zero exit
-  still counts as `ok`.
 - A tool call that did not do what was asked now sets the MCP `isError` flag on its
   result (ADR 0016): a policy refusal (deny list, mode or `RELAY_SHELL_MAX_INPUT`), a
   Tier-3 confirmation request, a contained `[ERROR: ...]` and a `[TIMEOUT after Ns]`.
-  The result text and structured content are byte-for-byte unchanged, as are the audit
-  record and metrics. A completed call never sets it, whatever the command's exit
-  status, and the output a `session_recv` passes through is never read as a failure
-  string. The flag does not mean "no effect": verify state before retrying a mutation.
+  The result text, structured content and audit record are byte-for-byte unchanged. A
+  completed call never sets it, whatever the command's exit status, and the output a
+  `session_recv` passes through is never read as a failure string. The flag does not mean
+  "no effect": verify state before retrying a mutation.
+- A timed-out or otherwise failed call (one returned with the `isError` flag) now counts as
+  `outcome="error"` on `relay_shell_tool_calls_total`, not `ok` (ADR 0021). A non-zero exit
+  still counts as `ok`.
 - At most `RELAY_SHELL_MAX_CONCURRENT_CALLS` (new, default 32, range 1..1024)
   run-to-completion calls run at once (ADR 0017): `shell_exec`, `shell_script`, `ssh_exec`,
   `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload` and `ssh_download`. Further calls
@@ -87,13 +66,13 @@ All notable changes to this project are documented here. The format follows
   is refused without running (`[REFUSED - not started: ...]`, audited
   `action: "queue_full"`, `outcome="queue_full"`), because a waiter holds its arguments.
   Before, nothing bounded how many such calls (each buffering up to
-  `RELAY_SHELL_MAX_OUTPUT_HARD`) ran in parallel. Session, listing, diagnostic and
-  confirmation tools never wait. A call cancelled while waiting is audited once with
-  `action: "cancelled_queued"` and counted with `outcome="cancelled_queued"`; it never ran.
-  `server_info` adds `limits.max_concurrent_calls`, `limits.max_queued_calls` and
-  `execution`; `/metrics` adds `relay_shell_execution_in_flight`,
-  `relay_shell_execution_queued` and `relay_shell_execution_queued_total` (counted as a call
-  joins the queue).
+  `RELAY_SHELL_MAX_OUTPUT_HARD`) ran in parallel. Session, spawn, forward, listing,
+  `server_info`, `audit_tail` and `operation_confirm` calls never wait. A call cancelled
+  while waiting is audited once with `action: "cancelled_queued"` and counted with
+  `outcome="cancelled_queued"`; it never ran. `server_info` adds
+  `limits.max_concurrent_calls`, `limits.max_queued_calls` and `execution`; `/metrics` adds
+  `relay_shell_execution_in_flight`, `relay_shell_execution_queued` and
+  `relay_shell_execution_queued_total` (counted as a call joins the queue).
 - A failed call or a command that exits non-zero keeps the end of its output as well as
   the start (ADR 0018): the truncation marker becomes `[TRUNCATED - N bytes total, H head +
   T tail shown]`, three quarters head and one quarter tail. Successful output is unchanged.
@@ -111,6 +90,28 @@ All notable changes to this project are documented here. The format follows
   characters) instead of 48. Defence in depth: every approved client can already list
   them, so this is not a fix for a reachable guessing attack. Clients that parsed the old
   12-character form need no change beyond accepting the longer id.
+
+### Fixed
+
+- With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
+  "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
+- With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log
+  (every stdio client starts its own) no longer fork the hash chain (ADR 0019). Chained
+  writers serialize on an advisory `flock` of `.<log name>.lock` beside the log (mode 0600,
+  outside the `audit.jsonl*` set the evidence tools read) and continue from the log's tail
+  when another process appended. A record that failed to write is never covered over: the
+  writer's next record keeps its own anchor, so `--verify-audit` reports the break where it
+  went missing. `server_info.audit.chain_lock` reports whether the lock is held; if it cannot
+  be opened the logger behaves as before. Unchained logs are unchanged.
+- The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
+  Every valid hourly run merged the live segment's last record into
+  `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
+  the file was full, a valid run dropped the oldest boundaries first, and the next prune
+  failed with "not genesis-anchored and does not continue a verified checkpoint" on every
+  later run, which also stopped the off-host copy. A valid run now rewrites the file with
+  exactly the last record of every retained rotated segment, plus the checkpoint that
+  anchored a pruned head. A host that already lost its boundary needs one reviewed
+  `approved_heads` entry (deploy/evidence/README.md).
 
 ## [0.5.3] - 2026-11-12
 

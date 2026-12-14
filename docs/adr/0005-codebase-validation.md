@@ -2,6 +2,11 @@
 
 - Status: Accepted
 - Date: 2026-05-24
+- Note (2026-12-14): since the `mcp` v2 migration (ADR 0001, 2026-08-12) the step-3
+  targets are `mcp.server.mcpserver.MCPServer` and its `Context`; `host`, `port`,
+  `stateless_http` and `json_response` are `run()` keyword arguments
+  (`http_transport_kwargs()` in `server.py`), not constructor arguments. The
+  `mcp.server.auth.provider` and `mcp.shared.auth` targets are unchanged.
 
 ## Context
 
@@ -293,7 +298,8 @@ boundary and ADR 0003 tier semantics are unchanged.
 - Each subsequent ADR landing should record its own validation outcome in the
   same format (terse findings table, severity, resolution), so the audit trail
   of *decisions* and of *executions* stay symmetrical.
-- The next free ADR number is **0006**.
+- The next free ADR number was then **0006** (2026-05-24). The live marker is in
+  `docs/adr/README.md`.
 
 ## Rejected alternatives
 

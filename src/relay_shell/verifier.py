@@ -1,9 +1,9 @@
 """Drift detection between shipped deploy templates and what's on disk.
 
-The ``relay-shell verify-deploy`` CLI subcommand compares each template under
-``deploy/`` against the file the installer is expected to have laid down (e.g.
+``relay-shell --verify-deploy`` compares each template under ``deploy/``
+against the file the installer is expected to have laid down (e.g.
 ``/etc/systemd/system/relay-shell.service``), to confirm nobody hand-edited it
-and that a package upgrade replaced it.
+and that an upgrade replaced it.
 
 The comparison is byte-for-byte after stripping a single optional *leader
 line* that the installer prepends (the Caddyfile marker

@@ -1,4 +1,8 @@
-"""Entrypoint: ``relay_shell`` / ``python -m relay_shell``.
+"""Entrypoint: ``relay-shell`` / ``python -m relay_shell``.
+
+Without flags it serves MCP on the configured transport. The flags run one
+operator task and exit: ``--check-config``, ``--verify-deploy``,
+``--verify-audit`` and ``--auth-list`` / ``--auth-approve`` / ``--auth-reject``.
 
 Transport and all behaviour come from ``RELAY_SHELL_*`` environment variables (see
 ``.env.example``). Logging goes to **stderr** only: the stdio transport owns
@@ -54,7 +58,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay-shell",
         description=(
-            "MCP server for governed shell and SSH operations. Behaviour is "
+            "MCP server for audited shell and SSH operations. Without flags it "
+            "serves MCP on RELAY_SHELL_TRANSPORT (stdio by default). Behaviour is "
             "configured via RELAY_SHELL_* environment variables; see "
             ".env.example for the full surface."
         ),
@@ -108,7 +113,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "Verify the tamper-evident hash chain of an audit jsonl file "
             "(RELAY_SHELL_AUDIT_CHAIN=true). Fail-closed: exits 0 only when "
             "the file exists, carries a chained record, verifies clean, and is "
-            "anchored to genesis. Exits 2 otherwise — a missing/empty log, a "
+            "anchored to genesis. Exits 2 otherwise: a missing/empty log, a "
             "chain broken by an edit / reorder / insertion / interior "
             "deletion, or a non-genesis start (head-truncation). Pass "
             "--segment to accept a mid-stream rotation segment that "
@@ -166,8 +171,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="json_out",
         help=(
-            "Emit machine-readable output for --verify-deploy / --verify-audit "
-            "(ignored for other subcommands)."
+            "Emit machine-readable output for --verify-deploy, --verify-audit "
+            "and --auth-list (ignored otherwise)."
         ),
     )
     return parser

@@ -31,10 +31,13 @@ if applicable: "Closes F-6 from docs/runbook.md". -->
 - [ ] No new file is undocumented in `docs/architecture.md` module
       table.
 - [ ] No new tool is missing from `docs/tools.md`,
-      `tests/test_server.py::_EXPECTED`, and the README capability
-      tables.
+      `tests/test_server.py::_EXPECTED`, `_TOOL_HINTS` and `_INSTRUCTIONS` in `server.py`,
+      and the README capability tables; a run-to-completion tool is added to
+      `EXECUTION_LANE_TOOLS` (ADR 0017).
+- [ ] No new MCP resource is missing from `docs/tools.md` §Resources and the README.
 - [ ] No new env var is missing from `.env.example`, `Settings`, and
       `docs/deployment.md`.
+- [ ] No new metric is missing from `docs/deployment.md` §9a and the README.
 - [ ] A new permissive setting has a matching entry in `notices.config_warnings`, and the
       default configuration still refuses no command (ADR 0013).
 - [ ] Dependency changes justify the addition in the PR body, align
@@ -46,9 +49,10 @@ if applicable: "Closes F-6 from docs/runbook.md". -->
 
 Tick if this PR touches any of: `patterns.py`, `audit.py`, `redaction.py`,
 `policy.py`, the `Relay.run()` body or a resource handler in `server.py`,
-`auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `approval.py`, `sshpool.py`, `verifier.py`,
-`deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the release/SBOM
-workflows and their tooling locks. (Full list with rationale: runbook §3.3.)
+`auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `binding.py`, `approval.py`,
+`sshpool.py`, `verifier.py`, `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`,
+or the release/SBOM workflows and their tooling locks. (Full list with rationale:
+runbook §3.3.)
 
 - [ ] This PR is security-sensitive.
 
@@ -57,7 +61,8 @@ If ticked, also confirm:
 - [ ] `/security-review` was run on the diff (or the manual checklist
       in runbook §3.3 was walked).
 - [ ] Audit-record fields unchanged (`ts, tool, tier, denied, args,
-      output_sha256, output_len, exit_code`); output body still hashed
+      output_sha256, output_len, exit_code`, plus the optional `request_id`,
+      `client_id`, `action`, `content` and chain fields); output body still hashed
       only.
 - [ ] `policy_text` passed to `Relay.run()` covers every byte the
       executor will see (command + stdin + env_json + script body).

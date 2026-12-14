@@ -2,6 +2,12 @@
 
 - Status: Accepted
 - Date: 2026-05-19
+- Amended by ADR 0011 (2026-07-15): PowerShell 7 cmdlets join the Tier-2, Tier-3 and
+  privilege patterns.
+- Amended by ADR 0013 (2026-10-14): `open` is the tested default, and an admitted Tier 2/3
+  call carries a `[NOTICE ...]` line; see the addendum below.
+- See also ADR 0009, ADR 0015 and ADR 0020 (the opt-in Tier-3 confirmation that acts on
+  Tier 3) and ADR 0016 (a `[DENIED ...]` result also sets the MCP `isError` flag).
 
 ## Context
 

@@ -18,6 +18,11 @@
 # `firstaction`/`lastaction` run only when a rotation happens, so an idle day changes nothing.
 #
 # `rotate 90` is mirrored by RELAY_AUDIT_RETAIN_SEGMENTS in the evidence verifier.
+#
+# With the audit chain on, the directory also holds `.audit.jsonl.lock`, the lock that relay
+# processes sharing the log take for each append (ADR 0019). It is not rotated: it matches
+# neither the log path nor `audit.jsonl-*`. A rotation between two writers keeps the chain
+# continuous, because each writer continues from the log's tail.
 
 /var/log/relay-shell/audit.jsonl {
     daily

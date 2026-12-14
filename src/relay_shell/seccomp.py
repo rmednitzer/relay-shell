@@ -9,6 +9,12 @@ event, and **always** answers ``SECCOMP_USER_NOTIF_FLAG_CONTINUE`` so the
 syscall proceeds exactly as it would have. Nothing is blocked, no argument
 is rewritten, no child is killed.
 
+The filter is installed by a fresh launcher: this file, run by absolute path in
+an isolated interpreter (``-I -S``), installs it and then execs the target in
+the same process, so no Python callback runs between fork and exec in the
+threaded parent (ADR 0014). Filter version 3 also notifies ``creat`` and every
+``openat2``, whose flags are not dereferenced.
+
 Posture invariant (ADR 0002 preserved verbatim): a seccomp filter can be
 installed with ``CAP_SYS_ADMIN`` or by first latching ``no_new_privs``. Only
 the ``CAP_SYS_ADMIN`` path is used. Latching ``no_new_privs`` would silently
@@ -16,7 +22,7 @@ disable set-uid escalation in the child (``sudo`` would stop working), a
 capability regression this project forbids. So the channel activates **only**
 when the server process holds ``CAP_SYS_ADMIN`` (e.g. runs as root, a
 supported privileged posture); otherwise it no-ops and the spawn path is
-byte-identical to today.
+unchanged.
 
 Scope: the one-shot local executor (``shell_exec`` / ``shell_script``
 / ``ssh_keyscan`` via :mod:`relay_shell.shelltools`) and long-lived local
@@ -177,7 +183,8 @@ class _Notify:
 
 # The forensically-interesting set: process execution, privilege/identity
 # changes, namespace/mount manipulation, debugger attach, *writing* file
-# opens, and privilege-relevant prctl options. Each is low-volume and
+# opens (plus every creat and openat2, read-only ones included), and
+# privilege-relevant prctl options. Each is low-volume and
 # high-signal; none requires dereferencing a user buffer (we record only the
 # raw scalar register arguments). 32-bit compat syscalls remain deferred
 # (ADR 0006).

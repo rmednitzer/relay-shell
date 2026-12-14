@@ -2,6 +2,12 @@
 
 - Status: Accepted
 - Date: 2026-12-14
+- Amended by ADR 0018 (2026-12-14): the text of a failed call now keeps a bounded tail of its
+  output.
+- Amended by ADR 0020 (2026-12-14): a confirmed call refused because a bound file changed
+  (`confirm_stale`) also carries the flag.
+- Amended by ADR 0021 (2026-12-14): the metrics `outcome` label now follows the flag; a
+  timeout counts as `error`.
 
 ## Context
 
@@ -16,10 +22,9 @@ denial as a success.
 
 The MCP specification reserves `isError` on `CallToolResult` for exactly this: a
 tool execution error reported inside the result, so the model sees it and the
-client can act on it. A comparison with a sibling MCP control plane found that it
-raises the flag on every failure envelope while keeping the envelope text
-byte-for-byte unchanged, so clients that parse the text and clients that read the
-flag agree.
+client can act on it. Setting the flag on every failure result while keeping the
+result text byte-for-byte unchanged is a common pattern in MCP control planes: clients
+that parse the text and clients that read the flag agree.
 
 ## Decision
 
@@ -57,26 +62,33 @@ flag agree.
   policy refusals and timeouts as errors. That is the intended reading of the
   protocol field.
 
-## Safety and security analysis
+## STPA
 
 Scope: the result flag only. No admission, classification, confirmation, execution,
-audit or bound changes, so the ADR 0003 / 0009 / 0013 analyses stand.
+audit or bound changes, so the ADR 0003 / 0009 / 0013 analyses stand. Controlled process:
+the managed hosts. Controllers: the MCP client or agent loop that decides to retry,
+continue or stop after a call. Feedback: the result text and the `isError` flag.
 
-- Loss considered: **L-1** an unintended or repeated change on a managed host.
-- Hazard: **H-1** a client acts on a wrong belief about whether a call had effects.
-- Unsafe control action: **UCA-1** the client re-issues a mutation after a call that
-  is flagged as an error but did have effects (timeout with outcome unknown, a
-  contained error after partial work).
-- Causal scenario: **CS-1** an agent loop maps `isError` to "nothing happened" and
-  retries.
-- Constraint: **SC-1** the flag must never be described as "no effect"; the text that
-  says "outcome unknown" is preserved byte-for-byte next to it.
-- Verification: `tests/test_tool_error_flag.py` pins the flag per outcome, the
-  unchanged text, concurrent isolation and the wire format; `docs/tools.md` (Errors)
-  carries SC-1.
-- The opposite omission (a failure reported as success, the previous behaviour)
-  is the hazard this ADR removes; it remains possible only for failures a tool
-  reports inside a completed result, which is by design (decision 2).
+- **Losses.** L-1: an unintended or repeated change on a managed host.
+- **Hazards.** H-1: a client acts on a wrong belief about whether a call had effects
+  (→ L-1).
+- **Unsafe control actions.**
+  - UCA-1 (provided unsafely): the client re-issues a mutation after a call that is
+    flagged as an error but did have effects (a timeout with outcome unknown, a contained
+    error after partial work) (H-1).
+- **Constraints.**
+  - SC-1 (UCA-1): the flag is never described as "no effect"; the text that says
+    "outcome unknown" is preserved byte-for-byte next to it. `docs/tools.md` (Errors)
+    carries the wording. Verified by `tests/test_tool_error_flag.py`, which pins the flag
+    per outcome, the unchanged text, concurrent isolation
+    (`test_concurrent_calls_keep_their_own_flag`) and the wire format
+    (`test_flag_reaches_the_wire`).
+- **Causal scenarios.** CS-1: an agent loop maps `isError` to "nothing happened" and
+  retries (UCA-1, mitigated by SC-1).
+- **Residuals.** The opposite omission (a failure reported as success, the previous
+  behaviour) is the hazard this ADR removes; it remains possible only for failures a tool
+  reports inside a completed result, which is by design (decision 2). A client can still
+  read the flag as "no effect"; the documentation tells it not to, nothing stops it.
 
 ## Rejected alternatives
 

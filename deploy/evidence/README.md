@@ -32,6 +32,22 @@ Set `RELAY_AUDIT_RSYNC_DEST` in `audit-evidence.env` to an rsync destination
 whose SSH identity is already constrained separately. The service deliberately
 does not create or manage credentials.
 
+The other settings, with their defaults: `RELAY_AUDIT_LOG_DIR` (`/var/log/relay-shell`),
+`RELAY_AUDIT_APPROVALS` (`/etc/relay-shell/audit-approved-resets.json`),
+`RELAY_AUDIT_RETAIN_SEGMENTS` (`90`), `RELAY_AUDIT_REMOTE_CHECK` (`pull`),
+`RELAY_AUDIT_RSYNC_PATH` (`rsync`), `RELAY_AUDIT_RSYNC_CHOWN` (empty: no `--chown`) and
+`RELAY_AUDIT_SSH_KNOWN_HOSTS` (`/var/lib/relay-shell/.ssh/known_hosts`; host keys are checked
+strictly). Retention, the remote check and the rsync path are described below.
+
+The verifier reads every `audit.jsonl*` file in `RELAY_AUDIT_LOG_DIR`, so the relay's log must
+be named `audit.jsonl` there (the default `RELAY_SHELL_AUDIT_PATH`). The audit chain must be
+on (`RELAY_SHELL_AUDIT_CHAIN=true`): unchained records are skipped, so an unchained log yields
+an anchor that covers no records, and an unchained record after chained ones is an error.
+When several
+relay processes share the chained log (ADR 0019), the directory also holds the lock file
+`.audit.jsonl.lock`; its leading dot keeps it out of `audit.jsonl*`, so it is neither verified
+nor copied, and the records of all processes form one chain.
+
 ## Approval ledger
 
 The ledger is JSON:

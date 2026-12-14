@@ -34,7 +34,9 @@ modes. -->
 - [ ] Adds a new policy heuristic.
 - [ ] Adds a new redaction rule.
 - [ ] Adds a new env var (`RELAY_SHELL_*`).
+- [ ] Adds a new metric or HTTP route.
 - [ ] Adds a new runtime dependency.
+- [ ] Changes the audit-record shape or the result grammar (`docs/tools.md`, Errors).
 
 ## Alternatives considered
 
@@ -44,13 +46,16 @@ plus a script) and the only ask is ergonomics, say so explicitly. -->
 
 ## Documentation and tests this will need (best guess)
 
-<!-- Reference the runbook §6 recipe. For a new tool that is:
-- a row in `docs/tools.md`
+<!-- Reference the runbook §6 recipe. A new transport, auth provider or
+policy category, or a change to the audit-record shape, needs an ADR first.
+For a new tool that is:
+- an entry in `docs/tools.md` (tier, parameters, annotations row)
 - an entry in `tests/test_server.py::_EXPECTED` plus the `len()` assertion
-- an entry in the README capability table
+- a `_TOOL_HINTS` row and a mention in `_INSTRUCTIONS` in `server.py`
+- a decision on `EXECUTION_LANE_TOOLS` (run-to-completion tools only, ADR 0017)
+- an entry in the README capability tables
 - a unit test of the underlying helper
-- a wiring test that exercises the tool through `MCPServer`
-- the `_INSTRUCTIONS` string in `server.py` -->
+- a wiring test that exercises the tool through `MCPServer` -->
 
 ## Out of scope
 

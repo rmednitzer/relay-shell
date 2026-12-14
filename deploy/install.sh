@@ -2,10 +2,16 @@
 set -euo pipefail
 
 # relay-shell installer - idempotent. Creates a dedicated service account and venv,
-# installs the package, and lays down the systemd/logrotate assets. It does
-# NOT enable or start the service: review the unit and configuration first.
+# installs the package from this checkout with locked dependencies, lays down the
+# systemd unit, hardening drop-in and logrotate config, and writes
+# /etc/relay-shell/relay-shell.env from .env.example if it is absent. It does NOT
+# enable or start the service: review the unit and configuration first.
 #
-# Location: deploy/install.sh   Run as: root (sudo)
+# The service must be stopped. Installer-owned files are snapshotted first
+# (scripts/installer_transaction.py); an interrupted run must be restored with
+# `install.sh --recover` before installing again.
+#
+# Location: deploy/install.sh   Run as: root (sudo)   Usage: install.sh [--recover]
 
 SCRIPT_NAME="$(basename "$0")"
 PREFIX="/var/lib/relay-shell"

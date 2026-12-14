@@ -324,3 +324,14 @@ async def test_broker_off_records_carry_no_content(settings: Settings, tmp_path:
     await mcp.call_tool("shell_exec", {"command": f"bash {script} && rm -rf {tmp_path}/none"})
     rec = json.loads(Path(settings.audit_path).read_text().splitlines()[-1])
     assert "content" not in rec and "action" not in rec
+
+
+async def test_confirmed_call_notice_does_not_claim_no_confirmation(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    _script, _marker, cmd = _setup(tmp_path)
+    mcp = build_server(cfg)
+    await _plan_and_arm(mcp, cmd)
+    body = text((await mcp.call_tool("shell_exec", {"command": cmd})).content)
+    assert "[NOTICE tier 3 (IRREVERSIBLE)" in body
+    assert "ran after its Tier-3 confirmation" in body
+    assert "no confirmation step" not in body

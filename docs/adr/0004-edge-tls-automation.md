@@ -2,6 +2,17 @@
 
 - Status: Accepted
 - Date: 2026-05-20
+- Note (2026-12-14): `install-edge.sh` now writes the values to
+  `/etc/relay-shell/relay-shell-edge.env`, and the drop-in only names that file
+  (`EnvironmentFile=`). Since v0.5.0, exported `RELAY_SHELL_EDGE_*` values take precedence
+  over `/etc/relay-shell/relay-shell.env`.
+- See also ADR 0021 (2026-12-14): `/healthz` and `/readyz` sit behind the edge's
+  client-CIDR gate, like `/metrics`.
+- Note (2026-12-14): the shipped Caddyfile always sets `acme_ca` (Let's Encrypt unless
+  `RELAY_SHELL_EDGE_ACME_CA` says otherwise), and a global `acme_ca` replaces Caddy's
+  default issuer pair (Let's Encrypt with ZeroSSL fallback) with that one CA. The
+  ZeroSSL fallback named in the decision below therefore does not apply; a
+  Let's Encrypt outage delays renewal until it recovers, inside the 30-day margin.
 
 ## Context
 
@@ -31,8 +42,9 @@ and ship it as a turnkey installer:
 - `deploy/install-edge.sh` installs Caddy from the official Cloudsmith apt
   repository when absent, writes a systemd drop-in
   (`/etc/systemd/system/caddy.service.d/relay-shell-edge.conf`) carrying
-  those variables, validates the Caddyfile, and starts the service. It is
-  idempotent and re-running it picks up edits to
+  those variables (since moved to an environment file; see the note above),
+  validates the Caddyfile, and starts the service. It is idempotent and
+  re-running it picks up edits to
   `/etc/relay-shell/relay-shell.env`.
 - Let's Encrypt is the default ACME CA; `RELAY_SHELL_EDGE_ACME_CA` switches
   to the LE staging directory for dry runs, or to ZeroSSL / an internal CA

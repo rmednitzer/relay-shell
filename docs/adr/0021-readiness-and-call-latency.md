@@ -23,10 +23,10 @@ ADR 0017 added the execution-lane occupancy gauges, but nothing measures time. W
 `RELAY_SHELL_MAX_CONCURRENT_CALLS` is too low shows only as a non-zero `queued` gauge at
 scrape time; how long calls wait, and how long each tool takes, is invisible.
 
-A comparison with a sibling MCP control plane found that it separates liveness from
-readiness: a readiness view that is false when a core dependency (its audit writer among
-them) is not usable, an HTTP status that says so, and low-cardinality request duration
-metrics that never record arguments or bodies.
+Separating liveness from readiness is a common pattern in MCP control planes: a readiness
+view that is false when a core dependency (the audit writer among them) is not usable, an
+HTTP status that says so, and low-cardinality request duration metrics that never record
+arguments or bodies.
 
 ## Decision
 
@@ -59,7 +59,8 @@ metrics that never record arguments or bodies.
      call for an execution slot, 0 when one was free. Buckets 10 ms to 5 min.
 
    Labels are bounded (tool names and the fixed outcome set); `tier` and `mode` stay on the
-   counter only, so the histogram adds about 13 series per tool and outcome seen.
+   counter only, so the duration histogram adds 15 series (13 buckets including `+Inf`,
+   `_sum` and `_count`) per tool and outcome seen.
 8. **A timed-out call counts as `outcome="error"`**, matching the `isError` flag (ADR 0016).
    Before, only a call whose work raised counted as an error and a timeout counted as `ok`.
    A non-zero exit is still the command's result and counts as `ok`.
@@ -87,10 +88,13 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
   H-2: monitoring cannot tell an unusable OAuth store from a healthy one (→ L-2).
   H-3: wait and duration are unobservable (→ L-3). H-4: the new endpoints disclose
   deployment detail to whoever can reach them.
-- **Unsafe control actions.** UCA-1: readiness says ready while audit is degraded (H-1).
-  UCA-2: readiness says ready while the OAuth store directory is unusable (H-2).
-  UCA-3: readiness turns into refusal of calls (violates ADR 0013). UCA-4: an endpoint
-  body includes a path or detail (H-4). UCA-5: latency labels grow with user input.
+- **Unsafe control actions.**
+  - UCA-1 (provided unsafely): readiness says ready while audit is degraded (H-1).
+  - UCA-2 (provided unsafely): readiness says ready while the OAuth store directory is
+    unusable (H-2).
+  - UCA-3 (provided unsafely): readiness turns into refusal of calls (violates ADR 0013).
+  - UCA-4 (provided unsafely): an endpoint body includes a path or detail (H-4).
+  - UCA-5 (provided unsafely): latency labels grow with user input.
 - **Constraints.**
   - SC-1 (UCA-1): `audit` is false when the sink is degraded; status 503. Verified by
     `tests/test_readiness_latency.py::test_degraded_audit_is_not_ready`.
@@ -101,9 +105,14 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
   - SC-4 (UCA-4): bodies carry booleans only. Verified by
     `test_readiness_body_carries_no_paths`.
   - SC-5 (UCA-5): histogram labels are the tool name and the fixed outcome set. Verified by
-    `test_histogram_buckets_are_cumulative` and `test_runner_observes_duration_and_wait`.
+    `test_histogram_buckets_are_cumulative`, `test_wait_histogram_has_no_labels` and
+    `test_runner_observes_duration_and_wait`.
   - SC-6 (H-3): the runner observes every call's duration and every lane wait. Verified by
     `test_runner_observes_duration_and_wait` and `test_timeout_counts_as_error`.
+- **Causal scenarios.** CS-1: the audit disk fills, the sink degrades, calls keep running
+  unrecorded and the liveness probe stays green (UCA-1, prevented by SC-1). CS-2: the
+  token-store directory is made group-readable or removed, and every sign-in fails until a
+  client reports it (UCA-2, prevented by SC-2).
 - **Residuals.** Readiness does not prove that a record reached disk (a degraded flag is set
   on the failure the sink sees); off-host evidence remains the integrity check
   (`docs/audit-shipper.md`). The stdio transport has no endpoints; its supervisor watches

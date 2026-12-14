@@ -1,4 +1,4 @@
-"""relay_shell - a reliable, capable MCP server for shell and SSH operations."""
+"""relay_shell - an MCP server for shell and SSH operations, tier-classified and audited."""
 
 from __future__ import annotations
 

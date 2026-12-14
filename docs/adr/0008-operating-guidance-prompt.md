@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-06-08
+- Note (2026-12-14): since the `mcp` v2 migration (ADR 0001) the SDK server class is
+  `MCPServer`, not FastMCP. The prompt, its audit record (`_audit_prompt_read` in
+  `server.py`) and the `max_output` bound are unchanged.
 
 ## Context
 

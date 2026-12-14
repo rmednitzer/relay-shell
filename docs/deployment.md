@@ -1,8 +1,9 @@
 # Deployment
 
 `relay-shell` grants real administrative power. The most important control is
-**where and as whom it runs**. This guide describes a production-grade
-deployment modeled on a mature MCP gateway.
+**where and as whom it runs**. This guide describes a production deployment: a
+dedicated service account under systemd, a TLS edge with a source allowlist, and an
+append-only audit log shipped off-host.
 
 Qualified host profiles are Ubuntu 24.04 LTS / Python 3.12 and Ubuntu 26.04 LTS /
 Python 3.14. CI tests both OS/interpreter pairs and rehearses the actual installer
@@ -117,6 +118,9 @@ production misconfiguration). Wire it into the image-bake step of your CI pipeli
 `deploy/systemd/relay-shell.service` plus the `relay-shell.service.d/hardening.conf`
 drop-in. This is a resource envelope, not a containment boundary. Resource
 caps (`MemoryMax`, `CPUQuota`, `TasksMax`), restart limits and umask 0077 remain.
+`TasksMax=128` counts every process and thread in the unit, the commands' children
+included; raise it together with `RELAY_SHELL_MAX_SESSIONS` and
+`RELAY_SHELL_MAX_CONCURRENT_CALLS` (defaults 64 and 32) if a busy relay reaches it.
 The host capability set and filesystem view are preserved explicitly. In
 particular, `ProtectClock`, `ProtectKernelLogs` and `ProtectKernelModules` remove
 capabilities even from later sudo processes; `PrivateTmp` creates a separate
@@ -196,9 +200,9 @@ environment variables and provides:
 Set the allowlist to the CIDRs of your MCP client only. The OAuth browser
 endpoints (`/authorize`, `/.well-known/oauth-authorization-server`,
 `/.well-known/oauth-protected-resource*`, `/register`, `/token`, `/revoke`)
-are publicly reachable for the OAuth flow; every other path, other `/.well-known/` paths
-included, is CIDR-restricted. MCP tool traffic is CIDR-restricted,
-including when upstream OAuth is disabled. The default loopback-only allowlist
+are publicly reachable for the OAuth flow; every other path (`/mcp`, `/metrics`, `/healthz`,
+`/readyz`, other `/.well-known/` paths) is CIDR-restricted. MCP tool traffic is
+CIDR-restricted, including when upstream OAuth is disabled. The default loopback-only allowlist
 denies remote MCP clients with 403. Enabling OAuth does not bypass this gate;
 allowlist the client's source CIDRs. Do not use an all-address allowlist while
 upstream authentication is disabled.
@@ -255,17 +259,10 @@ reconciling the intended route: its managed template is CIDR-restricted.
 
 After approval, establish a separately protected checksum/config-management
 baseline of the **effective** Caddyfile, including the route exception, and
-alert on any deviation from that approved baseline. An earlier relay-host
-assessment recorded a root-owned checksum at
-`/var/lib/relay-shell/evidence/caddy-site-baseline/Caddyfile.sha256` and
-`relay-caddy-drift-check.timer` invokes a read-only hourly systemd service.
-Check it with `systemctl status relay-caddy-drift-check.timer` and
-`systemctl start relay-caddy-drift-check.service`, then inspect its journal.
-The check detects changes but does not reload Caddy, rotate the baseline or
-provide external alert delivery; configure notification routing separately.
-These checksum paths and `relay-caddy-drift-check.*` units are an earlier,
-host-local operational example; the units are not shipped in this repository.
-This guide does not establish their current presence or health on any host.
+alert on any deviation from that approved baseline. One way is a root-owned checksum of
+the file checked by a read-only, timer-driven systemd service; this repository ships no
+such unit. Such a check detects changes but does not reload Caddy, rotate the baseline or
+deliver alerts; configure notification routing separately.
 The baseline is a recorded observation, not approval of the exception. The stock
 `--verify-deploy` will continue to report `DRIFT` against the canonical
 CIDR-restricted template; do not suppress that check without substituting a
@@ -408,7 +405,10 @@ A call whose caller goes away mid-flight (client disconnect, MCP cancellation,
 transport timeout) is audited with `action=cancelled` (output hash of the fixed
 marker `[CANCELLED]`, `exit_code` null) and counted on `/metrics` as
 `outcome="cancelled"`. The local command's process group is killed and a remote
-command is sent a terminate, so a cancelled call does not keep running.
+command is sent a terminate, so a cancelled call does not keep running. A call cancelled
+while it still waited for an execution slot never started: it is audited with
+`action=cancelled_queued` and no `intent` record, and counted as `outcome="cancelled_queued"`
+([ADR 0017](adr/0017-bounded-execution-lane.md)).
 
 The completion record is written when the work returns, so a crash or SIGKILL of
 the relay itself mid-command leaves no record of a command that may have run. Set
@@ -440,20 +440,27 @@ typed content must never reach the log.
 add a per-record hash chain ([ADR 0007](adr/0007-audit-hash-chain.md)): each
 record carries `seq`, the previous record's `prev` hash, and its own `chain`
 hash. Default off keeps the record byte-identical; `server_info.audit.chain`
-reports the live state. **Several relay processes can share one chained log**
-([ADR 0019](adr/0019-shared-audit-chain.md)): every stdio client starts its own relay
-process, and chained writers serialize on an advisory `flock` of `.<log name>.lock` beside
-the log (`.audit.jsonl.lock` by default; mode 0600, created on first use; the leading dot
-keeps it out of the `audit.jsonl*` set the evidence shipper copies and verifies) and continue from each other's last record. The
-directory must let the service create that file; `server_info.audit.chain_lock` is `true`
-when it is held open. If it cannot be opened (a read-only directory, a symlink or a
-non-regular file at that path), the logger keeps the single-process behaviour and a second
-concurrent writer forks the chain, which `--verify-audit` reports as a break. All
-processes sharing a log must use the same `RELAY_SHELL_AUDIT_CHAIN` and
-`RELAY_SHELL_AUDIT_FORMAT`; an unchained writer's records end the chain. The lock is
-advisory and coordinates relay processes only: anything else appending to the file breaks
-the chain, as before. If the log cannot be written, the chain still advances in memory and the
-missing record shows up as a `seq` gap on verification.
+reports the live state.
+
+**Several relay processes can share one chained log**
+([ADR 0019](adr/0019-shared-audit-chain.md)). Every stdio client starts its own relay
+process, and a stdio client can run next to the HTTP service. Chained writers serialize on an
+advisory `flock` of `.<log name>.lock` beside the log (`.audit.jsonl.lock` for the default
+path; mode 0600, opened without following symlinks, created on first use) and continue from
+each other's last record. The leading dot keeps the lock file out of every `audit.jsonl*`
+match: logrotate, rotated-sibling discovery, and the evidence verifier and sync (§6c) never
+treat it as a log segment. Do not rename it or widen those patterns. The directory must let
+the service create the file (the installer makes it owned by the service account), and every
+process sharing the log must run as that account: the log and the lock file are both mode
+0600, and a lock file created by another user (root included) leaves the service without the
+lock. `server_info.audit.chain_lock` is `true` while the lock file is held open. If it
+cannot be opened (an unwritable directory, a symlink or a non-regular file at that path), the
+logger keeps the single-process behaviour and a second concurrent writer forks the chain,
+which `--verify-audit` reports as a break. All processes sharing a log must use the same
+`RELAY_SHELL_AUDIT_CHAIN` and `RELAY_SHELL_AUDIT_FORMAT`; an unchained writer's records end
+the chain. The lock is advisory and coordinates relay processes only: anything else appending
+to the file breaks the chain, as before. If the log cannot be written, the chain still
+advances in memory and the missing record shows up as a `seq` gap on verification.
 
 **What the chain proves, and what it does not.** From a single file the chain
 detects any **edit, insertion, reorder, or interior deletion** by recomputation,
@@ -561,7 +568,9 @@ or that differs from it at the same sequence number, since the sync is a mirror.
 is ahead is accepted without proving the remote anchor is its ancestor. A missing anchor on the
 first sync is skipped; any other pull failure stops the run, and write-only destinations must
 set `RELAY_AUDIT_REMOTE_CHECK=off` explicitly (any value other than `pull` or `off` is refused).
-Install steps, the ledger
+The verifier and the sync read the `audit.jsonl*` files in `RELAY_AUDIT_LOG_DIR`, so the log
+must keep the name `audit.jsonl`; the chain lock `.audit.jsonl.lock` (§6a) is neither verified
+nor copied. Install steps, the ledger
 format and the limits of that check are in
 [`deploy/evidence/README.md`](https://github.com/rmednitzer/relay-shell/blob/main/deploy/evidence/README.md);
 host metrics and the anchor health check are in
@@ -572,7 +581,8 @@ It complements, and does not replace, the shipper recipes in `audit-shipper.md`.
 
 The realized credential surface is whatever keys the service account can use.
 Prefer one key per role/scope, revocable independently, over one all-powerful
-key. `RELAY_SHELL_SSH_KNOWN_HOSTS=strict` is recommended for production; pre-populate
+key. `RELAY_SHELL_SSH_KNOWN_HOSTS` defaults to `accept-new` (trust on first use);
+`strict` is recommended for production; pre-populate
 `~/.ssh/known_hosts` for the service account. Provide a JSON inventory via
 `RELAY_SHELL_INVENTORY` for hosts not in `ssh_config`.
 
@@ -609,8 +619,9 @@ not a block, and a call without one is not thereby safe, because the classifier 
 Open mode does not bypass argument validation, SSH host verification, transport
 authentication or resource bounds (`RELAY_SHELL_MAX_INPUT`, session and forward
 caps). Those checks can refuse a request independently of the command's meaning.
-`RELAY_SHELL_MAX_CONCURRENT_CALLS` can delay a one-shot call until a slot is free, and
-`RELAY_SHELL_MAX_QUEUED_CALLS` refuses one when that many calls already wait (ADR 0017).
+The execution lane (`RELAY_SHELL_MAX_CONCURRENT_CALLS`) can delay a run-to-completion call
+until a slot is free, and `RELAY_SHELL_MAX_QUEUED_CALLS` refuses one when that many calls
+already wait ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 
 - `open` - full access, every call still classified and audited. The
   default.
@@ -666,10 +677,13 @@ exact same call (audited `action=confirm_execute`). Tokens are bound to the
 exact operation, including the content of the local scripts and input files the command
 names ([ADR 0020](adr/0020-confirmation-content-binding.md)), and expire after
 `RELAY_SHELL_CONFIRM_TTL` seconds (default 120,
-range 5..3600). This is an added safeguard, never a bypass (the deny list and
-mode policy still run first), so it composes with any mode. Default off keeps
-the audit record byte-identical. `server_info.confirm` reports the live posture
-(`tier3`, `ttl`, `pending` token count, `approval`, `signers`).
+range 5..3600). A confirmed run-to-completion call then waits for an execution slot like
+any other (§8c); the bound files are hashed again just before the work starts, and a change
+refuses the call (audited `action=confirm_stale`; the token stays consumed). This is
+an added safeguard, never a bypass (the deny list and mode policy still run first), so it
+composes with any mode. Default off keeps the audit record byte-identical.
+`server_info.confirm` reports the live posture (`tier3`, `ttl`, `pending` token count,
+`approval`, `signers`).
 
 By default the client that received a token arms it itself (ADR 0009): friction, not a
 human approval. To require the operator, set `RELAY_SHELL_CONFIRM_APPROVAL=signature` and
@@ -698,7 +712,8 @@ arguments and the expiry), signs it with
 `operation_confirm(token=..., signature=...)` and re-issues the call. Keep the signing key
 off the relay (a hardware `-sk` key adds touch). The file is read once at startup; any
 unparsable line, wildcard principal, `cert-authority` entry or group/other-writable file
-refuses startup (`relay-shell --check-config` reports it). A service account with root can
+refuses startup (`relay-shell --check-config` reports it), and so does `signature` without
+`RELAY_SHELL_CONFIRM_TIER3=true` or without a signers file. A service account with root can
 still replace the file and restart the service, so cover the file with AIDE or the drift
 check and compare `server_info.confirm.signers` fingerprints after restarts.
 
@@ -756,30 +771,83 @@ The authoritative list of `RELAY_SHELL_*` settings, with types, defaults and ran
 `Settings` class in
 [`src/relay_shell/config.py`](https://github.com/rmednitzer/relay-shell/blob/main/src/relay_shell/config.py);
 [`.env.example`](https://github.com/rmednitzer/relay-shell/blob/main/.env.example) is the
-annotated template. Operator-relevant ones not covered above:
+annotated template. Every setting, with its default:
 
-- **HTTP listener:** `RELAY_SHELL_HTTP_HOST` / `RELAY_SHELL_HTTP_PORT` (default
-  `127.0.0.1:8080`; see §4).
-- **Tier-3 approval:** `RELAY_SHELL_CONFIRM_APPROVAL` (`client` default, or `signature`) and
-  `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` (allowed_signers path, required for `signature`);
-  see §8a.
-- **Resource bounds:** `RELAY_SHELL_MAX_OUTPUT` / `_MAX_OUTPUT_HARD` (output
-  caps, defaults 65536 and 1048576 bytes), `RELAY_SHELL_DEFAULT_TIMEOUT` / `_MAX_TIMEOUT`
-  (timeout used when a `shell_exec` / `ssh_exec` caller omits it, default 60 s, + the clamp
-  for every call, default 900 s; other tools keep their own documented defaults),
-  `RELAY_SHELL_MAX_SESSIONS` / `_MAX_FORWARDS` / `_MAX_CONNS` (concurrency caps for sessions,
-  port forwards, and the SSH connection cache, defaults 64 / 64 / 256; `_MAX_CONNS` evicts the
-  least-recently-used connection not in use when full), `RELAY_SHELL_MAX_CONCURRENT_CALLS`
-  (default 32: run-to-completion calls, that is `shell_exec`, `shell_script`, `ssh_exec`,
-  `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload` and `ssh_download`, running at once;
-  further calls wait in arrival order, while session, listing and diagnostic tools never
-  wait, ADR 0017), `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64, 0..4096: calls that may wait
-  for a slot; a call past that is refused `queue_full` without running, and `0` means a
-  call never waits), `RELAY_SHELL_SESSION_IDLE_TIMEOUT` /
-  `_SESSION_BUFFER_BYTES` (PTY session reaping, default 1800 s, and the per-session buffer,
-  default 262144 bytes),
-  `RELAY_SHELL_MAX_INPUT` (default 2097152 characters: the command, stdin, script
-  body and env overlay of one call, together). The tier classifier and the deny
+| Setting (`RELAY_SHELL_` +) | Default | Values | Where |
+|---|---|---|---|
+| `TRANSPORT` | `stdio` | `stdio`, `http` | §4, §5 |
+| `HTTP_HOST` | `127.0.0.1` | host or address | §4 |
+| `HTTP_PORT` | `8080` | 1..65535 | §4 |
+| `ALLOW_UNAUTH_NETWORK` | `false` | bool | below |
+| `MAX_OUTPUT` | `65536` | 1024..16777216 bytes | below |
+| `MAX_OUTPUT_HARD` | `1048576` | 4096..134217728 bytes | below |
+| `MAX_INPUT` | `2097152` | 1024..134217728 characters | below |
+| `DEFAULT_TIMEOUT` | `60` | 1..86400 s | below |
+| `MAX_TIMEOUT` | `900` | 1..86400 s | below |
+| `MAX_SESSIONS` | `64` | 1..1024 | below |
+| `MAX_FORWARDS` | `64` | 1..1024 | below |
+| `MAX_CONNS` | `256` | 1..4096 | below |
+| `MAX_CONCURRENT_CALLS` | `32` | 1..1024 | below, §9a |
+| `MAX_QUEUED_CALLS` | `64` | 0..4096 | below, §9a |
+| `SESSION_IDLE_TIMEOUT` | `1800` | 10..86400 s | below |
+| `SESSION_BUFFER_BYTES` | `262144` | 4096..16777216 bytes | below |
+| `POLICY_MODE` | `open` | `open`, `guarded`, `readonly` | §8 |
+| `POLICY_DENY` | empty | regex | §8 |
+| `POLICY_ALLOW` | empty | regex | §8 |
+| `UNSAFE_NOTICES` | `true` | bool | §8 |
+| `CONFIRM_TIER3` | `false` | bool | §8a |
+| `CONFIRM_TTL` | `120` | 5..3600 s | §8a |
+| `CONFIRM_APPROVAL` | `client` | `client`, `signature` | §8a |
+| `CONFIRM_ALLOWED_SIGNERS` | empty | allowed_signers path | §8a |
+| `AUDIT_PATH` | `/var/log/relay-shell/audit.jsonl` | path | §6 |
+| `AUDIT_STDERR` | `false` | bool | below |
+| `AUDIT_FORMAT` | `jsonl` | `jsonl`, `cef`, `leef` | §6 |
+| `AUDIT_SESSION_INPUT` | `redacted` | `redacted`, `hash` | §6a-ii |
+| `AUDIT_CHAIN` | `false` | bool (needs `jsonl`) | §6a |
+| `AUDIT_INTENT` | `false` | bool | §6a-i |
+| `SECCOMP_NOTIFY` | `false` | bool | §6b |
+| `SECCOMP_NOTIFY_CAP` | `256` | 1..65536 | §6b |
+| `SSH_CONFIG` | `~/.ssh/config` | path | below |
+| `INVENTORY` | empty | JSON inventory path | §7 |
+| `SSH_KNOWN_HOSTS` | `accept-new` | `strict`, `accept-new`, `ignore` | §7 |
+| `SSH_ALLOW_WEAKER_KNOWN_HOSTS` | `true` | bool | §7 |
+| `SSH_CONNECT_TIMEOUT` | `10` | 1..120 s | below |
+| `SSH_KEEPALIVE` | `30` | 0..600 s (`0` off) | below |
+| `SSH_IDLE_TIMEOUT` | `1800` | 0..86400 s (`0` off) | §7 |
+| `AUTH_ENABLED` | `false` | bool | §5 |
+| `AUTH_ISSUER` | `https://localhost:8080` | URL | §5 |
+| `AUTH_RESOURCE_URL` | empty (the issuer URL) | URL | §5 |
+| `AUTH_STATE_DIR` | `/var/lib/relay-shell/oauth` | path | §5 |
+| `AUTH_SINGLE_CLIENT` | `true` | bool | §5 |
+| `AUTH_REQUIRE_APPROVAL` | `true` | bool | §5 |
+| `AUTH_ACCESS_TTL` | `3600` | at least 60 s | [`auth.md`](auth.md#defaults-at-a-glance) |
+| `AUTH_REFRESH_TTL` | `2592000` | at least 300 s | [`auth.md`](auth.md#defaults-at-a-glance) |
+| `AUTH_CODE_TTL` | `300` | at least 30 s | [`auth.md`](auth.md#defaults-at-a-glance) |
+
+The shipped systemd unit sets `TRANSPORT=http`, `HTTP_HOST=127.0.0.1`, `HTTP_PORT=8080` and
+`AUDIT_PATH` explicitly; values in `/etc/relay-shell/relay-shell.env` override them.
+Notes on the settings marked "below":
+
+- **Output and timeouts:** `RELAY_SHELL_MAX_OUTPUT` is the default per-call result budget and
+  `_MAX_OUTPUT_HARD` the ceiling on what one call buffers while it runs (a failed call keeps a
+  bounded tail as well, so up to 1.25 times that;
+  [ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
+  `RELAY_SHELL_DEFAULT_TIMEOUT` is used when a `shell_exec` / `ssh_exec` caller omits the
+  timeout; `_MAX_TIMEOUT` clamps every call (other tools keep their own documented defaults).
+- **Sessions, forwards and connections:** `RELAY_SHELL_MAX_SESSIONS` / `_MAX_FORWARDS` /
+  `_MAX_CONNS` cap PTY sessions, port forwards and the SSH connection cache; a full cache
+  evicts the least-recently-used connection not in use. `_SESSION_IDLE_TIMEOUT` reaps idle PTY
+  sessions and `_SESSION_BUFFER_BYTES` bounds each session's output buffer.
+- **Execution lane:** `RELAY_SHELL_MAX_CONCURRENT_CALLS` bounds how many run-to-completion
+  calls (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`,
+  `ssh_upload`, `ssh_download`) run at once. Further calls wait in arrival order;
+  `RELAY_SHELL_MAX_QUEUED_CALLS` bounds how many wait, since a waiter holds its arguments, and
+  a call past that is refused `queue_full` without running (`0`: a call never waits). Session I/O, `session_kill`, listings, forward closing, `server_info`, `audit_tail`
+  and `operation_confirm` never wait, and spawns and forwards have their own caps
+  ([ADR 0017](adr/0017-bounded-execution-lane.md)). `server_info.execution` and the §9a gauges
+  and histograms show occupancy and waits.
+- **Input size:** `RELAY_SHELL_MAX_INPUT` caps, in characters, the command, stdin, script
+  body and env overlay of one call, together. The tier classifier and the deny
   regex scan that text synchronously at about 0.5 s per MiB, so a call over the cap
   is refused, audited as denied, rather than stalling every other session or being
   scanned only in part (padding could then hide a command). Raise it only where
@@ -790,17 +858,16 @@ annotated template. Operator-relevant ones not covered above:
   or `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`. The override is for deployments where an
   authenticating proxy is the only route to the port; `/metrics`, `/healthz` and `/readyz`
   are outside OAuth by design, so they are exposed to whoever can reach the port.
-- **SSH:** `RELAY_SHELL_SSH_CONFIG` (default `~/.ssh/config`) and `RELAY_SHELL_INVENTORY`
-  (JSON inventory) say where hosts come from; `RELAY_SHELL_SSH_KNOWN_HOSTS` and
+- **SSH:** `RELAY_SHELL_SSH_CONFIG` and `RELAY_SHELL_INVENTORY` (JSON inventory) say where
+  hosts come from; `RELAY_SHELL_SSH_KNOWN_HOSTS` and
   `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS` set host-key verification (§7). The server
   honours `ProxyCommand` and `Match exec` in that file, which start local processes under the
   service account without a per-call audit record; use `ProxyJump` instead and keep the file
   operator-owned and not writable by the service account. Caller-supplied hosts, users and
   jump hops are restricted to plain tokens so they cannot add arguments to a `ProxyCommand`.
-- **SSH connect tuning:** `RELAY_SHELL_SSH_CONNECT_TIMEOUT` (dial timeout, default 10 s) /
-  `_SSH_KEEPALIVE` (keepalive interval, default 30 s, `0` disables); `_SSH_IDLE_TIMEOUT` for
-  the pool reaper is in §7.
-- **Audit sink:** `RELAY_SHELL_AUDIT_STDERR` (also mirror audit lines to stderr).
+- **SSH connect tuning:** `RELAY_SHELL_SSH_CONNECT_TIMEOUT` is the dial timeout and
+  `_SSH_KEEPALIVE` the keepalive interval; `_SSH_IDLE_TIMEOUT` for the pool reaper is in §7.
+- **Audit sink:** `RELAY_SHELL_AUDIT_STDERR` also mirrors audit lines to stderr.
 
 A `RELAY_SHELL_*` name that no setting reads (a typo such as `RELAY_SHELL_POLICY_MOD`,
 in the environment or in `.env`) is ignored and the default stays in force, so the server
@@ -856,8 +923,11 @@ metrics are for dashboards only and reset on restart.
 | `relay_shell_execution_in_flight`            | gauge   | Run-to-completion calls holding an execution slot (at most `RELAY_SHELL_MAX_CONCURRENT_CALLS`). |
 | `relay_shell_execution_queued`               | gauge   | Run-to-completion calls waiting for a slot. Sustained non-zero means the limit is too low for the load. |
 
-`outcome` is one of `ok` (work returned, a non-zero exit included), `denied` (policy refused),
-`error` (work raised, or the call timed out or failed with the `isError` flag; ADR 0016, ADR 0021),
+`outcome` is one of `ok` (work returned, a non-zero exit included), `denied`
+(refused without running: the policy, `RELAY_SHELL_MAX_INPUT`, or a stale Tier-3
+confirmation), `error` (the call ran but did not complete: its work raised, it timed out, or an SSH
+connection was lost after the command was sent, an "outcome unknown" result; such a call also
+carries the `isError` flag; ADR 0016, ADR 0018, ADR 0021),
 `cancelled` (the call was cancelled or the client disconnected),
 `cancelled_queued` (cancelled while it waited for an execution slot, so it never started;
 ADR 0017), `queue_full` (refused because `RELAY_SHELL_MAX_QUEUED_CALLS` calls already

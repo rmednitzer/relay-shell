@@ -8,8 +8,8 @@
 site_name: relay-shell
 site_description: >-
   A Model Context Protocol server for complete shell and SSH operation: open by
-  default, per-call audit, risky calls flagged with notices, opt-in refusal,
-  secret redaction and resource bounds.
+  default, with a per-call audit record, notices on risky calls, opt-in refusal
+  and Tier-3 confirmation, secret redaction and resource bounds.
 site_url: https://rmednitzer.github.io/relay-shell/
 site_author: Roman Mednitzer
 repo_url: https://github.com/rmednitzer/relay-shell
@@ -88,22 +88,22 @@ nav:
       - Maintenance runbook: runbook.md
   - Decision records:
       - Overview: adr/README.md
-      - 0001 · Runtime, SDK & SSH library: adr/0001-runtime-and-sdk.md
-      - 0002 · Unsandboxed full-access posture: adr/0002-no-sandbox-full-access.md
+      - 0001 · Runtime, SDK and SSH library: adr/0001-runtime-and-sdk.md
+      - 0002 · Unsandboxed, full-access posture: adr/0002-no-sandbox-full-access.md
       - 0003 · Tiered authority: adr/0003-tiered-authority.md
       - 0004 · Automated TLS at the edge: adr/0004-edge-tls-automation.md
-      - 0005 · Codebase validation: adr/0005-codebase-validation.md
-      - 0006 · seccomp-bpf audit channel: adr/0006-seccomp-notify-audit-channel.md
+      - 0005 · Codebase validation against known-good sources: adr/0005-codebase-validation.md
+      - 0006 · Syscall audit channel (seccomp notify): adr/0006-seccomp-notify-audit-channel.md
       - 0007 · Tamper-evident audit hash chain: adr/0007-audit-hash-chain.md
       - 0008 · Operating-guidance prompt: adr/0008-operating-guidance-prompt.md
       - 0009 · Tier-3 confirmation broker: adr/0009-tier3-confirmation-broker.md
-      - 0010 · Rollback / verify broker (proposed): adr/0010-rollback-verify-broker.md
-      - 0011 · Windows OpenSSH + PowerShell 7: adr/0011-windows-openssh-powershell.md
+      - 0010 · Rollback / verify pairing (proposed): adr/0010-rollback-verify-broker.md
+      - 0011 · Windows targets over OpenSSH + PowerShell 7: adr/0011-windows-openssh-powershell.md
       - 0012 · Cancel-safe session teardown: adr/0012-cancel-safe-session-teardown.md
       - 0013 · Open by default, with unsafe notices: adr/0013-open-by-default-with-unsafe-notices.md
-      - 0014 · Fresh-process auditing and installer recovery: adr/0014-seccomp-launch-and-install-recovery.md
+      - 0014 · Fresh-process syscall auditing and installer recovery: adr/0014-seccomp-launch-and-install-recovery.md
       - 0015 · Signed operator approval: adr/0015-signed-operator-approval.md
-      - 0016 · Protocol error flag: adr/0016-protocol-error-flag.md
+      - 0016 · isError flag on failed calls: adr/0016-protocol-error-flag.md
       - 0017 · Bounded execution lane: adr/0017-bounded-execution-lane.md
       - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md
       - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md

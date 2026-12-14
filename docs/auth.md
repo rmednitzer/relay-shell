@@ -33,9 +33,15 @@ OAuth 2.1 **authorization server**: dynamic client registration (DCR) with
 optional single-client lockdown, PKCE (the SDK enforces the challenge),
 short-lived authorization codes, and **rotating** refresh tokens. State is
 four JSON files under `RELAY_SHELL_AUTH_STATE_DIR` (`clients.json`,
-`approvals.json`, `codes.json`, `tokens.json`), created `0o700` and written `0o600`; the
-provider **refuses to start** if the state dir is group/other-accessible
-(SEC-8). No database.
+`approvals.json`, `codes.json`, `tokens.json`), the directory created `0o700` and the files
+written `0o600`. The provider tightens an existing directory to `0o700` where it can and
+**refuses to start** if it is still group/other-accessible (SEC-8). No database.
+
+With the HTTP transport, `GET /readyz` reports the store as the `auth_state` check: false, and
+the answer 503, when the directory is missing, group/other-accessible or not readable,
+writable and searchable by the service account
+([ADR 0021](adr/0021-readiness-and-call-latency.md); [`deployment.md` §9](deployment.md)).
+Readiness only reports; it refuses nothing.
 
 ## Lifecycle
 
@@ -310,8 +316,9 @@ The default transport is stdio and `auth_enabled` defaults to `false`, so a
 fresh install never stands up a network listener: you choose HTTP, and you
 choose whether to authenticate it. HTTP without OAuth on a non-loopback address is refused at
 startup unless you also set `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`, and `server_info.warnings`
-lists HTTP without OAuth as a permissive setting. When you expose HTTP, the checklist in
-[`deployment.md`](deployment.md) treats the edge controls **and** OAuth as required.
+lists HTTP without OAuth as a permissive setting. When you expose HTTP beyond a trusted
+loopback and edge, [`deployment.md`](deployment.md) §4 and §5 treat the edge controls **and**
+OAuth as required.
 
 ## References
 

@@ -19,7 +19,7 @@ This template is for findings that are generic and low in exploitability
 (e.g. "the redaction pattern misses a known token shape") and can be filed
 publicly. Use the private path for anything sensitive. See SECURITY.md.
 
-Indicative response target: 7 days to triage.
+Response goal (SECURITY.md): acknowledge within 7 days.
 -->
 
 ## In scope?
@@ -28,8 +28,9 @@ The following are explicitly in scope (per `SECURITY.md`):
 
 - [ ] Audit-trail evasion (output body leaking into the audit log, hash
       / length missing, append-only bypass).
-- [ ] Policy / tier bypass (denylist bypass; `readonly` or `guarded`
-      admitting commands they should refuse).
+- [ ] Policy / tier bypass (deny-list bypass; `readonly` or `guarded`
+      admitting commands they should refuse; a way past an enabled Tier-3
+      confirmation, its signature approval or its content binding).
 - [ ] Secret leakage into logs (a real secret shape that redaction
       misses).
 - [ ] Auth or transport handling (OAuth provider, TLS edge, CIDR
@@ -38,8 +39,9 @@ The following are explicitly in scope (per `SECURITY.md`):
       service-account posture.
 
 Out of scope: the documented unsandboxed full-access posture itself,
-and the ability of a correctly authenticated, policy-permitted caller
-to run commands.
+the open-by-default policy (no command refused unless an opt-in control
+is enabled), and the ability of a correctly authenticated,
+policy-permitted caller to run commands.
 
 ## Summary
 

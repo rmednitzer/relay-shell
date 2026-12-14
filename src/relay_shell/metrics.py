@@ -1,12 +1,13 @@
-"""In-memory Prometheus counter + gauge registry for the HTTP transport.
+"""In-memory Prometheus registry (counters, histograms, gauges) for the HTTP transport.
 
-The audit log is the source of truth for what happened (one JSONL record per
-tool call, output-hashed). Metrics are *only* for dashboards: low-cardinality
-counters for tool-call volume by tool / tier / mode / outcome, histograms of
-call duration and execution-slot wait (ADR 0021), plus liveness gauges (active
-sessions, active forwards, audit-degraded, execution-lane occupancy). They live
-in process memory, reset on restart, and are exposed at ``GET /metrics`` on
-the HTTP transport only.
+The audit log is the source of truth for what happened (one record per tool
+call, output-hashed). Metrics are *only* for dashboards: low-cardinality
+counters for tool-call volume by tool / tier / mode / outcome (a timeout or a
+contained failure is ``outcome="error"``, matching ``isError``), seccomp-notify
+events and calls that waited for an execution slot; histograms of call duration
+and execution-slot wait (ADR 0021); and gauges (active sessions, active forwards,
+audit-degraded, execution-lane occupancy). They live in process memory, reset on
+restart, and are exposed at ``GET /metrics`` on the HTTP transport only.
 
 Exposition is hand-rolled (no `prometheus_client` dependency; the format is
 simple and there are few metrics). The escape rules match the spec (`\\`, `\"`,

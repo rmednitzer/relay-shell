@@ -23,9 +23,10 @@ instead of riding the first client's confirmation (A14-C10b).
 The binding is the operation's hash: the tool name plus a caller-supplied
 ``op_key`` identifying the *exact* call. The runner builds that key from the
 command/content (the policy text) **and** the full audited argument set, so it
-covers the target (host, cwd, session id, host list) as well as the command. A
-token armed for one target cannot be consumed against another (no
-confused-deputy replay). The gate lives only in the central runner, like the
+covers the target (host, cwd, session id, host list) as well as the command,
+plus the content hashes of the local files the command runs or reads (ADR 0020,
+:mod:`relay_shell.binding`). A token armed for one target cannot be consumed
+against another (no confused-deputy replay). The gate lives only in the central runner, like the
 deny list and tier classifier, so it covers every Tier-3-capable tool without
 per-wrapper plumbing.
 

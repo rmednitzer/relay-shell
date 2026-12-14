@@ -31,9 +31,9 @@ was sent, surfaced as a plain `[ERROR: ConnectionLost: ...]` (and in `ssh_fanout
 may still be running, or may have finished; only a refusal before dispatch proves it did
 not run.
 
-A comparison with a sibling MCP control plane found that its failure view keeps a bounded
-tail of a failed command's output and that its transport distinguishes a request that
-was refused before dispatch from one whose reply was lost after it was sent, reporting the
+Both answers are common patterns in MCP control planes: the failure view keeps a bounded
+tail of a failed command's output, and the transport distinguishes a request that was
+refused before dispatch from one whose reply was lost after it was sent, reporting the
 second as an unknown outcome rather than a failure.
 
 ## Decision
@@ -86,19 +86,23 @@ never logged (`docs/architecture.md`, request lifecycle step 5).
 
 ## STPA
 
-Controlled process: an operator's or model's decision to retry, roll back or continue after a
-call. Feedback: the result text and the `isError` flag.
+Controlled process: the managed hosts. Controllers: the operator or model that decides to
+retry, roll back or continue after a call. Feedback: the result text and the `isError` flag.
 
 - **Losses.** L-1: an unintended second change (a state-changing command re-run).
   L-2: a wrong diagnosis acted upon (operating on a state the operator misread).
 - **Hazards.** H-1: the result of a failed call hides its cause, so the caller re-runs the
-  command to see it. H-2: a call whose remote effect is unknown is reported as not having
-  happened, so the caller retries it.
+  command to see it (→ L-1). H-2: a call whose remote effect is unknown is reported as not
+  having happened, so the caller retries it (→ L-1, L-2).
 - **Unsafe control actions.**
-  - UCA-1: re-running a failed state-changing command to read its error (H-1 → L-1).
-  - UCA-2: retrying an SSH command after a connection loss that let it run (H-2 → L-1).
-  - UCA-3: treating a fanout host whose connection dropped as untouched (H-2 → L-2).
-  - UCA-4: reading a tail as the whole output and missing an earlier error (L-2).
+  - UCA-1 (provided unsafely): re-running a failed state-changing command to read its error
+    (H-1 → L-1).
+  - UCA-2 (provided unsafely): retrying an SSH command after a connection loss that let it
+    run (H-2 → L-1).
+  - UCA-3 (provided unsafely): treating a fanout host whose connection dropped as untouched
+    (H-2 → L-2).
+  - UCA-4 (provided unsafely): reading a tail as the whole output and missing an earlier
+    error (→ L-2).
 - **Constraints.**
   - SC-1 (UCA-1): a failed call and a non-zero exit keep a bounded tail and a timeout keeps its
     partial output. Verified by `tests/test_failure_output.py` (runner, executors, fanout) and
@@ -106,17 +110,20 @@ call. Feedback: the result text and the `isError` flag.
     `test_run_command_timeout_returns_partial_output`.
   - SC-2 (UCA-2): any SSH connection failure other than a refused channel is reported as
     `OutcomeUnknownError` with the `outcome unknown` guidance. Verified by
-    `test_ssh_connection_loss_mid_command_is_outcome_unknown`,
-    `test_ssh_connection_loss_while_starting_is_outcome_unknown`,
+    `tests/test_failure_output.py::test_ssh_connection_loss_mid_command_is_outcome_unknown`,
+    `test_ssh_connection_loss_while_starting_is_outcome_unknown` and
     `test_ssh_refused_channel_is_an_ordinary_error`.
   - SC-3 (UCA-3): `ssh_fanout` never labels an unknown outcome `UNREACHABLE`. Verified by
     `test_fanout_does_not_call_a_lost_outcome_unreachable`.
   - SC-4 (UCA-4): the marker names the total and the head and tail sizes, and the capture names
     the bytes not kept, so a partial view is always visibly partial. Verified by the
-    property tests in `tests/test_failure_output.py`.
-  - SC-5: success output is unchanged and memory stays bounded. Verified by
-    `test_run_command_success_over_cap_stays_head_only`, `test_ssh_success_over_cap_is_unchanged`,
-    `test_runner_success_truncation_is_head_only` and the capture budget tests.
+    property tests in `tests/test_failure_output.py` (`test_keep_tail_bounds_and_names_both_parts`)
+    and `test_capture_failure_view_names_the_gap`.
+  - SC-5 (decisions 2 and 3): success output is unchanged and memory stays bounded. Verified
+    by `tests/test_shell.py::test_run_command_success_over_cap_stays_head_only`,
+    `tests/test_failure_output.py::test_ssh_success_over_cap_is_unchanged`,
+    `test_runner_success_truncation_is_head_only` and
+    `test_capture_head_budget_is_shared_and_tails_are_bounded`.
 - **Causal scenarios.** CS-1: a model sees `[exit 2]` and the first 64 KiB of a build log, and
   runs the build again with `| tail` to find the error (UCA-1, prevented by SC-1). CS-2: a
   deploy over SSH loses its connection after the remote side started; the client sees
