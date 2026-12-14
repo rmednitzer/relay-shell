@@ -1,0 +1,123 @@
+# ADR 0017: Bounded execution lane, with control tools that never wait
+
+- Status: Accepted
+- Date: 2026-12-14
+
+## Context
+
+The run-to-completion tools (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`,
+`ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) each buffer up to
+`RELAY_SHELL_MAX_OUTPUT_HARD` bytes (1 MiB by default) and hold a child process or an SSH
+channel while they run. PERF-4 bounded each call's buffer; CONN-1 bounded the SSH
+connection cache; sessions and forwards have their own caps. Nothing bounded how many
+run-to-completion calls ran at once, so a burst of parallel calls (a client fanning out,
+a retry storm, a model loop) grew memory, processes and open channels without limit.
+`AGENTS.md` asks for bounded concurrency.
+
+A comparison with a sibling MCP control plane found the shape that works there: every
+tool call is admitted through a bounded lane for its category, calls over the limit
+queue rather than fail, queue wait and occupancy are reported, and short status and
+cancel calls run in a reserved lane that is never full, so an operator can always see
+and stop work while long calls hold every slot.
+
+ADR 0013 makes the default posture open: no command is refused for what it does, and
+resource bounds are listed honestly. A concurrency bound that refused calls would add a
+refusal no setting explains to the caller; a bound that queues adds none.
+
+## Decision
+
+1. **One execution lane for the run-to-completion tools.** At most
+   `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32, range 1..1024) of the eight tools above
+   run at once. Further calls wait in arrival order (FIFO). Nothing is refused for being
+   over the limit. The member set is `lanes.EXECUTION_LANE_TOOLS`, pinned by
+   `tests/test_execution_lane.py`.
+2. **Everything else never waits.** Session I/O and `session_kill`, `session_list`,
+   forward listing and closing, `ssh_hosts`, `server_info`, `audit_tail` and
+   `operation_confirm` are outside the lane, so the operator's way to inspect and stop
+   work is never behind it. Spawns and forwards stay outside too: they have their own caps
+   (`RELAY_SHELL_MAX_SESSIONS`, `RELAY_SHELL_MAX_FORWARDS`) and return as soon as the
+   session or forward exists.
+3. **Admission comes after every gate.** A call waits only after the size gate, the deny
+   list, the mode check and the Tier-3 confirmation gate admitted it, so a refusal or a
+   confirmation request is answered at once. The slot covers the work only: it is taken
+   before the opt-in write-ahead `intent` record (so `intent` still means "about to run")
+   and given back as soon as the work returns, raises or is cancelled.
+4. **A call cancelled while waiting never started.** It is audited once, with
+   `action: "cancelled_queued"` and the output `[CANCELLED - not started: queued for an
+   execution slot]`, and counted with `outcome="cancelled_queued"`. It has no `intent`
+   record and no effects. A Tier-3 token it consumed stays consumed: the operation must be
+   confirmed again (fails closed).
+5. **Occupancy is reported, not judged.** `server_info.limits.max_concurrent_calls`,
+   `server_info.execution` (`limit`, `in_flight`, `queued`, `queued_total`,
+   `queue_wait_max_s`), the gauges `relay_shell_execution_in_flight` and
+   `relay_shell_execution_queued`, and the counter `relay_shell_execution_queued_total`.
+
+## Consequences
+
+- Memory and process growth from parallel run-to-completion calls is bounded by the limit
+  times the per-call caps. `ssh_fanout` counts as one call; its own `concurrency` argument
+  (at most 32) bounds the hosts it dials.
+- A call can now wait before it starts. The command's `timeout` measures the command, not
+  the wait; a client deadline shorter than wait plus run cancels the call, and a cancel
+  while waiting is safe (decision 4). With the default limit an attended session is not expected
+  to fill the lane; a deployment that runs large parallel batches can raise the limit or
+  watch `relay_shell_execution_queued`.
+- The wait is bounded in practice: every slot holder ends at its clamped timeout
+  (`RELAY_SHELL_MAX_TIMEOUT`), except transfers called with `timeout=0`, which run until
+  the transfer finishes. Long or unbounded work belongs in `shell_spawn`/`ssh_spawn`,
+  which are outside the lane.
+- ADR 0013's list of what can stop or delay a call gains this entry; it delays, it never
+  refuses.
+
+## Safety and security analysis
+
+Scope: when an admitted run-to-completion call starts. Classification, admission,
+confirmation, audit content and the bounds of a single call are unchanged.
+
+- Losses: **L-1** an unintended or repeated change on a managed host; **L-2** loss of the
+  relay host's availability to the operator (memory or process exhaustion); **L-3** the
+  operator cannot see or stop work in progress.
+- Hazards: **H-1** unbounded concurrent buffering and children (L-2); **H-2** the means to
+  observe and stop work are unavailable while work saturates the server (L-3); **H-3** an
+  audit trail that cannot tell whether a cancelled call ran (L-1).
+- Unsafe control actions and constraints:
+  - **UCA-1** (provided unsafely) admitting an unbounded number of concurrent runs →
+    **SC-1** at most `max_concurrent_calls` run-to-completion calls hold a slot
+    (`test_over_limit_calls_wait_and_control_tools_do_not`,
+    `test_waiters_are_admitted_in_arrival_order`).
+  - **UCA-2** (too late) `session_kill` / `server_info` / `audit_tail` delayed behind
+    queued work → **SC-2** control tools are outside the lane
+    (`test_lane_membership_is_pinned`; `test_over_limit_calls_wait_and_control_tools_do_not`
+    answers `server_info` and `session_list` while the lane is full).
+  - **UCA-3** (too late) a refusal or confirmation request delayed behind queued work,
+    tempting a caller to retry → **SC-3** admission happens after every gate
+    (`test_refusals_never_wait_for_a_slot`).
+  - **UCA-4** (not provided) a slot not given back after a failure, a timeout or a cancel,
+    starving every later call → **SC-4** release in `finally` around the work only
+    (`test_slot_is_released_when_the_work_fails`,
+    `test_slot_is_released_when_the_running_call_is_cancelled`,
+    `test_cancelled_waiter_takes_no_slot`).
+  - **UCA-5** (wrong order) a cancelled waiter recorded like a cancelled run, so the
+    operator cannot tell whether it had effects → **SC-5** a distinct `cancelled_queued`
+    record and no `intent` record (`test_cancel_while_queued_is_audited_as_never_started`).
+- Causal scenarios: **CS-1** a client retries on its own deadline while the first call is
+  still queued and then runs: both may run. The first call's cancellation takes it out of
+  the queue (SC-5 records that it never started) only if the client cancels it; a client
+  that abandons a call without cancelling it can cause a duplicate run, as it can today
+  without the lane. **CS-2** a limit set too low makes ordinary attended use queue; the
+  occupancy gauges and `server_info.execution` show it.
+- Residual: the lane bounds the number of calls, not their cost. A single call can still
+  use its full timeout and output budget, and transfers with `timeout=0` can hold a slot
+  for as long as they run.
+
+## Rejected alternatives
+
+- **Refuse calls over the limit.** It would add a default-on refusal that ADR 0013 rules
+  out, and a refused mutation invites an immediate retry.
+- **One global lane for every tool.** `session_kill` and `server_info` would wait behind the
+  work they are meant to observe or stop (UCA-2).
+- **A lane per tool category with separate limits.** More settings for no measured benefit
+  at this scale; the one lane covers the tools that buffer and hold children.
+- **Bound the wait with its own timeout.** A second deadline next to the command timeout
+  and the client's own deadline adds a third source of "did it run?"; cancellation already
+  ends a wait cleanly.

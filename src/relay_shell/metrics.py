@@ -2,8 +2,9 @@
 
 The audit log is the source of truth for what happened (one JSONL record per
 tool call, output-hashed). Metrics are *only* for dashboards: low-cardinality
-counters for tool-call volume by tool / tier / mode / outcome, plus three
-liveness gauges (active sessions, active forwards, audit-degraded). They live
+counters for tool-call volume by tool / tier / mode / outcome, plus liveness
+gauges (active sessions, active forwards, audit-degraded, execution-lane
+occupancy). They live
 in process memory, reset on restart, and are exposed at ``GET /metrics`` on
 the HTTP transport only.
 
@@ -26,6 +27,9 @@ SECCOMP_NOTIFY_OVERFLOW_TOTAL = "relay_shell_seccomp_notify_overflow_total"
 ACTIVE_SESSIONS = "relay_shell_active_sessions"
 ACTIVE_FORWARDS = "relay_shell_active_forwards"
 AUDIT_DEGRADED = "relay_shell_audit_degraded"
+EXECUTION_QUEUED_TOTAL = "relay_shell_execution_queued_total"
+EXECUTION_IN_FLIGHT = "relay_shell_execution_in_flight"
+EXECUTION_QUEUED = "relay_shell_execution_queued"
 
 # One row per metric, in exposition order (counters first). The lookups below
 # derive from this table.
@@ -45,9 +49,16 @@ _METRICS: tuple[tuple[str, str, str], ...] = (
         "counter",
         "Total tool calls whose syscall-notify per-call cap was hit.",
     ),
+    (
+        EXECUTION_QUEUED_TOTAL,
+        "counter",
+        "Total run-to-completion calls that waited for an execution slot.",
+    ),
     (ACTIVE_SESSIONS, "gauge", "Current count of live local/SSH PTY sessions."),
     (ACTIVE_FORWARDS, "gauge", "Current count of live SSH port forwards."),
     (AUDIT_DEGRADED, "gauge", "1 if the audit sink is degraded; 0 otherwise."),
+    (EXECUTION_IN_FLIGHT, "gauge", "Run-to-completion calls holding an execution slot."),
+    (EXECUTION_QUEUED, "gauge", "Run-to-completion calls waiting for an execution slot."),
 )
 _HELP: dict[str, str] = {name: text for name, _kind, text in _METRICS}
 _TYPES: dict[str, str] = {name: kind for name, kind, _text in _METRICS}
@@ -87,11 +98,13 @@ class Metrics:
     def inc_tool_call(self, *, tool: str, tier: int, mode: str, outcome: str) -> None:
         """Bump the per-tool counter.
 
-        ``outcome`` is one of ``ok|denied|error|confirm_required|cancelled`` - a
-        fixed, bounded label set (``confirm_required`` is the Tier-3 broker's
-        challenge phase, ADR 0009; ``cancelled`` is a call whose caller went
-        away mid-flight), never a user-controlled string, so the counter's
-        label cardinality stays bounded.
+        ``outcome`` is one of ``ok|denied|error|confirm_required|cancelled|
+        cancelled_queued`` - a fixed, bounded label set (``confirm_required`` is
+        the Tier-3 broker's challenge phase, ADR 0009; ``cancelled`` is a call
+        whose caller went away mid-flight; ``cancelled_queued`` one whose caller
+        went away while it waited for an execution slot, so it never started,
+        ADR 0017), never a user-controlled string, so the counter's label
+        cardinality stays bounded.
         """
         labels: _LabelKey = (
             ("mode", mode),
@@ -114,6 +127,11 @@ class Metrics:
         """Bump the seccomp-notify per-call-cap-exceeded counter (no labels)."""
         with self._lock:
             self._counters[SECCOMP_NOTIFY_OVERFLOW_TOTAL][()] += 1
+
+    def inc_execution_queued(self) -> None:
+        """Bump the waited-for-an-execution-slot counter (no labels; ADR 0017)."""
+        with self._lock:
+            self._counters[EXECUTION_QUEUED_TOTAL][()] += 1
 
     def register_gauge(self, name: str, provider: Callable[[], float]) -> None:
         if name not in _TYPES or _TYPES[name] != "gauge":

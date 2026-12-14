@@ -36,6 +36,7 @@ top. Status values:
 | [0015](0015-signed-operator-approval.md) | Operator approval of Tier-3 confirmations with SSH signatures | Accepted | 2026-11-23 | Opt-in `RELAY_SHELL_CONFIRM_APPROVAL=signature`: a confirmation token is armed only by an SSHSIG over the server-issued challenge line, made with an allowed operator key outside the relay, because any approval the host can grant itself the service account (and so the model) can grant too. |
 | [0014](0014-seccomp-launch-and-install-recovery.md) | Fresh-process syscall auditing and installer recovery qualification | Accepted | 2026-10-20 | No threaded-parent Python preexec callback; async monitor cleanup; filter v3; actual disposable installer interruption and full service-state restoration. |
 | [0016](0016-protocol-error-flag.md) | Failed calls carry the MCP `isError` flag | Accepted | 2026-12-14 | A refused, confirmation-pending, failed or timed-out call sets `isError: true` on its result; the text, structured content, audit record and metrics are unchanged. A completed call never does, whatever its exit status. The flag does not mean "no effect" (STPA trace in the ADR). |
+| [0017](0017-bounded-execution-lane.md) | Bounded execution lane, with control tools that never wait | Accepted | 2026-12-14 | At most `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32) run-to-completion calls run at once; more wait in FIFO order after every policy and confirmation gate, none is refused. Session, listing, diagnostic and confirmation tools are outside the lane, so the operator can always inspect and stop work. A call cancelled while waiting is audited `cancelled_queued` (never started). Carries the STPA trace. |
 
 ## When to write an ADR
 
@@ -53,7 +54,7 @@ recipes per case.
 
 ## How to write one
 
-1. Number sequentially. Next free number is **0017**.
+1. Number sequentially. Next free number is **0018**.
 2. Filename pattern: `NNNN-short-slug.md`.
 3. Required header:
 
