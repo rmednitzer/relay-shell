@@ -19,7 +19,9 @@ settings no command is refused for what it does. What it adds is a record and a 
 - **Risk notices:** an admitted Tier 2 (changes state) or Tier 3 (irreversible)
   call, or an SSH call with host-key checking off, ends with a `[NOTICE ...]` line, and
   `server_info.warnings` lists the permissive settings in effect. The tier comes from a regex
-  heuristic: a call without a notice is not thereby safe.
+  heuristic, and a command whose effect its text does not show counts as at least Tier 2
+  ([ADR 0022](adr/0022-classifier-modern-surface.md)): a call without a notice is not
+  thereby safe.
 - **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3
   confirmation step are available and all off by default. The confirmation can require the
   operator's SSH signature ([ADR 0015](adr/0015-signed-operator-approval.md)), and it binds
@@ -73,7 +75,7 @@ that shape how the server behaves:
 
 | Area | Decisions |
 |------|-----------|
-| Posture | [unsandboxed, full-access posture](adr/0002-no-sandbox-full-access.md) (0002), [tiered authority](adr/0003-tiered-authority.md) (0003), [open by default, with unsafe notices](adr/0013-open-by-default-with-unsafe-notices.md) (0013) |
+| Posture | [unsandboxed, full-access posture](adr/0002-no-sandbox-full-access.md) (0002), [tiered authority](adr/0003-tiered-authority.md) (0003), [open by default, with unsafe notices](adr/0013-open-by-default-with-unsafe-notices.md) (0013), [control planes, HTTP APIs and hidden code](adr/0022-classifier-modern-surface.md) (0022) |
 | Audit | [syscall audit channel (seccomp notify)](adr/0006-seccomp-notify-audit-channel.md) (0006), [tamper-evident audit hash chain](adr/0007-audit-hash-chain.md) (0007), [fresh-process syscall auditing](adr/0014-seccomp-launch-and-install-recovery.md) (0014), [shared audit chain](adr/0019-shared-audit-chain.md) (0019) |
 | Tier-3 confirmation | [confirmation broker](adr/0009-tier3-confirmation-broker.md) (0009), [signed operator approval](adr/0015-signed-operator-approval.md) (0015), [confirmation content binding](adr/0020-confirmation-content-binding.md) (0020) |
 | Results and execution | [cancel-safe session teardown](adr/0012-cancel-safe-session-teardown.md) (0012), [`isError` flag on failed calls](adr/0016-protocol-error-flag.md) (0016), [bounded execution lane](adr/0017-bounded-execution-lane.md) (0017), [failure output and unknown outcomes](adr/0018-failure-output-and-unknown-outcomes.md) (0018) |

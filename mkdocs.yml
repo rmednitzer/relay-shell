@@ -109,3 +109,4 @@ nav:
       - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md
       - 0020 · Confirmation content binding: adr/0020-confirmation-content-binding.md
       - 0021 · Readiness and call latency: adr/0021-readiness-and-call-latency.md
+      - 0022 · Classifier modern surface: adr/0022-classifier-modern-surface.md

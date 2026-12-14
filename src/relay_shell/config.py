@@ -105,6 +105,11 @@ class Settings(BaseSettings):
     policy_mode: str = "open"
     policy_deny: str = ""
     policy_allow: str = ""
+    # Least tier of a command whose effect its text does not show: a script or local
+    # program, inline code, eval, a command name built at run time, a program piped into
+    # a shell (ADR 0022). 2 makes `guarded` refuse them; 1 classifies them like any
+    # unrecognised command; 3 also puts them behind the Tier-3 confirmation.
+    policy_opaque_tier: int = Field(default=2, ge=1, le=3)
 
     # Append a one-line `[NOTICE ...]` to the result of a call that ran as Tier 2/3 or with
     # SSH host-key verification off, and report the permissive settings in `server_info`

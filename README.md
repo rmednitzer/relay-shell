@@ -18,7 +18,9 @@ no command is refused for what it does. What it adds is a record and a warning:
 - **Risk notices:** an admitted Tier 2 (changes state) or Tier 3 (irreversible) call, or an
   SSH call with host-key checking off, ends with a `[NOTICE ...]` line, and
   `server_info.warnings` lists the permissive settings in effect. The tier comes from a regex
-  heuristic: a call without a notice is not thereby safe.
+  heuristic, and a command whose effect its text does not show counts as at least Tier 2
+  ([ADR 0022](docs/adr/0022-classifier-modern-surface.md)): a call without a notice is not
+  thereby safe.
 - **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3
   confirmation step are available and all off by default. The confirmation can require the
   operator's SSH signature ([ADR 0015](docs/adr/0015-signed-operator-approval.md)), and it
@@ -138,7 +140,11 @@ first. Classification is a heuristic, not a boundary]
 ```
 
 The classifier is a regex heuristic over the command text, not a parse of the shell language.
-A call without a notice is not thereby safe, and a notice does not block anything.
+A command whose effect the text does not show (a script, inline code, `eval`, a command name
+built from a variable, a program piped into a shell) counts as at least Tier 2; the relay
+reads the local scripts a command runs and classifies what they hold
+([ADR 0022](docs/adr/0022-classifier-modern-surface.md)). A call without a notice is not
+thereby safe, and a notice does not block anything.
 
 Open mode controls command admission; it does not bypass argument validation,
 SSH host verification, transport authentication or resource limits. With the

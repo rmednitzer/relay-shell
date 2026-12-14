@@ -634,6 +634,26 @@ already wait ([ADR 0017](adr/0017-bounded-execution-lane.md)).
   [`tools.md`](tools.md).
 - `readonly` - only Tier 0. Useful for an observation-only client.
 
+A command whose effect its text does not show counts as at least
+`RELAY_SHELL_POLICY_OPAQUE_TIER` (default 2), so `guarded` refuses it unless an allow
+pattern matches ([ADR 0022](adr/0022-classifier-modern-surface.md)). That covers inline
+code (`python3 -c`, `node -e`, `perl -e`), `eval`, a command name built from a variable,
+a program piped into a shell or interpreter, and a script or program outside the system
+directories that the relay could not read. For `shell_exec`, `shell_spawn` and a shell
+`shell_script`, the relay reads the local scripts a command runs (at most 512 KiB each and
+1 MiB in all) and classifies what they hold, so `bash ./cleanup.sh` takes the tier of
+`cleanup.sh`. A script run over SSH is never read. To admit a sanctioned script in
+`guarded`, allow it by name (`^shell_exec \./scripts/deploy\.sh\b`).
+`RELAY_SHELL_POLICY_OPAQUE_TIER=1` restores the behaviour before patterns version 18, and
+`3` puts such commands behind the Tier-3 confirmation.
+
+Cloud and platform CLIs and HTTP APIs are classified by verb: a delete-family verb after
+`aws`, `gcloud`, `az`, `gh`, `helm`, `vault` and similar CLIs is Tier 3, a create or update
+verb is Tier 2, and a read verb is Tier 1; an HTTP `DELETE` is Tier 3 and a `POST`, `PUT`
+or `PATCH` is Tier 2. These rules read command text. A client that holds cloud
+credentials can still act through an SDK or a program the relay does not read, so give an
+AI client credentials scoped to what it needs.
+
 Interactive PTY sessions are classified per input: each `session_send` payload
 is run through the same tier scan as a one-shot command (so a destructive
 keystroke payload like `rm -rf /` is Tier 3 and refused under `guarded`, not
@@ -794,6 +814,7 @@ annotated template. Every setting, with its default:
 | `POLICY_MODE` | `open` | `open`, `guarded`, `readonly` | §8 |
 | `POLICY_DENY` | empty | regex | §8 |
 | `POLICY_ALLOW` | empty | regex | §8 |
+| `POLICY_OPAQUE_TIER` | `2` | 1-3 | §8 |
 | `UNSAFE_NOTICES` | `true` | bool | §8 |
 | `CONFIRM_TIER3` | `false` | bool | §8a |
 | `CONFIRM_TTL` | `120` | 5..3600 s | §8a |

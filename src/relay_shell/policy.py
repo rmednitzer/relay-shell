@@ -15,8 +15,13 @@ Tiers (see docs/adr/0003-tiered-authority.md):
 
 The deny list is enforced first in *every* mode, including ``open``.
 
-The compiled regex tables (Tier 2 / Tier 3 / privilege escalation) live in
-:mod:`relay_shell.patterns`.
+The compiled regex tables (Tier 2 / Tier 3 / privilege escalation / hidden code) live
+in :mod:`relay_shell.patterns`.
+
+A command the tables do not recognise is Tier 1. A command whose effect the text does
+not show (a script or local program, inline code, ``eval``, a command name built at run
+time, a program piped into a shell) is raised to the configured opaque tier, Tier 2 by
+default (ADR 0022): what the classifier cannot see, it does not call reversible.
 """
 
 from __future__ import annotations
@@ -26,8 +31,10 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import patterns
+from .binding import ScriptSources, code_references
 
 __all__ = [
+    "BASIS_OPAQUE",
     "Assessment",
     "Policy",
     "PolicyDecision",
@@ -35,6 +42,7 @@ __all__ = [
     "assess",
     "classify",
     "is_read_only_tool",
+    "opaque_reasons",
 ]
 
 
@@ -89,6 +97,19 @@ def is_read_only_tool(tool: str) -> bool:
 # Tools whose primary effect is to change remote/local state.
 _MUTATING_TOOLS = frozenset({"ssh_upload", "ssh_download", "ssh_forward"})
 
+# Tools whose policy text is a command a shell will run: the ones that can hide code.
+_COMMAND_TOOLS = frozenset(
+    {
+        "shell_exec",
+        "shell_script",
+        "shell_spawn",
+        "ssh_exec",
+        "ssh_spawn",
+        "ssh_fanout",
+        "session_send",
+    }
+)
+
 
 _CONTINUATIONS = frozenset({"\\\n", "\\\r\n"})
 
@@ -115,26 +136,71 @@ BASIS_PRIVILEGE = "matched a privilege-escalation pattern"
 BASIS_STATEFUL = "matched a state-changing pattern"
 BASIS_MUTATING_TOOL = "the tool changes local or remote state"
 BASIS_DEFAULT = "arbitrary command with no state-changing pattern"
+BASIS_OPAQUE = "runs code the classifier cannot see"
+
+# How many script names a basis lists before "and N more".
+_MAX_NAMED = 3
 
 
 @dataclass(frozen=True)
 class Assessment:
     tier: Tier
     basis: str
+    # Why the command's effect is not visible in its text (ADR 0022); empty if it is.
+    opaque: tuple[str, ...] = ()
 
 
-def assess(tool: str, command: str = "") -> Assessment:
+def opaque_reasons(
+    text: str, *, resolved: frozenset[str] = frozenset(), references: bool = True
+) -> list[str]:
+    """Why ``text`` runs code its words do not show, or ``[]``.
+
+    ``references`` also names the scripts and local programs it runs, except those in
+    ``resolved`` (their text was read and is classified with the command).
+    """
+    reasons = patterns.opaque_matches(text)
+    if references:
+        try:
+            refs, complete = code_references(text)
+        except Exception:  # noqa: BLE001 - a parse failure must not fail the call
+            refs, complete = [], False
+        if not complete:
+            reasons.append("a command too long to check for scripts")
+        unread = [ref for ref in refs if ref not in resolved]
+        if unread:
+            shown = ", ".join(unread[:_MAX_NAMED])
+            more = f" and {len(unread) - _MAX_NAMED} more" if len(unread) > _MAX_NAMED else ""
+            reasons.append(f"a script or program it runs ({shown}{more})")
+    return reasons
+
+
+def assess(tool: str, command: str = "", *, scripts: ScriptSources | None = None) -> Assessment:
     """Best-effort tier for ``tool`` given an optional command string, with its basis.
 
-    Conservative: when in doubt it returns the *higher* tier. Classification
-    is advisory in ``open`` mode and enforced in the stricter modes. It is a regex
-    heuristic over the command text, not a parse of the shell language.
+    It is a regex heuristic over the command text, not a parse of the shell language.
+    A command it does not recognise is Tier 1. ``scripts`` holds the text of local scripts
+    the command runs (:func:`relay_shell.binding.read_scripts`); it is classified with the
+    command. The returned ``opaque`` reasons say what the text does not show; the policy
+    applies the configured floor for them (:meth:`Policy.check`).
     """
     if tool in _READ_ONLY_TOOLS:
         return Assessment(Tier.READ_ONLY, BASIS_READ_ONLY)
-    text = _strip_line_continuations(command or "")
+    command_text = _strip_line_continuations(command or "")
+    scripts = scripts or ScriptSources()
+    opaque: tuple[str, ...] = ()
+    if tool in _COMMAND_TOOLS:
+        reasons = opaque_reasons(command_text, resolved=scripts.resolved)
+        for script in scripts.texts:
+            reasons += opaque_reasons(script, references=False)
+        opaque = tuple(dict.fromkeys(reasons))
+    text = "\n".join((command_text, *scripts.texts)) if scripts.texts else command_text
+    tier, basis = _assess_text(tool, text)
+    return Assessment(tier, basis, opaque)
+
+
+def _assess_text(tool: str, text: str) -> tuple[Tier, str]:
     if patterns.matches_tier3(text):
-        return Assessment(Tier.IRREVERSIBLE, BASIS_IRREVERSIBLE)
+        return Tier.IRREVERSIBLE, BASIS_IRREVERSIBLE
     # A privilege wrapper named only by a read-only command is data, unless the line can
     # evaluate text (`echo 'sudo ...' | sh`), in which case it is still scanned.
     if patterns.PRIV_ESC_PATTERN.search(text):
@@ -144,14 +210,14 @@ def assess(tool: str, command: str = "") -> Assessment:
             else patterns.PRIV_ESC_READER_SEGMENT.sub(" ", text)
         )
         if patterns.PRIV_ESC_PATTERN.search(priv_text):
-            return Assessment(Tier.STATEFUL, BASIS_PRIVILEGE)
+            return Tier.STATEFUL, BASIS_PRIVILEGE
     if patterns.matches_tier2(text):
-        return Assessment(Tier.STATEFUL, BASIS_STATEFUL)
+        return Tier.STATEFUL, BASIS_STATEFUL
     if tool in _MUTATING_TOOLS:
-        return Assessment(Tier.STATEFUL, BASIS_MUTATING_TOOL)
+        return Tier.STATEFUL, BASIS_MUTATING_TOOL
     # Anything else (shell_exec/script/spawn, ssh_exec/fanout/spawn, session_send/
     # kill/resize) with no mutating token: Tier 1, never read-only.
-    return Assessment(Tier.REVERSIBLE, BASIS_DEFAULT)
+    return Tier.REVERSIBLE, BASIS_DEFAULT
 
 
 def classify(tool: str, command: str = "") -> Tier:
@@ -168,23 +234,46 @@ class PolicyDecision:
 
 
 class Policy:
-    """Admits or refuses a call based on tier and configured mode."""
+    """Admits or refuses a call based on tier and configured mode.
 
-    def __init__(self, mode: str, deny: str = "", allow: str = "") -> None:
+    ``opaque_tier`` is the least tier of a command whose effect its text does not show
+    (``RELAY_SHELL_POLICY_OPAQUE_TIER``, ADR 0022); ``Tier.REVERSIBLE`` turns the floor off.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        deny: str = "",
+        allow: str = "",
+        opaque_tier: Tier = Tier.STATEFUL,
+    ) -> None:
         self.mode = mode
         self._deny = re.compile(deny) if deny else None
         self._allow = re.compile(allow) if allow else None
+        self.opaque_tier = opaque_tier
 
     def check(
-        self, tool: str, command: str = "", min_tier: Tier = Tier.READ_ONLY
+        self,
+        tool: str,
+        command: str = "",
+        min_tier: Tier = Tier.READ_ONLY,
+        *,
+        scripts: ScriptSources | None = None,
+        opaque: tuple[str, ...] = (),
     ) -> PolicyDecision:
         """Admit or refuse. ``min_tier`` raises the tier a caller knows is warranted
-        but the text cannot show (for example a probe of a host outside the inventory)."""
-        assessment = assess(tool, command)
+        but the text cannot show (for example a probe of a host outside the inventory).
+        ``scripts`` is the text of local scripts the command runs; ``opaque`` adds reasons
+        the tool knows its input is code the classifier cannot read (a python script)."""
+        assessment = assess(tool, command, scripts=scripts)
         tier = max(assessment.tier, min_tier)
         basis = assessment.basis
         if min_tier > assessment.tier:
             basis = "raised by the tool (a target the command text does not show)"
+        reasons = tuple(dict.fromkeys((*opaque, *assessment.opaque)))
+        if reasons and self.opaque_tier > tier:
+            tier = self.opaque_tier
+            basis = f"{BASIS_OPAQUE}: {'; '.join(reasons)}"
         probe = f"{tool} {command}".strip()
 
         if self._deny is not None and self._deny.search(probe):

@@ -778,8 +778,8 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
    are advisory in `open` mode (they drive the audit tier and the `[NOTICE]` text, ADR 0013);
    deny patterns match text, not shell semantics, and provide no containment guarantee.
    A new classification pattern must not make `open` refuse anything.
-5. Keep the pattern linear. The classifier runs synchronously on the event loop before
-   the deny list, so bound every repetition (`{0,N}` rather than `*`/`+` on a class that can
+5. Keep the pattern linear. The classifier runs before the deny list, on the event loop for
+   short inputs (script tools and inputs over 16 KiB run in a worker thread, ADR 0022), so bound every repetition (`{0,N}` rather than `*`/`+` on a class that can
    match whitespace or the pattern's own separator) and never put two adjacent quantifiers
    over overlapping classes. Add a time-ceiling test with a 20-100 KB adversarial payload
    (whitespace runs, repeated `dd `/`rm `) next to the positive/near-miss pair, and run
@@ -1308,6 +1308,27 @@ ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
 and Tier-2 scans. Inputs containing any non-ASCII character retain the original
 Unicode regexes; replacing a published table disables its optimized variant.
 Differential tests cover both paths.
+
+### Control planes, HTTP APIs and hidden code (patterns version 18)
+
+ADR 0022 added Tier-3 and Tier-2 rules for cloud and platform CLIs (by verb), `kubectl
+delete` of namespaces, volumes, CRDs and nodes, and HTTP methods, and an opaque floor
+(`RELAY_SHELL_POLICY_OPAQUE_TIER`, default 2) for commands whose effect the text does not
+show. `patterns.OPAQUE_PATTERNS` names those forms; each has a literal gate in
+`patterns.opaque_matches` so that an input without the gate token skips its
+command-position scan. Scripts and local programs come from `binding.code_references`
+(the ADR 0020 parser, limited to the first 64 KiB of the command); `binding.read_scripts`
+reads the local ones for the classifier.
+
+When adding a form:
+
+- Put the new reason in `OPAQUE_PATTERNS` with a gate in `_OPAQUE_GATES`.
+- Add a positive and a near-miss case to `tests/test_classifier_v18.py`
+  (`test_hidden_code_is_named`, `test_visible_commands_have_no_opaque_reason`).
+- Add a repeated unit to `test_new_patterns_stay_linear`.
+
+A new control-plane CLI goes in `_CONTROL_PLANE_CLIS`. Check that its read verbs stay
+Tier 1 (`test_reading_commands_stay_tier1`).
 
 ### Audit descriptor validation (v0.5.2)
 
