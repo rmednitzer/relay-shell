@@ -440,9 +440,19 @@ typed content must never reach the log.
 add a per-record hash chain ([ADR 0007](adr/0007-audit-hash-chain.md)): each
 record carries `seq`, the previous record's `prev` hash, and its own `chain`
 hash. Default off keeps the record byte-identical; `server_info.audit.chain`
-reports the live state. **One relay process owns one chained log**: a second writer
-keeps its own `seq` / `prev` and forks the chain, which `--verify-audit` reports as
-a break. If the log cannot be written, the chain still advances in memory and the
+reports the live state. **Several relay processes can share one chained log**
+([ADR 0019](adr/0019-shared-audit-chain.md)): every stdio client starts its own relay
+process, and chained writers serialize on an advisory `flock` of `.<log name>.lock` beside
+the log (`.audit.jsonl.lock` by default; mode 0600, created on first use; the leading dot
+keeps it out of the `audit.jsonl*` set the evidence shipper copies and verifies) and continue from each other's last record. The
+directory must let the service create that file; `server_info.audit.chain_lock` is `true`
+when it is held open. If it cannot be opened (a read-only directory, a symlink or a
+non-regular file at that path), the logger keeps the single-process behaviour and a second
+concurrent writer forks the chain, which `--verify-audit` reports as a break. All
+processes sharing a log must use the same `RELAY_SHELL_AUDIT_CHAIN` and
+`RELAY_SHELL_AUDIT_FORMAT`; an unchained writer's records end the chain. The lock is
+advisory and coordinates relay processes only: anything else appending to the file breaks
+the chain, as before. If the log cannot be written, the chain still advances in memory and the
 missing record shows up as a `seq` gap on verification.
 
 **What the chain proves, and what it does not.** From a single file the chain

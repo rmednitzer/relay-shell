@@ -82,7 +82,9 @@ Add an **opt-in, additive** per-record hash chain to the audit log.
   0006 seccomp-notify supervisor). With seccomp-notify off every write runs on
   the event-loop thread and the lock is uncontended; with it on, the lock
   serializes the supervisor thread's `syscall_notify` lines against the
-  tool-call path. It is engaged only when chaining is on.
+  tool-call path. It is engaged only when chaining is on. Across relay processes
+  sharing one log (one per stdio client), an advisory `flock` and a re-read of the
+  tail before each append keep one chain ([ADR 0019](0019-shared-audit-chain.md)).
 - **Offline verification, no new tool, fail-closed.** A new CLI verb
   `relay-shell --verify-audit [--audit-path PATH] [--segment] [--json]`
   walks a file, mirroring `--check-config` and `--verify-deploy`. It is

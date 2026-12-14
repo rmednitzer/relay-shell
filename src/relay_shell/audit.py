@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import gzip
 import json
 import logging
@@ -24,6 +25,7 @@ import stat
 import sys
 import threading
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from io import TextIOWrapper
 from logging.handlers import WatchedFileHandler
@@ -425,9 +427,16 @@ class AuditLogger:
         self.format = fmt
         # `_chain_lock` keeps seq monotonic and prev == previous chain when
         # another thread records (e.g. the seccomp-notify supervisor, ADR 0006).
-        # Never taken when `chain` is off.
+        # `_lock_fd` does the same across relay processes sharing the log (ADR 0019).
+        # Neither is taken when `chain` is off.
         self.chain = chain
         self._chain_lock = threading.Lock()
+        self._lock_fd: int | None = None
+        # True once the cross-process chain lock is held open (ADR 0019).
+        self.chain_lock = False
+        # (st_dev, st_ino, st_size) of the active log after this process's last
+        # chained write; a different value means another writer or a rotation.
+        self._seen: tuple[int, int, int] | None = None
         # Makes "first degraded reason wins" atomic across supervisor threads.
         self._degrade_lock = threading.Lock()
         self._seq = 0
@@ -462,7 +471,80 @@ class AuditLogger:
             self._log.addHandler(echo)
 
         if self.chain and not self.degraded:
-            self._resume_chain()
+            self._open_chain_lock()
+            with self._chain_lock, self._process_lock():
+                self._resume_chain()
+                self._seen = self._stat_active()
+
+    def _open_chain_lock(self) -> None:
+        """Open the advisory lock that chained writers of this log share (ADR 0019).
+
+        Every stdio client starts its own relay process, and all of them append
+        to the same configured log. The lock is ``.<log name>.lock`` beside it,
+        mode 0600, never followed through a symlink and only used when it is a
+        regular file. The leading dot keeps it out of every ``audit.jsonl*`` match:
+        rotated-sibling discovery, the evidence shipper and its verifier. If it
+        cannot be opened the logger keeps the single-process behaviour:
+        ``chain_lock`` stays False, which ``server_info`` reports, and concurrent
+        writers would fork the chain as before. Never raises.
+        """
+        lock_path = Path(self.path).expanduser()
+        lock_path = lock_path.with_name(f".{lock_path.name}.lock")
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except (OSError, ValueError):
+            return
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "audit chain lock is not a regular file")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return
+        self._lock_fd = fd
+        self.chain_lock = True
+
+    @contextlib.contextmanager
+    def _process_lock(self) -> Iterator[None]:
+        """Hold the cross-process chain lock, if there is one, for one append.
+
+        A failed ``flock`` writes the record anyway: audit must never break a
+        caller, and the chain then behaves as it did with one writer.
+        """
+        fd = self._lock_fd
+        locked = False
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+        try:
+            yield
+        finally:
+            if locked and fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _stat_active(self) -> tuple[int, int, int] | None:
+        try:
+            st = Path(self.path).expanduser().stat()
+        except (OSError, ValueError):
+            return None
+        return (st.st_dev, st.st_ino, st.st_size)
+
+    def _sync_chain(self) -> None:
+        """Pick up records another process appended since this one last wrote.
+
+        Called under both locks before each chained append. If the active log is
+        the file this process last wrote and has the size it left, nobody else
+        wrote and the in-memory anchor is current. Otherwise (another writer, a
+        rotation, a truncation) the anchor is re-read from the tail exactly as at
+        startup; a tail that is not a chained record leaves the anchor as it is.
+        """
+        current = self._stat_active()
+        if current is not None and current == self._seen:
+            return
+        self._resume_chain()
 
     def _resume_chain(self) -> None:
         """Continue an existing chain across restarts and log rotation.
@@ -610,16 +692,17 @@ class AuditLogger:
         ``logging`` swallows I/O errors from the handler itself (it reports them to
         stderr and returns), so a write that failed on disk still advances the anchor;
         the missing record then shows up as a ``seq`` gap that ``--verify-audit``
-        reports, which is the intended tamper-evident outcome. One relay process
-        owns one chained log: two writers would each keep their own ``seq`` / ``prev``
-        and fork the chain. ``_chain_lock`` serializes the seccomp-notify supervisor
-        thread against the tool-call path so seq/prev stay monotonic across both
-        writers inside one process.
+        reports, which is the intended tamper-evident outcome. ``_chain_lock``
+        serializes the seccomp-notify supervisor thread against the tool-call path
+        inside one process; the ``flock`` on ``.<log name>.lock`` serializes relay
+        processes sharing the log, and ``_sync_chain`` continues from a record
+        another process appended (ADR 0019).
         """
         with contextlib.suppress(Exception):
             formatter = _FORMATTERS.get(self.format, _format_jsonl)
             if self.chain:
-                with self._chain_lock:
+                with self._chain_lock, self._process_lock():
+                    self._sync_chain()
                     entry["seq"] = self._seq
                     entry["prev"] = self._prev
                     chain = _chain_value(self._prev, entry)
@@ -627,6 +710,7 @@ class AuditLogger:
                     self._log.info(formatter(entry))
                     self._seq += 1
                     self._prev = chain
+                    self._seen = self._stat_active()
             else:
                 self._log.info(formatter(entry))
 

@@ -383,6 +383,7 @@ async def test_server_info_reports_documented_fields(settings: Settings) -> None
     assert "degraded" in info["audit"]
     assert "format" in info["audit"]
     assert "chain" in info["audit"]
+    assert "chain_lock" in info["audit"]
     for limit in (
         "default_timeout",
         "max_timeout",

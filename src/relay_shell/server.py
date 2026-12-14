@@ -1915,6 +1915,9 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                     "degraded": app.audit.degraded,
                     "format": app.audit.format,
                     "chain": app.audit.chain,
+                    # Chained writers in other relay processes are serialized
+                    # (ADR 0019); False with the chain on means they are not.
+                    "chain_lock": app.audit.chain_lock,
                     "intent": cfg.audit_intent,
                 },
                 "confirm": {

@@ -67,7 +67,10 @@ server instructions and `operating_guide`, and the MCP tool annotations
   `RELAY_SHELL_AUDIT_CHAIN=true` for a per-record hash chain
   (`docs/adr/0007-audit-hash-chain.md`) so a *naive* in-place edit,
   insertion, reorder, or interior deletion is detectable with
-  `relay-shell --verify-audit`. The chain is **keyless** by deliberate
+  `relay-shell --verify-audit`. Several relay processes (one per stdio client)
+  share one chain through an advisory lock beside the log (ADR 0019); the lock
+  coordinates relay processes only, so any other writer still breaks the
+  chain. The chain is **keyless** by deliberate
   design (ADR 0007): it is in-record tamper-evidence against accidental or
   unsophisticated corruption and does not depend on the filesystem attribute
   the residual-risk attacker below can clear, but it is **not** a defence
