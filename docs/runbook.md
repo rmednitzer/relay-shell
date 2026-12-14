@@ -830,7 +830,7 @@ The hash-locked tooling files are generated, not hand-edited. To refresh after a
 bump (Renovate proposes updates; regenerate to keep transitive hashes consistent):
 
 ```bash
-uv pip compile requirements-build.in --generate-hashes --python-version=3.14 --output-file=requirements-build.txt
+uv pip compile requirements-build.in --generate-hashes --python-version=3.14 --constraint=requirements.txt --output-file=requirements-build.txt
 uv pip compile requirements-sbom.in --generate-hashes --python-version=3.14 --output-file=requirements-sbom.txt
 uv pip compile requirements-bootstrap.in --generate-hashes --python-version=3.14 --output-file=requirements-bootstrap.txt
 uv pip compile requirements-audit.in --generate-hashes --python-version=3.14 --constraint=requirements.txt --output-file=requirements-audit.txt
