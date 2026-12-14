@@ -177,7 +177,11 @@ These recur in the runbook §3.4 "common review failures" list.
   narrowing an override in `pyproject.toml` over `# type: ignore` in
   the file.
 - No new runtime dependency without a justification in the PR body.
-- Tools never raise into the transport. Always return a bounded string.
+- Tools never raise into the transport. Always return a bounded string. A
+  failure string a work function returns without raising must start with a
+  documented prefix (`[ERROR: `, `[TIMEOUT after `) so `Relay.run` flags the
+  result `isError` (ADR 0016); a new refusal path in the runner calls
+  `outcome.mark_failed()`.
 
 ## License
 

@@ -103,3 +103,4 @@ nav:
       - 0013 · Open by default, with unsafe notices: adr/0013-open-by-default-with-unsafe-notices.md
       - 0014 · Fresh-process auditing and installer recovery: adr/0014-seccomp-launch-and-install-recovery.md
       - 0015 · Signed operator approval: adr/0015-signed-operator-approval.md
+      - 0016 · Protocol error flag: adr/0016-protocol-error-flag.md

@@ -432,3 +432,11 @@ Failures are bounded strings, never exceptions:
   command's process group instead, so its outcome is the partial effects of a killed command.
 - `[ERROR: ExcType: message]` - any other failure.
 - `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget.
+
+The result of a `DENIED`, `CONFIRM REQUIRED`, `TIMEOUT` or `ERROR` call also carries the
+MCP `isError: true` flag ([ADR 0016](adr/0016-protocol-error-flag.md)); the text is the
+same. A completed call does not, whatever the command's exit status (`[exit 3]` is a
+result, not a tool failure), and neither does a completed `ssh_fanout` / `ssh_check` with
+failing hosts inside it. `isError` means the call did not do what was asked, **not** that
+it had no effect: a timeout or a contained error can follow partial changes, so verify
+state before retrying a mutation.
