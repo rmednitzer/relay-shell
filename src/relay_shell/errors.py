@@ -6,7 +6,7 @@ auditable string. These helpers make that consistent.
 
 from __future__ import annotations
 
-__all__ = ["ForwardError", "RelayError", "SessionError", "fmt_exc"]
+__all__ = ["ForwardError", "OutcomeUnknownError", "RelayError", "SessionError", "fmt_exc"]
 
 
 class RelayError(Exception):
@@ -19,6 +19,15 @@ class SessionError(RelayError):
 
 class ForwardError(RelayError):
     """Raised when an SSH port-forward operation fails or hits its cap."""
+
+
+class OutcomeUnknownError(RelayError):
+    """Raised when a remote command may have run but its result was lost.
+
+    The SSH connection failed after the command could have been sent, so the
+    command may not have started, may still be running, or may have finished.
+    Only a refusal before dispatch proves a command did not run (ADR 0018).
+    """
 
 
 def fmt_exc(exc: BaseException) -> str:

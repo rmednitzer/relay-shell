@@ -1,0 +1,140 @@
+# ADR 0018: Failed calls keep the end of their output; lost SSH outcomes are named
+
+- Status: Accepted
+- Date: 2026-12-14
+
+## Context
+
+relay-shell bounds every result. Before this decision the bound was head-only at
+three places:
+
+- The runner cut the body to the call's `max_output` budget (64 KiB by default) and kept
+  the first bytes: `[TRUNCATED - N bytes total, M shown]`.
+- Both executors buffer at most `RELAY_SHELL_MAX_OUTPUT_HARD` bytes (1 MiB) while a command
+  runs (PERF-4) and dropped everything after that.
+- `ssh_fanout` gives each host a small share of the budget and cut each host's output
+  to its head.
+
+The cause of a failure is usually at the end of the output: the compiler error after a
+long build log, the failing step of an upgrade, the stack trace after the progress lines.
+Head-only truncation removed exactly that, so a model operating through relay-shell had
+to re-run a failed command (with `| tail`), and a re-run of a state-changing command is a
+second change.
+
+Timeouts were worse. A timed-out command returned only `[TIMEOUT after Ns]` (with the
+SSH `outcome unknown` text) and dropped everything it had printed, though that output
+shows where the command stalled.
+
+Separately, an SSH connection that failed while a command ran, or after the exec request
+was sent, surfaced as a plain `[ERROR: ConnectionLost: ...]` (and in `ssh_fanout` as
+`[UNREACHABLE: ...]`). Both read as "this did not happen". The command may have started,
+may still be running, or may have finished; only a refusal before dispatch proves it did
+not run.
+
+A comparison with a sibling MCP control plane found that its failure view keeps a bounded
+tail of a failed command's output and that its transport distinguishes a request that
+was refused before dispatch from one whose reply was lost after it was sent, reporting the
+second as an unknown outcome rather than a failure.
+
+## Decision
+
+1. **A failed call keeps its tail.** When a call is flagged failed (ADR 0016) or its command
+   exits non-zero, the runner truncates with `truncate_keep_tail`: three quarters of the
+   budget for the head, one quarter for the tail, and one marker between them,
+   `[TRUNCATED - N bytes total, H head + T tail shown]`. The tail starts on a whole character
+   and, where a line break is near, a whole line. A non-zero exit is still the command's
+   result: it keeps its tail but is **not** flagged `isError`.
+2. **A successful call is unchanged.** Exit 0 (and results with no exit status that are not
+   failures) keep head-only truncation and the existing marker, byte for byte.
+3. **The executors keep a bounded tail while capturing.** stdout and stderr share one head
+   budget of `RELAY_SHELL_MAX_OUTPUT_HARD` (PERF-4, unchanged) and each also keeps a rolling
+   tail of an eighth of it, so a call buffers at most 1.25 × `RELAY_SHELL_MAX_OUTPUT_HARD`. A
+   failed command's captured text is its head, a `[... K bytes not kept ...]` line naming the
+   bytes dropped in between, and its tail; a successful command's is its head, as before.
+   `ssh_fanout` applies the same rule per host.
+4. **A timeout returns what was printed.** `[TIMEOUT after Ns]` (and the SSH `outcome
+   unknown` text) stays first, so the documented prefix and the `isError` check of ADR 0016
+   are unchanged; the output captured before the deadline follows on the next line.
+5. **A lost SSH outcome is named.** In `SshPool.run`, an `asyncssh.ChannelOpenError` (the
+   server refused the session or the exec request: the command did not start) stays an
+   ordinary error. Any other connection failure after the exec request could have been sent
+   raises `OutcomeUnknownError`, whose text carries the same `outcome unknown: ...` guidance as
+   an SSH timeout. `ssh_fanout` reports it as `[ERROR: OutcomeUnknownError: ...]` for that
+   host instead of `[UNREACHABLE: ...]`. `ssh_check` keeps its `UNREACHABLE` label: its probe is
+   `echo ok`, which has no effect to be unknown.
+
+Nothing here refuses a call, changes classification, or adds a confirmation (ADR 0013). The
+audit record still carries the hash and length of the exact text returned; output bodies are
+never logged (`docs/architecture.md`, request lifecycle step 5).
+
+## Consequences
+
+- A model sees why a long command failed without running it again.
+- The text of failed and timed-out results changes, and a client that pinned
+  `[TRUNCATED - N bytes total, M shown]` for a failed call now sees the `H head + T tail` form.
+  The documented prefixes (`[exit N]`, `[TIMEOUT after Ns]`, `[ERROR: `) are unchanged.
+- Peak capture memory per run-to-completion call rises from `MAX_OUTPUT_HARD` to
+  1.25 × `MAX_OUTPUT_HARD` (1.25 MiB by default); with ADR 0017's default of 32 concurrent
+  calls that is at most 40 MiB.
+- Above the capture cap, the reported total in the runner's marker is the size of the captured
+  text, not of everything the command printed; the `[... K bytes not kept ...]` line names
+  the rest. That was already so for successful calls (the cap dropped the rest silently).
+- A connection loss mid-command now reads as "outcome unknown", which tells a client not to
+  retry a mutation blindly. A connection that was dead before the command was requested can
+  also report it when asyncssh only notices at exec time; reporting a not-run command as
+  unknown is the safe direction.
+
+## STPA
+
+Controlled process: an operator's or model's decision to retry, roll back or continue after a
+call. Feedback: the result text and the `isError` flag.
+
+- **Losses.** L-1: an unintended second change (a state-changing command re-run).
+  L-2: a wrong diagnosis acted upon (operating on a state the operator misread).
+- **Hazards.** H-1: the result of a failed call hides its cause, so the caller re-runs the
+  command to see it. H-2: a call whose remote effect is unknown is reported as not having
+  happened, so the caller retries it.
+- **Unsafe control actions.**
+  - UCA-1: re-running a failed state-changing command to read its error (H-1 → L-1).
+  - UCA-2: retrying an SSH command after a connection loss that let it run (H-2 → L-1).
+  - UCA-3: treating a fanout host whose connection dropped as untouched (H-2 → L-2).
+  - UCA-4: reading a tail as the whole output and missing an earlier error (L-2).
+- **Constraints.**
+  - SC-1 (UCA-1): a failed call and a non-zero exit keep a bounded tail and a timeout keeps its
+    partial output. Verified by `tests/test_failure_output.py` (runner, executors, fanout) and
+    `tests/test_shell.py::test_run_command_failure_keeps_the_last_lines`,
+    `test_run_command_timeout_returns_partial_output`.
+  - SC-2 (UCA-2): any SSH connection failure other than a refused channel is reported as
+    `OutcomeUnknownError` with the `outcome unknown` guidance. Verified by
+    `test_ssh_connection_loss_mid_command_is_outcome_unknown`,
+    `test_ssh_connection_loss_while_starting_is_outcome_unknown`,
+    `test_ssh_refused_channel_is_an_ordinary_error`.
+  - SC-3 (UCA-3): `ssh_fanout` never labels an unknown outcome `UNREACHABLE`. Verified by
+    `test_fanout_does_not_call_a_lost_outcome_unreachable`.
+  - SC-4 (UCA-4): the marker names the total and the head and tail sizes, and the capture names
+    the bytes not kept, so a partial view is always visibly partial. Verified by the
+    property tests in `tests/test_failure_output.py`.
+  - SC-5: success output is unchanged and memory stays bounded. Verified by
+    `test_run_command_success_over_cap_stays_head_only`, `test_ssh_success_over_cap_is_unchanged`,
+    `test_runner_success_truncation_is_head_only` and the capture budget tests.
+- **Causal scenarios.** CS-1: a model sees `[exit 2]` and the first 64 KiB of a build log, and
+  runs the build again with `| tail` to find the error (UCA-1, prevented by SC-1). CS-2: a
+  deploy over SSH loses its connection after the remote side started; the client sees
+  `ConnectionLost` and retries (UCA-2, prevented by SC-2).
+- **Residuals.** A local command's tail is whatever it wrote before exiting; buffering by the
+  command itself (stdio not line-buffered when piped) can hold back its last lines on a kill.
+  A model can still retry an unknown outcome; the text tells it not to, nothing stops it
+  (ADR 0013).
+
+## Alternatives considered
+
+- **Keep the tail for every call.** Simpler, and a long successful listing would also show its
+  end. Rejected for now: it changes the result of every successful call, and clients that read
+  the first part of a long successful result (a listing, a file) would get less of it.
+- **A separate tool to fetch more of a result.** It needs results to be stored, and relay-shell
+  deliberately never keeps output bodies.
+- **A new `[OUTCOME UNKNOWN ...]` prefix.** Clearer to read, but a new documented prefix that
+  every client parsing the text would need to learn. `[ERROR: OutcomeUnknownError: ...]` keeps
+  the existing prefix and `isError` behaviour and names the case in the exception type.
+- **Treat every connection error as unknown, including a refused channel.** Safer still, but it
+  hides a definite answer the server gave; a refused channel proves the command did not start.

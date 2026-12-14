@@ -111,7 +111,42 @@ async def test_run_command_output_cap_preserves_exit_code() -> None:
         "head -c 80000 /dev/zero | tr '\\0' z; exit 3", timeout=10, output_cap=500
     )
     assert code == 3
-    assert len(out.encode("utf-8")) <= 500
+    # A failed command also returns a bounded tail (ADR 0018): the head stays
+    # within the cap, the tail within cap // 8, and the gap is named exactly.
+    head, marker_and_tail = out.split("\n\n[... ", 1)
+    gap, tail = marker_and_tail.split(" bytes not kept ...]\n\n", 1)
+    assert len(head.encode("utf-8")) <= 500
+    assert len(tail.encode("utf-8")) <= 500 // 8
+    assert len(head) + int(gap) + len(tail) == 80000
+
+
+async def test_run_command_failure_keeps_the_last_lines() -> None:
+    # The error a long failing command prints last survives the output cap.
+    cmd = "for i in $(seq 1 5000); do echo line-$i; done; echo FINAL-ERROR >&2; exit 2"
+    out, code = await run_command(cmd, timeout=10, output_cap=1000)
+    assert code == 2
+    assert out.startswith("line-1\n")
+    assert out.rstrip().endswith("FINAL-ERROR")
+    assert "bytes not kept" in out
+
+
+async def test_run_command_success_over_cap_stays_head_only() -> None:
+    # A successful command is unchanged by ADR 0018: the kept head, no tail.
+    out, code = await run_command(
+        "for i in $(seq 1 5000); do echo line-$i; done", timeout=10, output_cap=1000
+    )
+    assert code == 0
+    assert "bytes not kept" not in out
+    assert "line-5000" not in out
+    assert len(out.encode("utf-8")) <= 1000
+
+
+async def test_run_command_timeout_returns_partial_output() -> None:
+    # What a command printed before its deadline is returned after the marker.
+    out, code = await run_command("echo started; sleep 5", timeout=1)
+    assert code is None
+    assert out.startswith("[TIMEOUT after 1s]\n")
+    assert "started" in out
 
 
 async def test_run_command_output_cap_with_stdin() -> None:

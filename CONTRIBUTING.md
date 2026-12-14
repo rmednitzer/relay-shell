@@ -177,6 +177,10 @@ These recur in the runbook §3.4 "common review failures" list.
   narrowing an override in `pyproject.toml` over `# type: ignore` in
   the file.
 - No new runtime dependency without a justification in the PR body.
+- Tests never write a deployment's audit log or OAuth state: `tests/conftest.py`
+  fails any test that builds an `AuditLogger` or OAuth store under the default
+  `/var/log/relay-shell` or `/var/lib/relay-shell`. Use `tmp_path` (the `settings`
+  fixture does).
 - Tools never raise into the transport. Always return a bounded string. A
   failure string a work function returns without raising must start with a
   documented prefix (`[ERROR: `, `[TIMEOUT after `) so `Relay.run` flags the

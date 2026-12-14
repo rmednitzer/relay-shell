@@ -241,7 +241,10 @@ Run `command` in parallel across `hosts` (comma/space list, or empty for the who
 inventory). Returns one JSON object with per-host `exit_code` and (truncated) `output`.
 `concurrency` bounds how many SSH connections run at once (clamped to `[1, 32]`, default 8);
 `timeout` (default 30 s) bounds each host's command, and a host that times out reports the
-same `outcome unknown` text as `ssh_exec`. The host list is capped at 100 per call to bound
+same `outcome unknown` text as `ssh_exec`. A host whose command exits non-zero keeps the end of
+its output as well as the start; a host whose connection failed after the command was requested
+reports `[ERROR: OutcomeUnknownError: ...]` rather than `[UNREACHABLE: ...]`, because it may have
+run the command ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)). The host list is capped at 100 per call to bound
 the outbound burst. Tier classification reads `command` like a regular `ssh_exec`:
 `ssh_fanout rm -rf /` is still Tier 3, `ssh_fanout systemctl restart nginx` is Tier 2, and
 the deny list and `guarded`/`readonly` modes see the same probe text as a single-host call
@@ -450,8 +453,19 @@ Failures are bounded strings, never exceptions:
   side may still be running, may have completed, or may have applied part of the change.
   Verify the remote state before retrying a mutation. A local `shell_exec` timeout kills the
   command's process group instead, so its outcome is the partial effects of a killed command.
+  The output captured before the deadline follows the marker line.
+- `[ERROR: OutcomeUnknownError: ...]` - the SSH connection failed after the command was
+  requested. The command may not have started, may still be running, or may have finished; the
+  text carries the same `outcome unknown` guidance as an SSH timeout. A refused channel (the
+  server declined the session or the exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`:
+  that command did not start.
 - `[ERROR: ExcType: message]` - any other failure.
-- `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget.
+- `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget; the first `M` bytes are
+  shown. For a failed call or a non-zero exit the marker sits between the start and the end of
+  the output instead, `[TRUNCATED - N bytes total, H head + T tail shown]`, because the cause of
+  a failure is usually in its last lines. A command whose output exceeded
+  `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran also shows a `[... K bytes not kept ...]` line where
+  bytes were dropped ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
 
 The result of a `DENIED`, `CONFIRM REQUIRED`, `REFUSED`, `TIMEOUT` or `ERROR` call also carries the
 MCP `isError: true` flag ([ADR 0016](adr/0016-protocol-error-flag.md)); the text is the

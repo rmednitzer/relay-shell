@@ -89,8 +89,9 @@ class Settings(BaseSettings):
     max_conns: int = Field(default=256, ge=1, le=4096)
     # Run-to-completion calls (shell_exec, shell_script, ssh_exec, ssh_fanout,
     # ssh_check, ssh_keyscan, ssh_upload, ssh_download) running at once. Each
-    # buffers up to max_output_hard while it runs; more calls wait in FIFO order.
-    # Session, listing, diagnostic and confirmation tools never wait (ADR 0017).
+    # buffers up to 1.25 x max_output_hard while it runs (the head plus the tails
+    # kept for a failed call, ADR 0018); more calls wait in FIFO order. Session,
+    # listing, diagnostic and confirmation tools never wait (ADR 0017).
     max_concurrent_calls: int = Field(default=32, ge=1, le=1024)
     # Calls that may wait for a slot. A waiter holds its arguments (up to max_input),
     # so a call that would join this many waiters is refused at once instead of being
