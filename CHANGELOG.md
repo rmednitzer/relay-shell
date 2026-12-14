@@ -48,6 +48,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Audit packs (`audit/`) no longer name or describe private systems; each redacted pack
+  says so, and runbook §8.20 allows such marked privacy redactions.
 - The monitoring templates (`deploy/monitoring/`) use documentation addresses
   (`192.0.2.10` for the exporter bind, `192.0.2.20` for the scraper) and a placeholder
   interface instead of one deployment's addresses; set your own before installing.

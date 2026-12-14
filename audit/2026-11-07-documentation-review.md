@@ -1,5 +1,8 @@
 # Documentation and Pages review — 2026-11-07
 
+> Redacted 2026-12-14: names and descriptions of private systems were replaced
+> with neutral wording. Findings, dispositions and evidence are unchanged.
+
 ## Scope and baseline
 
 Public repository baseline: `e7f4256b63477fd2da6bcad8d2437d07cc2c17f5`
@@ -8,9 +11,9 @@ documents, including contributor/templates, eight site guides, 15 ADR/index
 files, deployment/dependency/fixture READMEs and frozen audit packs.
 [PR #281](https://github.com/rmednitzer/relay-shell/pull/281) carries the corrections.
 
-Antigravity was invoked through Vertex for a read-only repository and published
-Pages review. Its completed report supplied a coverage manifest and actionable
-findings. Independent review compared proposed corrections with actual source,
+A separate AI coding agent ran a read-only review of the repository and the
+published Pages site. Its completed report supplied a coverage manifest and
+actionable findings. Independent review compared proposed corrections with actual source,
 workflow steps, lock headers and external repository settings. The provider's
 counts, line references and historical descriptions are not authoritative.
 In particular, its claimed missing latest SDK/SSH pin entry in ADR 0001 was

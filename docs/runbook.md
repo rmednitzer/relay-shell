@@ -1100,7 +1100,9 @@ cite them.
   line.
 - **8.20 Engagement packs.** `audit/<date>-engagement.md` is a frozen point-in-time
   record: never retro-edit a landed pack; add a new one per engagement; every fixed
-  finding names its closing PR; findings left open reappear in the next pack.
+  finding names its closing PR; findings left open reappear in the next pack. The one
+  exception is a privacy redaction (names or details of private systems), marked in
+  the pack with its date; findings, dispositions and evidence stay as they were.
 - **8.21 `BACKLOG.md`.** The register of audit-pass deferrals. Add a row per deferred
   finding; close rows by naming the PR, never delete them. Ongoing queue items live in
   §7 here.
