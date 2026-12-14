@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Tier-3 confirmations bind the local files a command runs or reads (ADR 0020). Under
+  `RELAY_SHELL_CONFIRM_TIER3`, the script of an interpreter, the file of `source`/`.`, a
+  program run by path and the `if=` input of `dd` are hashed into the token's operation key,
+  so a file changed after the plan needs a new confirmation. The plan lists the bound files
+  and the references that could not be bound (with the reason), the signed challenge adds a
+  `files` field when there are any, and a confirmed call whose bound file changed while it
+  waited for an execution slot is refused (`action: "confirm_stale"`). The plan, execute and
+  stale records carry a `content` field. With the broker off nothing changes.
 - Opt-in operator approval for Tier-3 confirmations (ADR 0015):
   `RELAY_SHELL_CONFIRM_APPROVAL=signature` with `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS`.
   A plan returns a one-line challenge naming the tool, the redacted arguments, the

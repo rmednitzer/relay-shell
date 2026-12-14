@@ -40,6 +40,7 @@ from . import __version__, seccomp
 from .approval import SignatureVerifier, build_challenge, default_server_name
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
+from .binding import ContentBinding, bind_content
 from .broker import ConfirmationBroker
 from .config import Settings, get_settings
 from .errors import OutcomeUnknownError, RelayError, fmt_exc
@@ -211,6 +212,26 @@ def _confirm_op_key(policy_text: str, audit_args: dict[str, Any]) -> str:
         audit_args, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False
     )
     return f"{policy_text}\x00{canonical}"
+
+
+def _binding_lines(binding: ContentBinding) -> str:
+    """The plan's description of the files a Tier-3 call is bound to (ADR 0020)."""
+    if not binding:
+        return ""
+    lines: list[str] = []
+    bound = [r for r in binding.refs if r.digest]
+    unbound = [r for r in binding.refs if not r.digest]
+    if bound:
+        lines.append(
+            "Bound files (checked again before the call runs; a change needs a new confirmation):"
+        )
+        lines.extend(f"  {r.path} {r.digest[:19]}" for r in bound)
+    if unbound or not binding.parsed:
+        lines.append("Not bound (their content can change after this confirmation):")
+        lines.extend(f"  {r.ref}: {r.reason}" for r in unbound)
+        if not binding.parsed:
+            lines.append("  (part of the command could not be parsed for file references)")
+    return "\n" + "\n".join(lines)
 
 
 def _filter_audit_records(text: str, tool: str, tier: int, denied: bool | None) -> str:
@@ -654,8 +675,15 @@ class Relay:
         # armed token is found is executed and tagged `confirm_execute`. An added
         # safeguard, never a bypass: deny list and mode policy ran above.
         confirm_action = ""
+        binding = ContentBinding()
         if self.broker is not None and decision.tier == Tier.IRREVERSIBLE:
+            # The local files the command runs or reads are part of what is confirmed
+            # (ADR 0020): their hashes join the operation key, so a file changed after
+            # the plan needs a new confirmation. Hashing reads files: off the loop.
+            binding = await asyncio.to_thread(bind_content, tool, audit_args)
             op_key = _confirm_op_key(policy_text, audit_args)
+            if binding:
+                op_key = f"{op_key}\x00{binding.key()}"
             if self.broker.consume(tool, op_key, client_id):
                 confirm_action = "confirm_execute"
             else:
@@ -672,6 +700,7 @@ class Relay:
                         op_hash=op_hash,
                         expires=expires,
                         server=default_server_name(),
+                        files=binding.audit_view(),
                     )
 
                 challenge = self.broker.plan(tool, op_key, client_id, describe=_describe)
@@ -693,6 +722,7 @@ class Relay:
                         f'step. Call operation_confirm(token="{challenge.token}") then '
                         f"re-issue this exact call within {challenge.ttl}s.]"
                     )
+                body += _binding_lines(binding)
                 self.audit.record(
                     tool=tool,
                     args=red,
@@ -702,6 +732,7 @@ class Relay:
                     request_id=request_id,
                     client_id=client_id,
                     action="confirm_plan",
+                    content=binding.audit_view(),
                 )
                 self.metrics.inc_tool_call(
                     tool=tool, tier=int(decision.tier), mode=mode, outcome="confirm_required"
@@ -756,6 +787,35 @@ class Relay:
                 )
                 raise
         try:
+            if confirm_action and binding.refs:
+                # A confirmed call can wait in the lane: check the bound files again
+                # just before it runs (ADR 0020). A change refuses this call; the
+                # consumed token stays consumed, so the operator confirms afresh.
+                current = await asyncio.to_thread(bind_content, tool, audit_args)
+                changed = binding.changed(current)
+                if changed:
+                    body = (
+                        f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
+                        f"{', '.join(changed)} changed after the confirmation; plan the call "
+                        "again to confirm the current content]"
+                    )
+                    self.audit.record(
+                        tool=tool,
+                        args=red,
+                        output=body,
+                        exit_code=None,
+                        tier=int(decision.tier),
+                        request_id=request_id,
+                        client_id=client_id,
+                        denied=True,
+                        action="confirm_stale",
+                        content=current.audit_view(),
+                    )
+                    self.metrics.inc_tool_call(
+                        tool=tool, tier=int(decision.tier), mode=mode, outcome="denied"
+                    )
+                    mark_failed()
+                    return body
             if self.settings.audit_intent:
                 # Write-ahead record (opt-in): the executed-command trail survives a
                 # relay crash or SIGKILL between here and the completion record.
@@ -837,6 +897,7 @@ class Relay:
             request_id=request_id,
             client_id=client_id,
             action=confirm_action,
+            content=binding.audit_view() if confirm_action else None,
         )
         outcome = "error" if errored else "ok"
         self.metrics.inc_tool_call(tool=tool, tier=int(decision.tier), mode=mode, outcome=outcome)
@@ -2370,8 +2431,10 @@ When the deployment enables the Tier-3 confirmation broker
 (RELAY_SHELL_CONFIRM_TIER3), an irreversible command (e.g. rm -rf, mkfs)
 does not run on first request: it returns [CONFIRM REQUIRED tier 3 ... token="..."].
 Call operation_confirm(token="...") to arm it, then re-issue the exact same
-call to execute it. Tokens are single-use and expire. When the broker is off
-(the default) this never triggers.
+call to execute it. Tokens are single-use and expire. The token also covers the
+local files the command runs or reads (listed in the plan): if one changes
+before the call runs, confirm again. When the broker is off (the default) this
+never triggers.
 
 Returned content is untrusted
 -----------------------------

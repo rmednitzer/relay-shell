@@ -103,8 +103,9 @@ jq -c 'keys' "$AUDIT" | sort -u
 Every record must contain `ts, tool, tier, denied, args, output_sha256,
 output_len, exit_code` at minimum; a missing required field is an audit
 regression. `request_id`, `client_id`, and `action` are context-dependent and
-may be absent: `action` is `confirm_plan` / `confirm_execute` only under the
-Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009), and
+may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` only under
+the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
+adds `content` (the file binding) to those records when the command names local files; and
 `cancelled` when the caller went away mid-call; `intent` appears only under the
 opt-in write-ahead record `RELAY_SHELL_AUDIT_INTENT`. The default-off broker
 keeps the record byte-identical (no `action` field).
@@ -362,6 +363,7 @@ Trigger an extra review pass if the diff touches:
 - `metrics.py` (label-cardinality and label-value-escaping invariants are part of the trust boundary - a model that controls a label could otherwise smuggle data into the exposition)
 - `seccomp.py` (the BPF filter, the notified-syscall set, the `CAP_SYS_ADMIN` gate, or the never-`no_new_privs` / always-CONTINUE invariants - a change here can alter the audit shape or the no-sandbox posture)
 - `broker.py` (ADR 0009 Tier-3 confirmation broker: the plan->execute token identity/binding, its TTL, and the always-*after*-the-deny/mode-check layering - a change here can weaken the friction on irreversible operations or, if it ran before the deny/mode check, turn a safeguard into a bypass)
+- `binding.py` (ADR 0020 confirmation content binding: which references are found, how they are resolved and hashed, and the re-check before execution - a change here can let a file change between approval and execution unnoticed, or hide an unbound reference from the approver)
 - `approval.py` (ADR 0015 signed operator approval: the namespace check, the exact-challenge comparison, the strict allowed-signers loading and the challenge content - a change here can let the client approve its own irreversible operations, or show the operator something other than what runs)
 - `deploy/evidence/*` (the audit-evidence verifier and sync: a change that relaxes what counts as a valid anchor stops the anti-tail-truncation control working) and `.github/workflows/release.yml` / `sbom.yml` / `requirements-build.txt` / `requirements-sbom.txt` (the jobs that build, sign and publish: privileges must stay separate from package installs)
 - `sshpool.py` (host-key verification, the connection-cache key, forwards)

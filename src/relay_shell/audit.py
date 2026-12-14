@@ -26,7 +26,7 @@ import sys
 import threading
 import weakref
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from io import TextIOWrapper
 from logging.handlers import WatchedFileHandler
@@ -625,6 +625,7 @@ class AuditLogger:
         client_id: str = "",
         denied: bool = False,
         action: str = "",
+        content: Mapping[str, Any] | None = None,
     ) -> None:
         """Append one audit line. Best-effort; swallows its own errors.
 
@@ -633,7 +634,9 @@ class AuditLogger:
         challenge record and ``confirm_execute`` on the executed record; ADR
         0009). Like ``request_id``/``client_id`` it is written only when
         non-empty, so a default call (and the whole default-off configuration)
-        produces a byte-identical record.
+        produces a byte-identical record. ``content`` is the file binding of a
+        confirmed Tier-3 call (bound paths with their SHA-256, unbound references
+        with the reason; ADR 0020), written only when non-empty.
         """
         entry: dict[str, Any] = {
             "ts": now_iso(),
@@ -651,6 +654,8 @@ class AuditLogger:
             entry["client_id"] = client_id
         if action:
             entry["action"] = action
+        if content:
+            entry["content"] = dict(content)
         self._emit(entry)
 
     def mark_degraded(self, reason: str) -> None:

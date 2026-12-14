@@ -47,7 +47,8 @@ uniformly.
   Tier-3 call never reaches the broker.
 
 - **Bound to the exact operation, not a per-tool parameter.** A token is bound
-  to `sha256(tool \0 op_key)`, where `op_key` is built in `Relay.run` from the
+  to `sha256(tool \0 op_key)` (since ADR 0020 `op_key` also carries the hashes of the
+  local files the command runs or reads), where `op_key` is built in `Relay.run` from the
   command/content probe (`policy_text`) **and** a canonical serialization of the
   full audited argument set (`audit_args`). `policy_text` fixes *what* runs
   (command + stdin + env + script body, via the `_policy_text_*` builders);
