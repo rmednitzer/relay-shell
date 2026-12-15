@@ -735,10 +735,14 @@ RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS=/etc/relay-shell/confirm-signers
 
 A Tier-3 plan then returns a line starting `relay-shell-confirm v1`. The operator saves
 that line to a file on their own machine, reads it (it names the tool, the redacted
-arguments and the expiry), signs it with
+arguments, what runs and where first and in full, and the expiry; other arguments may be
+cut, marked), signs it with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and hands the contents of
 `<file>.sig` back to the client, which passes them to
-`operation_confirm(token=..., signature=...)` and re-issues the call. Keep the signing key
+`operation_confirm(token=..., signature=...)` and re-issues the call. A Tier-3 command or
+script too long to show in full in the line (over 4096 characters rendered) is refused
+instead (`action=confirm_too_large`): split it, or run it as a local script file by path,
+whose content the line binds by hash (ADR 0020). Keep the signing key
 off the relay (a hardware `-sk` key adds touch). The file is read once at startup; any
 unparsable line, wildcard principal, `cert-authority` entry or group/other-writable file
 refuses startup (`relay-shell --check-config` reports it), and so does `signature` without

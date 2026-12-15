@@ -39,13 +39,18 @@ from asyncssh.sshsig import SSHAllowedSignersEntry, import_allowed_signers
 from .util import sha256_hex
 
 __all__ = [
+    "CHALLENGE_ARGS_CHARS",
+    "CHALLENGE_DATA_CHARS",
+    "CHALLENGE_EFFECT_FIELDS",
     "CHALLENGE_PREFIX",
     "MAX_SIGNATURE_CHARS",
     "NAMESPACE",
+    "ChallengeTooLarge",
     "SignatureVerifier",
     "Signer",
     "build_challenge",
     "default_server_name",
+    "render_challenge_args",
     "signature_namespace",
     "token_fingerprint",
 ]
@@ -61,7 +66,65 @@ CHALLENGE_PREFIX = "relay-shell-confirm v1 "
 MAX_SIGNATURE_CHARS = 16_384
 # Bounds the rendered argument summary inside the one-line challenge. The full
 # operation is still bound through `op` (the broker's operation hash).
-_MAX_ARGS_CHARS = 4096
+CHALLENGE_ARGS_CHARS = 4096
+_MAX_ARGS_CHARS = CHALLENGE_ARGS_CHARS
+# The arguments that say what runs, where and on what: the command line, script,
+# interpreter, stdin, text typed into a session, the target host(s), the working
+# directory and the paths or forward spec a transfer acts on. They are rendered first, in
+# this order, and in full: when they alone do not fit in CHALLENGE_ARGS_CHARS the
+# challenge is refused (ChallengeTooLarge), never signed cut (ADR 0015, CS-8).
+CHALLENGE_EFFECT_FIELDS: tuple[str, ...] = (
+    "host",
+    "hosts",
+    "command",
+    "script",
+    "interpreter",
+    "stdin",
+    "data",
+    "cwd",
+    "local",
+    "remote",
+    "spec",
+)
+# Every other argument (env_json, timeout, user, flags) only shapes the call. The server
+# redacts each to this many characters (the audit record's cap) for the challenge, and
+# they follow the effect fields in key order, so they are what the bound cuts, with a
+# marker, and padding in one of them cannot push what runs out of the signed line.
+CHALLENGE_DATA_CHARS = 500
+
+
+class ChallengeTooLarge(ValueError):
+    """The effect-bearing arguments alone do not fit in the challenge line."""
+
+    def __init__(self, rendered: int) -> None:
+        super().__init__(
+            f"the command, script or target of this call renders to {rendered} characters, "
+            f"more than the {_MAX_ARGS_CHARS} a signed challenge shows"
+        )
+        self.rendered = rendered
+
+
+def render_challenge_args(args: Mapping[str, Any]) -> str:
+    """The ``args`` text of a challenge line: effect fields first and whole, then the rest.
+
+    The keys in :data:`CHALLENGE_EFFECT_FIELDS` come first, in that order, then every
+    other key sorted; one compact JSON object. Raises :class:`ChallengeTooLarge` when the
+    effect fields alone render to more than :data:`CHALLENGE_ARGS_CHARS`. Otherwise a
+    line over the bound is cut there and marked, which can only cut the data fields:
+    the rendered effect fields are a prefix of the whole.
+    """
+    effect = {k: args[k] for k in CHALLENGE_EFFECT_FIELDS if k in args}
+    head = json.dumps(effect, separators=(",", ":"), default=str)
+    if len(head) > _MAX_ARGS_CHARS:
+        raise ChallengeTooLarge(len(head))
+    ordered = dict(effect)
+    ordered.update((k, args[k]) for k in sorted(args) if k not in effect)
+    rendered = json.dumps(ordered, separators=(",", ":"), default=str)
+    if len(rendered) > _MAX_ARGS_CHARS:
+        rendered = rendered[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
+    return rendered
+
+
 _MAX_PRINCIPALS = 32
 _SSHSIG_MAGIC = b"SSHSIG"
 _WILDCARD_CHARS = frozenset("*?!")
@@ -76,6 +139,7 @@ def build_challenge(
     expires: str,
     server: str,
     files: Mapping[str, Any] | None = None,
+    redacted: int = 0,
 ) -> str:
     """The single line the operator signs to approve one planned Tier-3 call.
 
@@ -87,12 +151,14 @@ def build_challenge(
     ``files`` is the call's content binding (ADR 0020): the local files it runs
     or reads, with their hash, and the references that could not be bound. It
     is added only when non-empty, so a call with no file references signs the
-    same line as before.
+    same line as before. ``redacted`` is the number of spans redaction replaced in
+    ``args``; when it is not zero the line carries it, so the operator knows the
+    arguments they sign are not the full text (the operation hash still binds it).
+    ``args`` is rendered by :func:`render_challenge_args` (what runs first and whole;
+    :class:`ChallengeTooLarge` when that alone is over the bound).
     """
-    rendered = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
-    if len(rendered) > _MAX_ARGS_CHARS:
-        rendered = rendered[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
-    body = {
+    rendered = render_challenge_args(args)
+    body: dict[str, Any] = {
         "args": rendered,
         "exp": expires,
         "id": token_fingerprint(token),
@@ -105,6 +171,8 @@ def build_challenge(
         if len(rendered_files) > _MAX_ARGS_CHARS:
             rendered_files = rendered_files[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
         body["files"] = rendered_files
+    if redacted > 0:
+        body["redacted"] = int(redacted)
     return CHALLENGE_PREFIX + json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 

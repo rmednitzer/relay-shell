@@ -23,7 +23,7 @@ from hypothesis import strategies as st
 
 from relay_shell import patterns
 from relay_shell.policy import Tier, classify
-from relay_shell.redaction import redact, redact_args
+from relay_shell.redaction import SHELL_FIELDS, redact, redact_args
 
 # --- profiles ---------------------------------------------------------------
 #
@@ -157,6 +157,83 @@ def test_redact_kills_kv_pair(nonce: int, keyword: str, sep: str) -> None:
     out = redact(shape)
     assert patterns.REDACTION_PLACEHOLDER in out, f"placeholder missing in {shape!r} -> {out!r}"
     assert secret not in out, f"secret survived in {shape!r}: {secret!r} -> {out!r}"
+
+
+# --- redact: never removes shell syntax (PATTERNS_VERSION 19) ----------------
+#
+# Commands built from secret prefixes, shell syntax, words and balanced quoted
+# strings without syntax inside: every `;` `&` `|` `<` `>` `(` `)` backtick `$`
+# newline and tab of the input must survive redaction, so a glued command, redirect
+# or substitution can never vanish from the audit record or a signed challenge.
+
+_SYNTAX = ";&|<>()`$\n\t"
+_SHELL_BLOCKS = st.sampled_from(
+    [
+        "token=",
+        "password: ",
+        "pass=",
+        "DB_PASS=",
+        "--password ",
+        "--token=",
+        "-Password ",
+        "Authorization:",
+        "Authorization: Bearer ",
+        "Proxy-Authorization: ",
+        "Cookie: ",
+        "AccountKey=",
+        "?key=",
+        "mysql -p",
+        "sshpass -p ",
+        "redis-cli -a ",
+        "openssl -k ",
+        "ssh-keygen -N ",
+        "smbclient -U u%",
+        "curl -u u:",
+        "https://u:",
+        "redis://:",
+        "@h",
+        "ConvertTo-SecureString ",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+        "hvs.",
+        ";",
+        "&&",
+        "&",
+        "|",
+        ">",
+        "<",
+        "$(",
+        "(",
+        ")",
+        "`",
+        "\n",
+        "\t",
+        "\\!",
+        " ",
+        "x",
+        "abc123",
+        "rm -rf /srv",
+        "A" * 24,
+        "=",
+        "-",
+        "/",
+        "'a b'",
+        '"a b"',
+        "''",
+    ]
+)
+
+
+@given(st.lists(_SHELL_BLOCKS, max_size=24).map("".join))
+def test_redact_never_removes_shell_syntax(command: str) -> None:
+    out = redact(command)
+    kept = [c for c in out if c in _SYNTAX]
+    given_ = [c for c in command if c in _SYNTAX]
+    assert sorted(kept) == sorted(given_), f"{command!r} -> {out!r}"
+    # The same holds for every argument a shell runs, through the audit path (R3).
+    for field in SHELL_FIELDS:
+        shown = redact_args({field: command}, max_len=100_000)[field]
+        assert sorted(c for c in shown if c in _SYNTAX) == sorted(given_), (field, shown)
 
 
 # --- redact_args: structural properties -------------------------------------

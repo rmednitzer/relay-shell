@@ -407,7 +407,19 @@ it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; .
 With `RELAY_SHELL_CONFIRM_APPROVAL=signature` (ADR 0015) the token alone does not
 arm: the plan response adds a one-line challenge (`relay-shell-confirm v1 {...}`
 naming the tool, the redacted arguments, the operation hash, the expiry and, when the call
-refers to local files, their binding in a `files` field), the
+refers to local files, their binding in a `files` field). The arguments that say what runs
+and where (`host`, `hosts`, `command`, `script`, `interpreter`, `stdin`, session `data`,
+`cwd`, `local`, `remote`, `spec`) come first and in full; every other argument (`env_json`,
+`timeout`, `user`, ...) follows in key order, each cut at 500 characters (the audit
+record's cap, marked `...(+N)`), and only these are cut when the line passes 4096
+characters (`...[truncated; bound by op]`). When what runs alone renders to more than 4096
+characters the call is refused: `[REFUSED tier 3 (IRREVERSIBLE): the command, script or
+target of this call renders to N characters, more than the 4096 a signed challenge shows,
+...]` with the `isError` flag, no token, nothing run, audited `action=confirm_too_large`;
+split the work, or run a local script file by path (its content is bound by hash, ADR
+0020). Redaction never removes a command, redirect or substitution from the arguments a
+shell runs, and a `redacted` field gives the number of secret spans replaced when there are
+any; the
 operator signs it on their own machine with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and the client passes the
 `.sig` contents as `signature`. Only a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` and

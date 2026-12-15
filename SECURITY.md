@@ -149,15 +149,45 @@ server instructions and `operating_guide`, and the MCP tool annotations
   URL cannot be told from a path and is not redacted. Compound key variables
   (`SECRET_KEY=`, `DJANGO_SECRET_KEY=`, `ENCRYPTION_KEY=`, `PRIVATE_KEY=`,
   `ACCESS_KEY=`, `SIGNING_KEY=`, `*_KEY_BASE=`) and PGP private-key blocks are covered;
-  positional secrets with no keyword, `password := V` forms and URL user-info tokens with
-  no colon are not. An unquoted value ends at a shell control operator (`;`, `&`, `&&`, `|`,
-  `||`), so a command glued to it (`token=a;rm -rf /srv`) stays visible in the record; the
-  consequence is that an unquoted secret that itself contains one of those characters is cut
-  at the first, and its tail is recorded (quote the value, which the quote-aware rules
-  consume whole). Also covered: `:=` and `=>` assignments, an unterminated PEM private-key
-  block (header and base64 body lines; a command on the next line stays visible), `https://TOKEN@host`
-  user-info with no colon (web schemes, 12 or more characters), and the secret flags of
-  `aws configure set`, `redis-cli -a/--pass`, `unzip|zip -P` and `ldap* -w`. **Input typed into a PTY
+  positional secrets with no keyword (`htpasswd -b f user PW`, `echo PW | sudo -S`,
+  `chpasswd`) are not. **Redaction never hides shell structure** (PATTERNS_VERSION 19): a
+  redacted value is one shell word and ends at an unquoted `;`, `&`, `|`, `<`, `>`, `(`,
+  `)`, backtick, `$(`, whitespace or newline, and the redactor lexes the command (quotes,
+  escapes, substitutions, comments, here-documents) and cuts any redacted span at the first
+  character that is live shell syntax there, including a `$(` or backtick inside double
+  quotes. So a command, redirect or substitution glued to a secret
+  (`curl -H Authorization:x http://h/;rm -rf /srv`, `token=x>/etc/passwd`,
+  `--password "$(rm -rf /srv)"`) stays visible in the record and in a signed challenge; a
+  quoted value with nothing before the substitution is shown as is. This lexing applies
+  only to the arguments a shell runs: `command` (`shell_exec`, `shell_spawn`, `ssh_exec`,
+  `ssh_spawn`, `ssh_fanout`), `script` (`shell_script` with `bash` or `sh`), `stdin` and
+  `session_send` `data`. `stdin` counts as shell text on purpose: the policy classifies it
+  as command text and a shell fed it runs it, so a command hidden in it matters more than
+  the tail of a secret with live shell syntax piped to another program. Every other
+  argument (`env_json`, a `python` script, paths, hosts) is literal data no shell parses:
+  a matched value in it is replaced whole, `$(` and backticks included
+  (`{"PASSWORD": "$(x)"}` records `{"PASSWORD": "[REDACTED]"}`), while a bare value still
+  ends where its rule ends it. An `env_json` value a later shell runs (`PROMPT_COMMAND`) is
+  data too: only a secret-shaped span in it is replaced. A private-key block is
+  recognised only when its body is PEM-shaped (header lines, base64, whitespace), and one
+  that spans unquoted lines (stdin, a here-document) is replaced line by line, keeping the
+  line breaks and any line that is not a single base64 word. The consequences: an unquoted
+  secret that itself contains one of those characters is cut at the first, and its tail is
+  recorded (quote the value, which the quote-aware rules consume whole); a bare
+  `Authorization:` header value is a word, or a scheme and a credential, plus `, word`
+  continuations (a quoted one is replaced up to its closing quote, at any length); and a single word made only of base64 characters on its own line inside a
+  key block is still replaced (the line break stays visible). Also covered: `:=` and `=>`
+  assignments, an unterminated PEM private-key block (header and base64 body lines; a
+  command on the next line stays visible), `https://TOKEN@host` user-info with no colon
+  (web schemes, 12 or more characters), `scheme://:PW@host` with an empty user,
+  `*_PASS=`/`pass=`/`"pass":`, `Cookie:`/`Set-Cookie:` headers, `?key=`/`&key=` query
+  parameters, AWS `Signature=`/`X-Amz-Signature=`, `.netrc` `password`, Vault `hvs.`/`hvb.`/
+  `hvr.` tokens, Discord webhook URLs, and the secret flags of `aws configure set`,
+  `redis-cli -a/--pass`, `unzip|zip -P`, `ldap* -w`, `smbclient -U user%PW` (a
+  backslash-escaped character is part of the password there and in `curl -u user:PW`),
+  `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`, `az login -p` and
+  `nmcli ... password|psk`. `stdin` of `shell_exec` is recorded under the same rules: a
+  secret in it is redacted only when it has one of these shapes. **Input typed into a PTY
   session** has no keyword for any of this to find, so `session_send` input is
   withheld from the audit record when the session is at a secret prompt (the last
   output line reads like one, or the terminal has echo off), and

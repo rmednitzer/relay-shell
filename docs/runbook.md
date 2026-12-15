@@ -104,7 +104,7 @@ Every record must contain `ts, tool, tier, denied, args, output_sha256,
 output_len, exit_code` at minimum; a missing required field is an audit
 regression. `request_id`, `client_id`, and `action` are context-dependent and
 may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` /
-`confirm_full` only under
+`confirm_full` / `confirm_too_large` (signature approval only) only under
 the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
 adds `content` (the file binding) to those records when the command names local files;
 `cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while
@@ -363,7 +363,7 @@ Use for every PR, your own or external.
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
 | `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. |
 | `audit.py`           | Output body never written, only `sha256` + `len`. `degraded` path still degrades, not crashes, and a runtime write failure (not just a bad path at start-up) sets `degraded`, and so does a seccomp-notify monitor that fails open (`mark_degraded`, first reason kept; ADR 0006). With `audit_chain` on, `seq`/`prev`/`chain` are appended under `_chain_lock` and the `flock` of `.<log name>.lock`, after `_sync_chain` picks up other processes' records, and `verify_chain` round-trips (ADR 0007, ADR 0019); the lock file's name never matches `audit.jsonl*`; the default-off path is byte-identical. |
-| `redaction.py`       | Consumes `patterns`; the loop order (URL creds → prefix patterns → whole-match patterns → MySQL family) is unchanged. |
+| `redaction.py`       | Consumes `patterns`; the loop order (URL creds → prefix patterns → whole-match patterns → MySQL family) is unchanged. A redacted span never removes shell syntax: every match is cut at the first character `_shell_states` marks live (`tests/test_redaction_structure.py`, `tests/test_fuzz.py::test_redact_never_removes_shell_syntax`); the lexer and every rule stay linear on 200 KB adversarial input. |
 | `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. |
 | `sshpool.py`         | `known_hosts` arg is validated and, when `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`, may not weaken the server default. The connection cache key includes user, port, verification mode, identity key and jump host; a failed or cancelled connect always releases its single-flight slot. `L:`/`D:` forwards listen on loopback only. Forwards leak-free, including a cancel between binding a listener and tracking it, and between opening an `ssh_spawn` channel and its transport owning it. A caller-supplied host, user and jump hop must be a plain token (`_check_ssh_tokens`): they are substituted into the operator's `ProxyCommand`, so whitespace or a leading `-` would add local argv. In `run`, only `ChannelOpenError` is a definite failure: any other connection error once the exec request could have been sent raises `OutcomeUnknownError`, and output is captured through `util.CaptureBudget` (shared head within the cap, bounded tail per stream) with a timeout's `[TIMEOUT after Ns]` text first (ADR 0018). |
 | `auth/oauth.py`      | File modes (0o700 dir / 0o600 files), atomic save (unique temp, fsync, rename; ownership of the state dir kept when run as root), approval written before the client, lazy expiry, single-client lockdown intact, refusals raised as `RegistrationError`/`TokenError` (never a bare exception), every grant bound to the configured resource. |
@@ -426,8 +426,10 @@ Check these explicitly:
    `len(names) == 22` was not bumped.
 2. **Redaction pattern that eats the next argv token** - quoted/escaped
    values are tested; if you change `REDACTION_PREFIX_PATTERNS` in
-   `patterns.py`, run `tests/test_redaction.py` and
-   `tests/test_patterns.py` and re-read every existing assertion.
+   `patterns.py`, run `tests/test_redaction.py`,
+   `tests/test_redaction_structure.py` and `tests/test_patterns.py` and re-read
+   every existing assertion. A value must end where the shell ends the word:
+   never let it run across `;`, `&`, `|`, `<`, `>`, `(`, `)`, a backtick or `$(`.
 3. **Policy text not including stdin/env in `shell_exec`** - regression
    path: the deny list must see the same text the executor sees. The
    `policy_text` argument to `Relay.run()` is the contract.

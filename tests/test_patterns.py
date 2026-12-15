@@ -642,9 +642,12 @@ def test_redaction_compound_keyword_assignments() -> None:
 def test_pem_redaction_matches_and_is_redos_bounded() -> None:
     import time
 
-    # Still redacts a real PEM private-key block.
+    # Still redacts a real PEM private-key block. v19: this one is unquoted, where each
+    # line would be a separate shell command, so the line breaks stay visible and each
+    # line is replaced; quoted, the block still collapses to one placeholder.
     key = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIBdummy" * 40 + "\n-----END RSA PRIVATE KEY-----"
-    assert redaction.redact(key) == "[REDACTED]"
+    assert redaction.redact(key) == "[REDACTED]\n[REDACTED]\n[REDACTED]"
+    assert redaction.redact(f"echo '{key}'") == "echo '[REDACTED]'"
     # RED-2: many unterminated BEGIN markers must not drive O(n^2) backtracking
     # on the synchronous audit redaction path. The length-bounded matcher is
     # linear; the generous guard catches an O(n^2) regression (this input took

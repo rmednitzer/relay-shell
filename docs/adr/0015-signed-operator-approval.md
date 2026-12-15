@@ -6,6 +6,10 @@
   their content and the challenge line gains a `files` field.
 - 2026-12-15 note (below): the signature's key is checked against the allowed signers
   before any cryptography, and `operation_confirm` verifies once, off the event loop.
+- Amended 2026-12-15 (patterns version 19, CF-1 / AU-1): the challenge's `args` show what
+  runs first and in full (a plan whose command, script or target does not fit is refused),
+  other arguments are cut first, redaction never removes shell syntax from text a shell
+  runs, and the line gains a `redacted` count. See "Note 2026-12-15" below.
 
 ## Context
 
@@ -44,9 +48,12 @@ confirmation token can be armed only with an SSH signature (SSHSIG, as made by
   unchanged: the signature replaces only *who may arm*.
 - **What the operator signs is what runs.** The plan response carries one ASCII
   line: `relay-shell-confirm v1 {"args":…,"exp":…,"id":…,"op":…,"server":…,"tool":…}`.
-  `args` is the redacted audit view (no raw secret reaches the operator's
-  terminal or the signed file); `op` is the broker's `sha256(tool \0 op_key)`
-  binding over the un-redacted command and every argument; `id` is the token
+  `args` is the redacted arguments (no raw secret reaches the operator's
+  terminal or the signed file; since 2026-12-15 what runs comes first and whole, other
+  arguments are cut first, shell syntax is never redacted away and a `redacted` count is
+  added, see the note below); `op`
+  is the broker's `sha256(tool \0 op_key)` binding over the un-redacted command and
+  every argument; `id` is the token
   fingerprint the audit record uses; `exp` is the wall-clock expiry. The broker
   stores the line with the token and verifies the signature over exactly that
   line (with or without a trailing LF/CRLF, the only encodings a saved file can
@@ -107,6 +114,34 @@ response (challenge line), the arm response, the audit records.
   description and asks for a signature over the real line. Mitigation: the line
   itself names the command and target; the operator must read the line they sign,
   not the model's summary. Residual, documented.
+- CS-8 (H-4, inaccurate feedback, 2026-12-15) the line itself misrepresents the
+  operation: its `args` were the audit view, so a secret-shaped span could swallow a
+  glued command (`curl -H Authorization:x http://h/;rm -rf /srv` showed as `curl -H
+  Authorization:[REDACTED]`), a fake key block or a quoted `--password "$(...)"` could
+  wrap one, and the 500-character per-value cap cut a long command before its
+  destructive tail; with a 4096-character cap per value instead, arguments rendered in key
+  order let padding in `env_json` fill the line so it ended before `script`. SC-4a: the
+  arguments that say what runs and where (`approval.CHALLENGE_EFFECT_FIELDS`: host(s),
+  command, script, interpreter, stdin, session data, cwd, transfer paths, forward spec) are
+  rendered first and whole; every other argument follows in key order, cut at 500
+  characters (`...(+N)`), and only those are cut when the line passes 4096 characters
+  (`[truncated; bound by op]`); when what runs alone renders to more than 4096 characters
+  the plan is refused (`ChallengeTooLarge`: `[REFUSED tier 3 ...]`, `isError`, no token,
+  audited `action=confirm_too_large`), never signed cut. Redaction never removes shell
+  syntax from an argument a shell runs (each redacted span ends at the first live `;` `&`
+  `|` `<` `>` `(` `)`, backtick, `$(`, newline or tab, judged against the command's
+  quoting); a data argument (`env_json`) is not shell and a matched value in it is replaced
+  whole. The line carries `"redacted": N` when N spans were replaced, so the operator knows
+  what they read is not the full text. Tests: `tests/test_confirm_signature.py::
+  test_server_challenge_shows_what_runs`, `test_challenge_states_how_many_spans_were_redacted`,
+  `test_padding_in_env_json_cannot_push_the_script_out_of_the_challenge`,
+  `test_a_script_too_long_for_the_challenge_is_refused`,
+  `tests/test_redaction_structure.py`, `tests/test_fuzz.py::
+  test_redact_never_removes_shell_syntax`. Residual: a word made only of base64 characters
+  on its own line inside an unquoted private-key block is still replaced (its line break
+  stays), and a data argument is shown cut (marked); `op` binds both. A Tier-3 call whose
+  command or script is longer than the line can show cannot be approved by signature: it
+  must be split or run as a local script file, whose content `files` binds (ADR 0020).
 - CS-5 (H-2, conflicting controller) a model with root edits the allowed-signers
   file and restarts the service to load its own key. Not prevented (ADR 0002: the
   service account is the boundary). Made visible: the file is read only at
@@ -166,6 +201,29 @@ work was done on the event loop with a key the caller chose (UCA-8, CS-7). Now:
   only when the same signature was verified for that entry, re-checking under the lock
   that the token is live and the client's. A signature that did not verify is not
   verified again.
+
+## Note 2026-12-15: the challenge shows what runs
+
+The plan response's line was built from the audit view of the arguments: redacted and
+capped at 500 characters per value. H-4 ("the operator approves an operation they were
+shown inaccurately") was mitigated only by the operator reading the line, and the line
+could hide a glued or wrapped sub-command (CS-8). The server now redacts the arguments
+for the challenge separately (`server._challenge_args`, `redaction.redact_args_counted`):
+what runs and where (`approval.CHALLENGE_EFFECT_FIELDS`) with the challenge's whole
+4096-character bound as the cap (`approval.CHALLENGE_ARGS_CHARS`), every other argument
+with the audit record's 500 (`approval.CHALLENGE_DATA_CHARS`). `approval.
+render_challenge_args` puts the effect fields first, in a fixed order, then the rest in key
+order, so the line's bound can only cut data, never what runs (a per-value cap equal to the
+line's bound alone let 4 KiB of `env_json` padding push `script` out of the line). When the
+effect fields alone do not fit, the server refuses the plan before a token is minted
+(`ChallengeTooLarge`, `action=confirm_too_large`), so the operator never signs a cut
+command; this applies only with `RELAY_SHELL_CONFIRM_APPROVAL=signature`, and the
+token-only broker and open mode are unchanged. Redaction keeps shell structure in the
+arguments a shell runs (`command`, `script` of a shell interpreter, `stdin`, session
+`data`; `redaction.SHELL_FIELDS`) and treats every other argument as data, where a `$(` is
+part of a value, not syntax (patterns version 19). The line gains `"redacted": N` only when
+N is not zero and stays one deterministic ASCII line; the order of `args` changed from key
+order to effect-first. The audit record keeps its 500-character cap.
 
 ## Consequences
 

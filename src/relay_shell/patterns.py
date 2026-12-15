@@ -218,7 +218,23 @@ __all__ = [
 #      text does not show (eval, a command name built from an expansion, a program read
 #      from a pipe or process substitution, inline code of a non-shell interpreter, a
 #      here-document program); the policy raises those to RELAY_SHELL_POLICY_OPAQUE_TIER.
-PATTERNS_VERSION = "18"
+# v19: redaction never hides shell structure (AU-1, CF-1; every case reproduced against
+#      v18). The bare `Authorization:` value ran to the end of the line through `;`, `&`,
+#      `|`, `>`, `$(`, a backtick, a tab and `)`, so `curl -H Authorization:x http://h/;rm
+#      -rf /srv` was recorded (and shown in a signed challenge) as `curl -H
+#      Authorization:[REDACTED]`; the other bare values stopped at `;&|` only, so
+#      `token=x>/etc/passwd` and `token=x$(rm -rf /srv)` hid the redirect and the
+#      substitution; and the PEM rule accepted any text between BEGIN and END markers. Every
+#      bare value is now a shell word that ends at an unquoted `;` `&` `|` `<` `>` `(` `)`,
+#      backtick, `$(`, whitespace or newline; the PEM body must be PEM-shaped (base64,
+#      whitespace, header lines). `redaction.redact` also lexes the text and cuts any
+#      redacted span at the first character that is live shell syntax there, so a quoted
+#      branch cannot carry a `$(...)` or a following command away. New shapes (AU-6):
+#      `*_PASS=`/`pass=`/`"pass":`, `scheme://:PW@host`, `Cookie:`/`Set-Cookie:` headers,
+#      `?key=`/`&key=`, `Signature=<64 hex>`, netrc `password`, `nmcli ... password|psk`,
+#      `smbclient -U user%PW`, `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`,
+#      `az login -p`, Vault `hvs.`/`hvb.`/`hvr.` tokens and Discord webhook URLs.
+PATTERNS_VERSION = "19"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -233,31 +249,64 @@ REDACTION_PLACEHOLDER = "[REDACTED]"
 # the operator is data, so it is still consumed whole. The bounded possessive run keeps
 # the lookahead linear. Accepted limit: an unquoted secret that really contains one of
 # these characters is cut at the first one and its tail stays visible.
-_VALUE_RUN = r"""(?:[^\s"'\r\n]{1,256}+(?=["'])|(?:\\[;&|]|[^\s"'\r\n;&|])+)"""
+#
+# v19: the unquoted alternative is `_WORD`, one shell word: escaped characters, unquoted
+# characters other than whitespace, quotes and `; & | < > ( ) ` $(`, and quoted segments.
+# It ends where the shell would end the word or start other syntax, so a redirect
+# (`token=x>/etc/passwd`), a substitution (`token=x$(rm -rf /srv)`) or a backtick stays in
+# the record. Its alternatives start with disjoint characters, so it is linear. A `$(` or
+# backtick inside a double-quoted segment is cut off by `redaction.redact`, which lexes the
+# text; so is anything the quote-closed alternative takes that is live syntax in context.
+_WORD = r"""(?:\\.|\$(?!\()|'[^'\r\n]*'|"(?:\\.|[^"\\\r\n])*"|[^\s"'\\$;&|<>()`])+"""
+_VALUE_RUN = r"""(?:[^\s"'\r\n]{1,256}+(?=["'])|""" + _WORD + ")"
+
+# Header value (Authorization, Proxy-Authorization, Cookie, Set-Cookie), in three shapes:
+#
+#   1. Quoted CLI flag    ->  `-H "Authorization: Bearer X"`
+#   2. JSON dict literal  ->  `{"Authorization": "Bearer X"}`
+#      Both run to the closing quote. When the header name is preceded by a quote (group
+#      `hq`) or the value opens with one (group `vq`) the run has no length bound: each
+#      such run starts after a quote and stops at the next one, so the runs never overlap
+#      and the rule stays linear. With neither, the run is bounded at 4096 characters,
+#      which keeps a quote-free line full of `authorization:` prefixes linear; a longer
+#      value falls through to 3.
+#      The optional `["']?` in the prefix spans the quote-colon-quote transition.
+#   3. Bare value         ->  `Authorization: Bearer X`, `curl -H Authorization:X`
+#      A word (`_HEADER_TOKEN`: no whitespace, quote, comma or shell syntax), a second word
+#      when a space or an opening quote precedes it (the scheme and its credential), then
+#      any number of `, word` continuations: AWS Signature v4 and Digest put a secret after
+#      a comma. The value ends at anything else, so `Authorization:x http://h/;rm -rf /srv`
+#      keeps the URL and the command, and a tab, `$(`, backtick, `)` or redirect is never
+#      consumed (v19; before, the value ran to the end of the line). A quoted value whose
+#      closing quote lies beyond the redaction scan window lands here too, and still loses
+#      its scheme and credential.
+_HEADER_TOKEN = r"""(?:\\.|\$(?!\()|[^\s"',\\$;&|<>()`])++"""
+_HEADER_QUOTED_BEFORE = r"(?:(?<=[\"'])(?P<hq>)|)"
+_HEADER_VALUE = (
+    r"(?:(?(hq)[^\"'\r\n]++(?=[\"'])"
+    r"|(?(vq)[^\"'\r\n]++(?=[\"'])|[^\"'\r\n]{1,4096}+(?=[\"'])))"
+    r"|(?:(?<=[\s\"'])" + _HEADER_TOKEN + r"(?:[ ]+(?!-)" + _HEADER_TOKEN + r")?"
+    r"|(?<![\s\"'])" + _HEADER_TOKEN + r")"
+    r"(?:[ ]*,[ ]*" + _HEADER_TOKEN + r")*+)"
+)
 
 REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Authorization / Proxy-Authorization header value, in three shapes:
-    #
-    #   1. Bare HTTP header  ->  `Authorization: Bearer X`
-    #      Value runs until a line break or shell control operator.
-    #   2. Quoted CLI flag    ->  `-H "Authorization: Bearer X"`
-    #      Value stops at the surrounding closing quote.
-    #   3. JSON dict literal  ->  `{"Authorization": "Bearer X"}`
-    #      The optional `["']?` in the prefix spans the quote-colon-quote
-    #      transition; the value runs to the closing inner quote.
-    #
-    # The terminator set deliberately excludes `,`: AWS Signature v4
-    # (`Credential=..., SignedHeaders=..., Signature=<hex>`) and other
-    # comma-separated schemes put the secret (the Signature) AFTER a comma.
-    # The trade-off is that `Authorization: ..., otherfield=val` over-scrubs
-    # `otherfield=val`: audit-fidelity loss, not a leak.
+    # Authorization / Proxy-Authorization header value (see `_HEADER_VALUE`). The
+    # trade-off of the comma continuation is that `Authorization: x, otherfield=val`
+    # over-scrubs `otherfield=val`: audit-fidelity loss, not a leak.
     (
         re.compile(
-            r"(?i)\b(?P<prefix>(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)"
-            r"(?:"
-            r"[^\"'\r\n]+(?=[\"'])"
-            r"|[^\r\n\"']+?(?=(?:;\s|\s;|\s(?:&&|\|\||\|)\s|[\r\n]|$))"
-            r")"
+            r"(?i)" + _HEADER_QUOTED_BEFORE + r"\b(?P<prefix>(?:proxy-)?authorization"
+            r"[\"']?\s*[:=]\s*(?P<vq>[\"'])?)" + _HEADER_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    # Cookie / Set-Cookie header value (v19): a session cookie is a bearer credential.
+    # Colon separator only, so `--cookie=FILE` and `cookie=1` are not headers.
+    (
+        re.compile(
+            r"(?i)" + _HEADER_QUOTED_BEFORE + r"\b(?P<prefix>(?:set-)?cookie"
+            r"[\"']?\s*:\s*(?P<vq>[\"'])?)" + _HEADER_VALUE
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -280,13 +329,13 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?i)(?P<prefix>(?:api[_-]?key"
             r"|(?:secret|private|access|signing|encryption|master)[_-]?key(?:[_-]?base)?"
-            r"|secret|token|password|passwd|pwd|credential)"
+            r"|secret|token|password|passwd|pwd|credential|(?<![A-Za-z0-9])pass)"
             r"[\"']?\s*(?::=|=>|[:=])\s*(?P<q>[\"']))"
             r"(?:\\.|(?!(?P=q))[^\\\r\n])*"
         ),
         r"\g<prefix>[REDACTED]",
     ),
-    # token=... / api[_-]?key=... / password: ...  (also the JSON-quoted-key
+    # token=... / api[_-]?key=... / password: ... / DB_PASS=... (also the JSON-quoted-key
     # shape `"password": "x"`). The separator tolerates an optional quote on
     # either side (`["']?`), mirroring the Authorization rule, so `"password"`
     # (a `"` between the keyword and the `:`) still anchors (RED-6). The value
@@ -301,7 +350,7 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?i)(?P<prefix>(?:api[_-]?key"
             r"|(?:secret|private|access|signing|encryption|master)[_-]?key(?:[_-]?base)?"
-            r"|secret|token|password|passwd|pwd|credential)"
+            r"|secret|token|password|passwd|pwd|credential|(?<![A-Za-z0-9])pass)"
             r"[\"']?\s*(?::=|=>|[:=])\s*[\"']?)" + _VALUE_RUN
         ),
         r"\g<prefix>[REDACTED]",
@@ -324,7 +373,7 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # the `;` segment separator (or whitespace/quote), preserving the rest of
     # the connection string.
     (
-        re.compile(r"(?i)(?P<prefix>(?:account|sharedaccess)key\s*=\s*)[^;\s\"']+"),
+        re.compile(r"(?i)(?P<prefix>(?:account|sharedaccess)key\s*=\s*)[^;\s\"'&|<>()`$]+"),
         r"\g<prefix>[REDACTED]",
     ),
     # Azure SAS token signature (RED-3): the `sig=` query parameter is the HMAC
@@ -332,6 +381,22 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # `sign=` cannot match) and a 20+ char url-encoded base64 body.
     (
         re.compile(r"(?i)(?P<prefix>[?&]sig=)[A-Za-z0-9%/+]{20,}"),
+        r"\g<prefix>[REDACTED]",
+    ),
+    # A `key=` query parameter (v19): `?key=` / `&key=` is how Google, Maps, YouTube
+    # and many other HTTP APIs take an API key. The value is a URL query value; an
+    # escaped character is part of it (`abc\!def`), except an escaped `&` or `#`, which
+    # still ends the query value.
+    (
+        re.compile(r"(?i)(?P<prefix>[?&]key=)(?:\\[^\s&#]|[^\s&#\"'\\$;|<>()`])+"),
+        r"\g<prefix>[REDACTED]",
+    ),
+    # The 64-hex request signature of AWS Signature v4 (v19): `Signature=` in an
+    # Authorization header, `X-Amz-Signature=` in a presigned URL. A bare header value
+    # stops at the `;` of `SignedHeaders=host;x-amz-date`, so the signature after it
+    # needs its own rule.
+    (
+        re.compile(r"(?i)(?P<prefix>\b(?:x-amz-)?signature=)[0-9a-f]{64}\b"),
         r"\g<prefix>[REDACTED]",
     ),
     # CLI-style flags: ``--password value``, ``--token=value``,
@@ -353,7 +418,8 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
                 --?(?!(?:no|ask|prompt|skip|use|with|show|hide)[-_])
                 (?:[A-Za-z0-9]+[-_]){0,6}
                 (?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|credentials?
-                  |secret[_-]?key|secret[_-]?access[_-]?key)
+                  |secret[_-]?key|secret[_-]?access[_-]?key
+                  |(?:src|dest)?(?:store|key)pass)   # keytool -storepass / -keypass (v19)
                 [=\ \t]+
             )
             (?:
@@ -372,15 +438,13 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
                                         # leak) in the genuinely-unterminated case,
                                         # matching the Authorization rule's tradeoff.
               | '[^\r\n]*                # unterminated single-quote (as above)
-              | (?:-(?!-)|(?!--))(?:\\.|[^\s;&|])+
-                                        # bare value, treating \\<char> as one unit
-                                        # (so an escaped `\;` stays inside it) and
-                                        # stopping at an unquoted shell control
-                                        # operator (v15); allow single-dash-prefixed
-                                        # secrets (-abc) but still reject the next
-                                        # long option (--host)
-            )
-            """,
+              | (?:-(?!-)|(?!--))       # bare value (`_VALUE_RUN`, one shell word
+                                        # that stops at shell syntax, v15/v19);
+                                        # allow single-dash-prefixed secrets (-abc)
+                                        # but still reject the next long option
+            """
+            + _VALUE_RUN
+            + ")",
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -400,9 +464,10 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             (?:
                 "(?:[^"\\]|\\.)*"          # double-quoted secret
               | '(?:[^'\\]|\\.)*'          # single-quoted secret
-              | (?![-$])[^\s;&|]+         # bare literal (not a switch, not a $var)
-            )
-            """,
+              | (?![-$])                  # bare literal (not a switch, not a $var)
+            """
+            + _WORD
+            + ")",
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -413,7 +478,12 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 # one consumed to the end of the line (the closing quote is missing or lies beyond the
 # redaction scan window, so the remainder is still secret), else a bare word that stops
 # at a shell control operator. Same shape as the generic CLI-flag rule.
-_SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|[^\s;&|]+)"""
+_SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|""" + _WORD + ")"
+
+# The password half of `user:PASSWORD` / `user%PASSWORD`: `_WORD` without its quoted
+# segments (an opening quote before the user name closes after the password, so a quote
+# ends it). An escaped character is one unit, so `abc\!def` and `\!abc` are taken whole.
+_PASSWORD_RUN = r"""(?:\\.|\$(?!\()|[^\s"'\\$;&|<>()`])+"""
 
 # Command-scoped credential flags (v12). Each is anchored on its command with a
 # bounded gap, because the flags are overloaded (`-u` is a uid in `docker exec`,
@@ -422,12 +492,14 @@ _SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|[^\s;&|]+)"""
 # every rule linear on adversarial input.
 COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # curl / wget / httpie: `-u user:pass`, `--user user:pass`, `--proxy-user ...`.
-    # Only the password half is collapsed; the user name is kept.
+    # Only the password half is collapsed; the user name is kept. The password is
+    # `_PASSWORD_RUN`: a backslash-escaped character is one unit of it (`abc\!def`,
+    # `\!abc`), as in `_WORD`, so a password is not cut, or skipped, at a backslash.
     (
         re.compile(
             r"(?i)(?P<prefix>(?<![\w-])(?:curl|wget|xh|httpie)\b[^|;&\n]{0,512}?"
             r"(?<![A-Za-z0-9-])(?:-u|--user|--proxy-user)(?:=|\s+)[\"']?[^\s:\"']+:)"
-            r"[^\s\"';&|]+"
+            + _PASSWORD_RUN
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -450,7 +522,7 @@ COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # openssl: `-pass pass:SECRET`, `-passin pass:...`, `-passout pass:...`
     # (`env:` / `file:` / `stdin` forms carry no secret and are left alone).
     (
-        re.compile(r"(?i)(?P<prefix>(?<![A-Za-z0-9])-pass(?:in|out)?\s+pass:)[^\s;&|]+"),
+        re.compile(r"(?i)(?P<prefix>(?<![A-Za-z0-9])-pass(?:in|out)?\s+pass:)" + _WORD),
         r"\g<prefix>[REDACTED]",
     ),
     # v16: secret flags of other CLIs, each anchored on its command because the short
@@ -488,6 +560,64 @@ COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\g<prefix>[REDACTED]",
     ),
+    # v19 (AU-6): more secret flags, each anchored on its command for the same reason.
+    #   smbclient / rpcclient / ... -U user%PASSWORD (the user name is kept)
+    (
+        re.compile(
+            r"(?P<prefix>\b(?:smbclient|rpcclient|smbcacls|smbget|smbmap)\b[^|;&\n]{0,256}?"
+            r"(?<![A-Za-z0-9-])(?:-U|--user)(?:=|[ \t]*)[\"']?[^\s%\"';&|]+%)" + _PASSWORD_RUN
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    #   openssl enc -k PASSWORD / -K HEXKEY (`-kfile` names a file and is left alone)
+    (
+        re.compile(
+            r"(?P<prefix>\bopenssl\b[^|;&\n]{0,256}?(?<![A-Za-z0-9-])-[kK][ \t]+)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    #   ssh-keygen -N NEW_PASSPHRASE and -P OLD_PASSPHRASE: two rules, so both are
+    #   collapsed when one call carries both. An empty `''` is left visible.
+    (
+        re.compile(
+            r"(?P<prefix>\bssh-keygen\b[^|;&\n]{0,256}?(?<![A-Za-z0-9-])-N[ \t]*)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?P<prefix>\bssh-keygen\b[^|;&\n]{0,256}?(?<![A-Za-z0-9-])-P[ \t]*)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    #   az login -p PASSWORD (`--password` is covered by the generic flag rule)
+    (
+        re.compile(
+            r"(?P<prefix>\baz[ \t]+login\b[^|;&\n]{0,256}?"
+            r"(?<![A-Za-z0-9-])-p[ \t=]+)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    #   nmcli ... password PW / wifi-sec.psk PW / 802-1x.password PW (keyword, a space,
+    #   the value: a bare `password PW` is too common in prose to redact unscoped)
+    (
+        re.compile(
+            r"(?i)(?P<prefix>\bnmcli\b[^|;&\n]{0,256}?(?<![\w.-])"
+            r"(?:password|psk|wifi-sec\.psk|802-11-wireless-security\.psk|802-1x\.password)"
+            r"[ \t]+)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
+    #   .netrc entry: `machine HOST [login USER] password PW`, `login USER password PW`,
+    #   `default [login USER] password PW`
+    (
+        re.compile(
+            r"(?i)(?P<prefix>(?:\bmachine[ \t]+[^\s;&|]+[ \t]+(?:login[ \t]+[^\s;&|]+[ \t]+)?"
+            r"|\bdefault[ \t]+(?:login[ \t]+[^\s;&|]+[ \t]+)?"
+            r"|\blogin[ \t]+[^\s;&|]+[ \t]+)password[ \t]+)" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
 )
 
 
@@ -502,14 +632,24 @@ COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 # Whole-match collapses: a provider token has no non-secret prefix worth
 # keeping. They are the safety net for secrets that arrive *bare* (a JSON
 # body, a log line, a flag the CLI-flag prefix patterns do not name).
+# Header lines of a PEM block (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: AES-128-CBC,<hex>`,
+# `Version:` / `Comment:` of a PGP block), each after whitespace or an escaped `\n`.
+_PEM_HEADERS = r"(?:(?:\s|\\[rn])*[A-Za-z][A-Za-z-]*:[A-Za-z0-9,.:/+=_ \t-]{0,200}){0,4}"
+
 REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # PEM / OpenSSH private key blocks
     re.compile(
         # Length-bound the body (a real PEM key block is < ~8 KB) so many
         # unterminated `-----BEGIN ... KEY-----` markers cannot drive O(n^2)
-        # backtracking on the synchronous audit redaction path. `[\s\S]` spans
-        # newlines without DOTALL.
-        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,8192}?"
+        # backtracking on the synchronous audit redaction path. v19: the body must be
+        # PEM-shaped (header lines, then base64, whitespace and escaped `\n`), so text
+        # between two markers that is not key material (`echo -----BEGIN PRIVATE
+        # KEY----- ; rm -rf /srv ; echo -----END PRIVATE KEY-----`) is no longer taken
+        # for a key. `redaction.redact` keeps each line apart when a block spans an
+        # unquoted newline, where every line is a command of its own.
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+        + _PEM_HEADERS
+        + r"(?:[A-Za-z0-9+/=\s]|\\[rn]){0,8192}?"
         r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
         # Unterminated (v16): no END footer within the bound, as when a key is cut
         # off by the argument cap or pasted without its footer. The audit record keeps
@@ -519,7 +659,8 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         # are not base64 runs of that length, so they stay in the record. A final body
         # line shorter than 16 characters is not consumed.
         r"|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
-        r"(?:\s*[A-Za-z][A-Za-z-]*:[^\r\n]{0,200}){0,4}(?:\s*[A-Za-z0-9+/=]{16,}){0,160}",
+        + _PEM_HEADERS
+        + r"(?:\s*[A-Za-z0-9+/=]{16,}){0,160}",
     ),
     # GitHub: classic/fine-grained PAT, plus the gh[pousr]_ token family
     # (personal, OAuth, user-to-server, server-to-server, refresh).
@@ -569,6 +710,12 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # REDACTION_PREFIX_PATTERNS; this collapses a bare one (an id_token in a
     # JSON body, a flag the prefix list does not name).
     re.compile(r"\bey[A-Za-z0-9_\-]{17,}\.ey[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?"),
+    # HashiCorp Vault tokens (v19): service `hvs.`, batch `hvb.`, recovery `hvr.`.
+    re.compile(r"\bhv[sbr]\.[A-Za-z0-9_\-]{20,}"),
+    # Discord webhook URL (v19): like a Slack webhook, the URL is the credential.
+    re.compile(
+        r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]+"
+    ),
 )
 
 
@@ -590,18 +737,22 @@ SECRET_PROMPT_PATTERN = re.compile(
 # The password may itself contain `@` (unencoded, but common): consume up to the
 # LAST `@` before the path, so `https://u:p@ss@host/x` leaves nothing of `p@ss`.
 # The run stops at `/` and whitespace, so a later `@` in a path or query is untouched.
-URL_CREDS_PATTERN = re.compile(r"://[^/\s:@]+:[^\s/]+@")
+# v19: the user name may be empty (`redis://:PASSWORD@host`), and the `@` is a lookahead
+# so `redaction.redact` replaces only the credentials (and can cut them at shell syntax).
+URL_CREDS_PATTERN = re.compile(r"(?P<prefix>://)[^/\s:@]*:[^\s/]+(?=@)")
 
 # A token used as the whole user-info (`https://TOKEN@host/...`, v16): no colon, so the
 # pattern above does not apply. Limited to web schemes and a 12+ character run so that
 # the usual `ssh://git@host` / `user@host` forms are left alone.
-URL_TOKEN_USERINFO_PATTERN = re.compile(r"(?i)\b(https?|ftps?|wss?)://[^/\s:@]{12,}@")
+URL_TOKEN_USERINFO_PATTERN = re.compile(
+    r"(?i)(?P<prefix>\b(?:https?|ftps?|wss?)://)[^/\s:@]{12,}(?=@)"
+)
 
 
 # --- Redaction: MySQL-family compact -p<value> (gated by family CLI) ---
 
 MYSQL_FAMILY_CLI_PATTERN = re.compile(r"\b(?:mysql\w*|mariadb\w*|mycli)\b", re.IGNORECASE)
-MYSQL_COMPACT_PASSWORD_PATTERN = re.compile(r"(?<![A-Za-z0-9-])(-p)[^\s=\-;&|][^\s;&|]*")
+MYSQL_COMPACT_PASSWORD_PATTERN = re.compile(r"(?<![A-Za-z0-9-])(?P<prefix>-p)(?![=-])" + _WORD)
 
 
 # --- Policy: tier classification heuristics ---

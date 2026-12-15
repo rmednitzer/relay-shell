@@ -43,7 +43,16 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from . import __version__, seccomp
-from .approval import SignatureVerifier, build_challenge, default_server_name
+from .approval import (
+    CHALLENGE_ARGS_CHARS,
+    CHALLENGE_DATA_CHARS,
+    CHALLENGE_EFFECT_FIELDS,
+    ChallengeTooLarge,
+    SignatureVerifier,
+    build_challenge,
+    default_server_name,
+    render_challenge_args,
+)
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
 from .binding import ContentBinding, bind_content, read_scripts
@@ -69,7 +78,7 @@ from .notices import (
 from .outcome import FAILED_PREFIXES, mark_failed, track
 from .patterns import PATTERNS_VERSION
 from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
-from .redaction import redact_args
+from .redaction import SHELL_FIELDS, redact_args, redact_args_counted
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import EXIT_UNKNOWN, SshPool
@@ -338,6 +347,39 @@ _SCRIPT_TOOLS = frozenset({"shell_exec", "shell_spawn", "shell_script"})
 _SHELL_SCRIPT_INTERPRETERS = frozenset({"bash", "sh"})
 # Longer policy text is classified off the event loop (about 0.4 ms per KiB).
 _INLINE_CLASSIFY_LIMIT = 16 * 1024
+
+
+def _shell_fields(tool: str, audit_args: dict[str, Any]) -> frozenset[str]:
+    """The audit arguments of this call that a shell runs (redaction keeps their shell
+    syntax visible; every other argument is redacted as plain data). A ``shell_script``
+    whose interpreter is not a shell runs its script in that interpreter, not a shell."""
+    if (
+        tool == "shell_script"
+        and str(audit_args.get("interpreter", "")).strip().lower() not in _SHELL_SCRIPT_INTERPRETERS
+    ):
+        return SHELL_FIELDS - {"script"}
+    return SHELL_FIELDS
+
+
+def _challenge_args(
+    audit_args: dict[str, Any], shell_fields: frozenset[str]
+) -> tuple[dict[str, Any], int]:
+    """The redacted arguments of a signed challenge and the number of spans replaced.
+
+    What runs and where (``approval.CHALLENGE_EFFECT_FIELDS``) is redacted up to the
+    challenge's whole bound, so it is shown in full or the challenge is refused; every
+    other argument only up to ``CHALLENGE_DATA_CHARS``, the audit record's cap.
+    """
+    effect = {k: v for k, v in audit_args.items() if k in CHALLENGE_EFFECT_FIELDS}
+    data = {k: v for k, v in audit_args.items() if k not in CHALLENGE_EFFECT_FIELDS}
+    shown, replaced = redact_args_counted(
+        effect, max_len=CHALLENGE_ARGS_CHARS, shell_fields=shell_fields
+    )
+    shown_data, replaced_data = redact_args_counted(
+        data, max_len=CHALLENGE_DATA_CHARS, shell_fields=shell_fields
+    )
+    shown.update(shown_data)
+    return shown, replaced + replaced_data
 
 
 # --- policy_text builders (runbook R-002) ------------------------------------
@@ -731,7 +773,8 @@ class Relay:
         ``opaque`` says why the tool's input is code the classifier cannot read."""
         started = time.monotonic()  # call duration for /metrics (ADR 0021)
         request_id, client_id = _ctx_ids(ctx)
-        red = redact_args(audit_args)
+        shell_fields = _shell_fields(tool, audit_args)
+        red = redact_args(audit_args, shell_fields=shell_fields)
         mode = self.settings.policy_mode
         if len(policy_text) > self.settings.max_input:
             # Refuse before any regex runs over it: the scan is synchronous (about
@@ -814,18 +857,62 @@ class Relay:
             else:
                 ttl = self.broker.ttl
                 expires = _utc_after(ttl)
+                shown: dict[str, Any] = {}
+                replaced = 0
+                if self.broker.requires_signature:
+                    # The operator signs a line that shows what runs (ADR 0015, CS-8):
+                    # the command, script, stdin or session text and the target are
+                    # redacted again without the audit record's 500-character cap and
+                    # rendered first and whole; other arguments get their own smaller
+                    # cap and are what the line's bound cuts. When what runs does not
+                    # fit, refuse: a challenge is never signed with it cut.
+                    shown, replaced = _challenge_args(audit_args, shell_fields)
+                    try:
+                        render_challenge_args(shown)
+                    except ChallengeTooLarge as exc:
+                        body = (
+                            f"[REFUSED tier {int(decision.tier)} ({decision.tier.name}): "
+                            f"{exc}, so the operator could not read all of what they "
+                            "would approve. Nothing ran. Split the work into shorter "
+                            "calls, or run a local script file by path (its content is "
+                            "then bound by hash and listed in the challenge, ADR 0020)]"
+                        )
+                        self.audit.record(
+                            tool=tool,
+                            args=red,
+                            output=body,
+                            exit_code=None,
+                            tier=int(decision.tier),
+                            request_id=request_id,
+                            client_id=client_id,
+                            denied=True,
+                            action="confirm_too_large",
+                            content=binding.audit_view(),
+                        )
+                        self.metrics.inc_tool_call(
+                            duration=time.monotonic() - started,
+                            tool=tool,
+                            tier=int(decision.tier),
+                            mode=mode,
+                            outcome="denied",
+                        )
+                        mark_failed()
+                        return body
 
                 def _describe(token: str, op_hash: str) -> str:
                     # The operator signs this line: tool, redacted args (never a raw
-                    # secret), the binding hash and the expiry (ADR 0015).
+                    # secret, what runs first and whole), the binding hash and the
+                    # expiry, and how many spans redaction replaced (ADR 0015, H-4/SC-4:
+                    # what is signed is what runs).
                     return build_challenge(
                         token=token,
                         tool=tool,
-                        args=red,
+                        args=shown,
                         op_hash=op_hash,
                         expires=expires,
                         server=default_server_name(),
                         files=binding.audit_view(),
+                        redacted=replaced,
                     )
 
                 try:

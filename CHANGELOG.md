@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Redaction of more secret shapes: `*_PASS=`, `pass=` and `"pass":` (also in
+  `--from-literal=` and `ansible_become_pass=`), `scheme://:PASSWORD@host`, `Cookie:` and
+  `Set-Cookie:` headers, `?key=` query parameters, AWS `Signature=` / `X-Amz-Signature=`,
+  `.netrc` `password`, `nmcli ... password|psk`, `smbclient -U user%PASSWORD`,
+  `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`, `az login -p`,
+  Vault `hvs.`/`hvb.`/`hvr.` tokens and Discord webhook URLs.
 - Classifier rules for control planes, HTTP APIs and hidden code (patterns version 18,
   [ADR 0022](docs/adr/0022-classifier-modern-surface.md)):
   - Tier 3 for a delete-family verb after a cloud or platform CLI (`aws`, `gcloud`, `az`,
@@ -260,6 +266,32 @@ All notable changes to this project are documented here. The format follows
 - `ssh_check` and `ssh_fanout` with no hosts (none passed and no inventory) and `ssh_keyscan`
   with an empty `hosts` now return `[ERROR: no hosts ...]` with the `isError` flag, as a call
   that did no work should (ADR 0016); they returned `[no hosts ...]` as a success.
+
+### Security
+
+- Redaction no longer hides shell structure (patterns version 19). A bare
+  `Authorization:` header value ran to the end of the line, so
+  `curl -H Authorization:x http://h/;rm -rf /srv` was recorded, and shown in a signed
+  confirmation challenge, as `curl -H Authorization:[REDACTED]`; other values ran across
+  `>`, `$(`, backticks and `)`, and any text between two private-key markers counted as a
+  key. A redacted value now ends where the shell ends the word, the redactor checks each
+  span against the command's quoting and keeps every operator, redirect and substitution,
+  and a key block must look like one. A quoted value that is only a command substitution
+  (`--password "$(cat f)"`) is shown as it is. This applies to the arguments a shell runs
+  (`command`, a `bash`/`sh` `script`, `stdin`, session `data`); every other argument
+  (`env_json`, a `python` script) is data, and a secret value in it is replaced whole, a
+  `$(` or backtick included. A backslash-escaped character is part of a `curl -u user:PW`,
+  `smbclient -U user%PW` or `?key=` value, and a quoted `Authorization` or `Cookie` value
+  is replaced up to its closing quote at any length.
+- The signed confirmation challenge (`RELAY_SHELL_CONFIRM_APPROVAL=signature`) shows what
+  runs and where (host, command, script, interpreter, stdin, session data, working
+  directory, transfer paths) first and in full, then the other arguments in key order, each
+  cut at the audit record's 500 characters, so padding in `env_json` can no longer push the
+  command out of the 4096-character line. A Tier-3 call whose command or script does not
+  fit in the line is refused (`[REFUSED tier 3 ...]`, audited `action=confirm_too_large`)
+  instead of being offered for signature cut; split it or run it as a local script file.
+  The line carries `"redacted": N` when redaction replaced N spans of what the operator
+  signs. The token-only broker and open mode are unchanged.
 
 ## [0.5.3] - 2026-11-12
 
