@@ -215,8 +215,11 @@ This note extends the 2026-10-14 STPA trace; the IDs are reused.
 - **UCA-2 (provided unsafely), new instances.** A `su` that is only a file name (`cat
   /etc/pam.d/su`) must not escalate, so the new privilege names count in command position
   only (SC-2; `test_privilege_wrapper_names_as_data_stay_tier1`).
-- **Residuals.** A recursive `rm` named in quoted text (`git log -- 'rm -rf'`) is still
-  Tier 3: the same text is a command after `ssh host` or in `sh -c`, and the rule cannot
-  tell which. An assignment value with more than four separator characters is not skipped,
+- **Residuals.** A recursive `rm` or an HTTP write named in quoted text (`git log --
+  'rm -rf'`, `grep -rn 'curl -X DELETE' docs/`) is still Tier 2 or 3, an accepted
+  over-classification (H-2): the same text is a command under a wrapper the classifier
+  does not list (`sg -c`, `script -qc`, `firejail`, `busybox`), and the classifier fails
+  toward the higher tier. A correction never lowers a write that version 18 caught
+  (`tests/test_classifier_v19.py::test_no_tier_is_lower_than_v18_except_the_listed_reads`). An assignment value with more than four separator characters is not skipped,
   so the command after it is not in command position. Wrappers outside the listed ones
-  (`sg`, `script -c`, `firejail`, `busybox`) are not followed.
+  (`sg`, `script -c`, `firejail`, `busybox`) are not followed by the command-name rules.

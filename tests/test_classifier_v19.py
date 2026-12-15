@@ -6,7 +6,9 @@ v18 with near-misses that must keep their tier. Tiers are those `guarded` mode s
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -270,8 +272,6 @@ def test_changing_verbs_keep_their_tier(command: str, expected: Tier) -> None:
         "gh api graphql -f query='{ viewer { login } }'",
         "curl -s -G https://api.example.com/s --data-urlencode q=x",
         "curl -sG https://api.example.com/s -d q=x",
-        "grep -rn 'curl -X DELETE' docs/",
-        "echo 'see curl -X POST in the docs'",
         "grep -rn 'http DELETE' docs/",
     ],
 )
@@ -364,3 +364,91 @@ def test_new_rules_stay_linear(unit: str) -> None:
 
 def test_patterns_version_is_19() -> None:
     assert patterns.PATTERNS_VERSION == "19"
+
+
+# --- review: the HTTP rules match anywhere; no fix lowers a tier v18 caught ------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rn 'curl -X DELETE' docs/",
+        "echo 'see curl -X POST in the docs'",
+        "git log --oneline -- 'rm -rf'",
+    ],
+)
+def test_quoted_write_text_is_an_accepted_over_classification(command: str) -> None:
+    # The HTTP and rm rules match anywhere: an HTTP client is run by too many wrappers to
+    # list, so text that only names a write still escalates (ADR 0003, ADR 0022).
+    assert tier(command) >= Tier.STATEFUL
+
+
+_URL = "https://api.example.com/v1/db"
+_WRAPPERS = [
+    ("sg docker -c '", "'"),
+    ("script -qc '", "' /dev/null"),
+    ("firejail ", ""),
+    ("busybox ", ""),
+    ("su -c '", "'"),
+    ("setsid ", ""),
+    ("stdbuf -oL ", ""),
+    ("ionice ", ""),
+    ("chrt 1 ", ""),
+    ("env -i ", ""),
+    ("command ", ""),
+    ("exec ", ""),
+    ("eval ", ""),
+    ("unbuffer ", ""),
+    ("faketime x ", ""),
+    ("proxychains ", ""),
+    ("tsocks ", ""),
+    ("torsocks ", ""),
+    ("doas ", ""),
+    ("pkexec ", ""),
+]
+
+
+@pytest.mark.parametrize(("prefix", "suffix"), _WRAPPERS)
+def test_wrapped_http_writes_keep_their_tier(prefix: str, suffix: str) -> None:
+    assert tier(f"{prefix}curl -X DELETE {_URL}{suffix}") is Tier.IRREVERSIBLE
+    assert tier(f"{prefix}wget --post-data x {_URL}{suffix}") >= Tier.STATEFUL
+
+
+# Commands whose v19 tier is below their v18 tier, on purpose (CL-13, CL-14): reads that
+# v18 over-classified, and a name option's value no longer taken as a delete verb.
+_LOWERED_ON_PURPOSE = {
+    "aws ecr describe-images --repository-name sync-service": Tier.REVERSIBLE,
+    "aws lambda get-function --function-name delete-old-snapshots": Tier.REVERSIBLE,
+    "aws lambda invoke --function-name delete-old-snapshots out.json": Tier.STATEFUL,
+    "curl -s -G https://api.example.com/s --data-urlencode q=x": Tier.REVERSIBLE,
+    "curl -s https://api.example.com/x | python3 -m json.tool": Tier.REVERSIBLE,
+    "curl -sG https://api.example.com/s -d q=x": Tier.REVERSIBLE,
+    "gcloud run services describe deploy-bot": Tier.REVERSIBLE,
+    "gh api graphql -f query='query { viewer { login } }'": Tier.REVERSIBLE,
+    "gh api graphql -f query='{ viewer { login } }'": Tier.REVERSIBLE,
+    "gh issue create --label remove --title x": Tier.STATEFUL,
+    "gh issue list --label remove": Tier.REVERSIBLE,
+    "gh pr checkout remove-legacy-api": Tier.REVERSIBLE,
+    "gh pr diff drop-python2": Tier.REVERSIBLE,
+    "gh pr view add-login-page": Tier.REVERSIBLE,
+    "gh pr view update-deps": Tier.REVERSIBLE,
+    "gh repo clone delete-tool": Tier.REVERSIBLE,
+    "gh repo view purge-tool": Tier.REVERSIBLE,
+    "helm status uninstall-hook": Tier.REVERSIBLE,
+    "wget -qO- https://api.example.com/x | python3 -m json.tool": Tier.REVERSIBLE,
+}
+# `guarded` tiers under PATTERNS_VERSION 18 (main at 8d79363) of 2,132 wrapper x command
+# combinations, the string literals of the test suite (those the redactor leaves alone),
+# and the cases above. Vendored so the check does not depend on the old code.
+_V18_TIERS = Path(__file__).parent / "fixtures" / "classifier_v18_tiers.json"
+
+
+def test_no_tier_is_lower_than_v18_except_the_listed_reads() -> None:
+    rows = json.loads(_V18_TIERS.read_text(encoding="utf-8"))
+    assert len(rows) > 3500
+    lowered = {}
+    for command, v18 in rows:
+        now = tier(command)
+        if now < v18:
+            lowered[command] = now
+    assert lowered == _LOWERED_ON_PURPOSE

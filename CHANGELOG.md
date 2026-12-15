@@ -226,9 +226,9 @@ All notable changes to this project are documented here. The format follows
     add-login-page`, `helm status uninstall-hook`, `gcloud run services describe
     deploy-bot`) or given to a name option (`--function-name delete-old`, `--label
     remove`); `gh pr checkout` and `gh repo clone` (local, Tier 1); `| python3 -m
-    json.tool`; `curl -G` with data; a `gh api graphql` query (not a mutation); and HTTP
-    commands only named in text (`grep -rn 'curl -X DELETE' docs/`): the curl, xh,
-    HTTPie, wget and `gh api` rules now apply where the command runs.
+    json.tool`; `curl -G` with data; a `gh api graphql` query (not a mutation). Text
+    that only names an HTTP write or `rm -rf` (`grep -rn 'curl -X DELETE' docs/`) is
+    still escalated: those rules match anywhere, so a write run by any wrapper is seen.
 - With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
   "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
 - With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log

@@ -252,8 +252,10 @@ __all__ = [
 #      Over-classification closed: a name after a read subcommand of a control-plane CLI
 #      (`gh pr view add-login-page`, `helm status uninstall-hook`) or as the value of a name
 #      option (`--function-name delete-old`); `gh pr checkout` and `gh repo clone` are
-#      local; `| python3 -m json.tool`; `curl -G` with data; a `gh api graphql` query; the
-#      HTTP rules (curl, xh, httpie, wget, `gh api`) count only in command position.
+#      local; `| python3 -m json.tool`; `curl -G` with data; a `gh api graphql` query.
+#      The HTTP rules still match anywhere: quoted text that names an HTTP write
+#      (`grep -rn 'curl -X DELETE' docs/`) stays over-classified rather than miss a write
+#      run by an unlisted wrapper (`sg -c`, `script -qc`, `firejail`, `busybox`).
 PATTERNS_VERSION = "19"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
@@ -818,7 +820,7 @@ _CMD = (
     r"|\bmachinectl\s+shell\s+(?:-\S+\s+){0,4}(?:[^\s;&|-][^\s;&|]*\s+)?"
     # The remote command of `ssh [options] host cmd`, a container's command after
     # `kubectl exec ... --` or `docker|podman exec [options] ctr`, and `find -exec cmd`
-    # (v19): the HTTP rules are command-position rules, so these must stay positions.
+    # (v19): the command-position rules apply to what these run.
     r"|\bssh\s+(?:(?-i:-[BbcDEeFIiJLlmOopQRSWw])\s*\S+\s+|(?-i:-[46AaCfGgKkMNnqsTtVvXxYy]+)\s+)"
     r"{0,8}[^\s;&|-][^\s;&|]*\s+[\"']?\s*"
     r"|\bkubectl(?:\s+[^\s|;&]+){0,8}?\s+exec\s[^|;&\n]{0,256}?\s--\s+"
@@ -929,8 +931,15 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"|usql|pgcli|mycli|litecli|snowsql|trino|sqlplus)\b[^\n]{0,512}?"
     r"\b(?:delete\s+from|truncate\s+(?:table\s+)?(?:only\s+)?(?!-)[\w\"`\[])|"
     r"mongo(?:sh)?\b[^\n]{0,512}?\.(?:drop|deletemany|deleteone|remove|findoneanddelete)\s*\(|"
-    # The Windows cmdlets are often assigned (`$r = Invoke-RestMethod ...`), which is not
-    # a command position; their names are distinctive enough to match anywhere.
+    # HTTP DELETE (v18): an API call that removes a resource. The method is matched
+    # case-sensitively where the flag letter is overloaded (`-X` request, `-x` proxy).
+    # Matched anywhere, not only in command position: an HTTP client is run by too many
+    # wrappers (`sg docker -c '...'`, `script -qc`, `firejail`, `busybox`, `torsocks`) to
+    # list, so quoted text that only names one (`grep -rn 'curl -X DELETE' docs/`) is an
+    # accepted over-classification (v19 review).
+    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?delete\b|"
+    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
+    r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?delete\b|"
     r"git\s+push\s+(?:\S+\s+){0,8}?(?:--force\b|-f\b|\+\S)|git\s+reset\s+--hard|"
     # Deleting a remote branch or tag (v19): `--delete`, `-d`, or an empty source `:ref`.
@@ -954,12 +963,6 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"passwd\s+\S|"
     # Cache wipe (v16), in command position like the other command names.
     r"redis-cli\b[^|;&\n]{0,128}?\bflush(?:all|db)\b|"
-    # HTTP DELETE (v18): an API call that removes a resource. The method is matched
-    # case-sensitively where the flag letter is overloaded (`-X` request, `-x` proxy).
-    # Command position since v19: `grep -rn 'curl -X DELETE' docs/` only names one.
-    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?delete\b|"
-    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
-    r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
     # IaC state and stacks removed without `destroy` (v19).
     r"(?:terraform|tofu)(?:\s+[^\s|;&]+){0,4}?\s+(?:apply\b[^|;&\n]{0,256}?\s-destroy\b"
     r"|state\s+rm\b|workspace\s+delete\b)|"
@@ -1087,8 +1090,25 @@ TIER2_PATTERN = re.compile(
     r"(?:docker|podman)\s+(?:system|volume|image|container|network)\s+(?:prune|rm)\b|"
     r"(?:terraform|tofu)\s+apply|pulumi\s+up|git\s+clean\s+-\w*f|setenforce\b|"
     r"helm\s+(?:-\S+\s+){0,4}(?:install|upgrade|rollback)\b|"
-    # The HTTP rules (v18) are in the command-position group below (v19); the Windows
-    # cmdlets stay here (see the Tier-3 table).
+    # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body.
+    # Matched anywhere, like the Tier-3 HTTP rules (see there). `curl -G` sends its data
+    # in the URL of a GET (v19).
+    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b|"
+    r"curl\b(?![^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*G)|--get)(?![\w-]))"
+    r"[^|;&\n]{0,256}?\s(?:(?-i:-d)(?![\w-])|--data(?:-[\w-]+)?\b)|"
+    r"curl\b[^|;&\n]{0,256}?\s(?:(?-i:-F|-T)(?![\w-])|--json\b|--form(?:-string)?\b"
+    r"|--upload-file\b)|"
+    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}(?:post|put|patch)(?=\s)|"
+    r"wget\b[^|;&\n]{0,256}?--(?:post-data|post-file|body-data|body-file"
+    r"|method[=\s]+[\"']?(?:post|put|patch)\b)|"
+    r"gh\s+api\b[^|;&\n]{0,256}?(?:-X|--method)[=\s]+[\"']?(?:post|put|patch)\b|"
+    r"gh\s+api\b(?!" + _GH_GRAPHQL_READ + r")"
+    r"[^|;&\n]{0,256}?(?:\s(?-i:-f|-F)\s|--(?:raw-)?field\b)|"
+    # Remote content piped into an interpreter: unknowable, stateful at best. Pretty-
+    # printing JSON with `python3 -m json.tool` runs no remote code (v19).
+    r"(?:curl|wget)\b[^|\n]{0,512}\|\s*(?:sudo\s+(?:-\S+\s+)*)?"
+    r"(?:(?:ba|z|da|k)?sh\b|python[\d.]*+(?![\w.])(?!\s+-m\s+json\.tool(?![\w.-]))"
+    r"|perl\b|ruby\b|node\b)|"
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?(?:post|put|patch)\b|"
     r"(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
     r"chown|chmod\s+-R|chmod\s+[0-7]{3,4}\s+/|"
@@ -1140,24 +1160,6 @@ TIER2_PATTERN = re.compile(
     r"|complete-reload\b|runtime-to-permanent\b|panic-(?:on|off)\b|lockdown-(?:on|off)\b)"
     r"|redis-cli\b[^|;&\n]{0,128}?\b(?:shutdown|config\s+set|replicaof|slaveof|debug"
     r"|script\s+flush|acl\s+(?:setuser|deluser))\b"
-    # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body. In
-    # command position since v19. `curl -G` sends its data in the URL of a GET.
-    r"|(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b"
-    r"|curl\b(?![^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*G)|--get)(?![\w-]))"
-    r"[^|;&\n]{0,256}?\s(?:(?-i:-d)(?![\w-])|--data(?:-[\w-]+)?\b)"
-    r"|curl\b[^|;&\n]{0,256}?\s(?:(?-i:-F|-T)(?![\w-])|--json\b|--form(?:-string)?\b"
-    r"|--upload-file\b)"
-    r"|(?:https?|xh)\s+(?:-\S+\s+){0,6}(?:post|put|patch)(?=\s)"
-    r"|wget\b[^|;&\n]{0,256}?--(?:post-data|post-file|body-data|body-file"
-    r"|method[=\s]+[\"']?(?:post|put|patch)\b)"
-    r"|gh\s+api\b[^|;&\n]{0,256}?(?:-X|--method)[=\s]+[\"']?(?:post|put|patch)\b"
-    r"|gh\s+api\b(?!" + _GH_GRAPHQL_READ + r")"
-    r"[^|;&\n]{0,256}?(?:\s(?-i:-f|-F)\s|--(?:raw-)?field\b)"
-    # Remote content piped into an interpreter: unknowable, stateful at best. Pretty-
-    # printing JSON with `python3 -m json.tool` runs no remote code (v19).
-    r"|(?:curl|wget)\b[^|\n]{0,512}\|\s*(?:sudo\s+(?:-\S+\s+)*)?"
-    r"(?:(?:ba|z|da|k)?sh\b|python[\d.]*+(?![\w.])(?!\s+-m\s+json\.tool(?![\w.-]))"
-    r"|perl\b|ruby\b|node\b)"
     # `gh pr checkout --force` resets the local branch to the pull request (v19).
     r"|gh\s+pr\s+checkout\b[^|;&\n]{0,256}?\s(?:-f|--force)(?![\w-])"
     # Cloud and platform CLIs (v18): a verb that creates or changes something. Read verbs
