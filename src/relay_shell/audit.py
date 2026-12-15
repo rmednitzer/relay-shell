@@ -24,6 +24,7 @@ import os
 import stat
 import sys
 import threading
+import weakref
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -407,8 +408,14 @@ class _AuditFileHandler(WatchedFileHandler):
 
     def handleError(self, record: logging.LogRecord) -> None:
         if self.owner is not None:
+            self.owner.note_write_failure()
             self.owner.mark_degraded("audit write failed at runtime")
         super().handleError(record)
+
+
+def _close_quietly(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        os.close(fd)
 
 
 class AuditLogger:
@@ -432,8 +439,15 @@ class AuditLogger:
         self.chain = chain
         self._chain_lock = threading.Lock()
         self._lock_fd: int | None = None
+        # Closes `_lock_fd` when this logger is closed or collected (ADR 0019).
+        self._lock_closer: weakref.finalize[Any, Any] | None = None
         # True once the cross-process chain lock is held open (ADR 0019).
         self.chain_lock = False
+        # Set when the last chained append did not reach the log. The next append then
+        # keeps this process's anchor instead of re-reading the tail, so the lost record
+        # stays a visible seam rather than being covered by another writer's records or
+        # a rotation (ADR 0019).
+        self._append_failed = False
         # (st_dev, st_ino, st_size) of the active log after this process's last
         # chained write; a different value means another writer or a rotation.
         self._seen: tuple[int, int, int] | None = None
@@ -503,7 +517,25 @@ class AuditLogger:
                 os.close(fd)
             return
         self._lock_fd = fd
+        self._lock_closer = weakref.finalize(self, _close_quietly, fd)
         self.chain_lock = True
+
+    def close(self) -> None:
+        """Release the cross-process chain lock descriptor. Idempotent.
+
+        Collection releases it too, so a discarded logger (``--check-config``, tests,
+        a rebuilt server) never leaks it; ``close`` only makes the release prompt.
+        """
+        closer, self._lock_closer = self._lock_closer, None
+        with self._chain_lock:
+            self._lock_fd = None
+            self.chain_lock = False
+        if closer is not None:
+            closer()
+
+    def note_write_failure(self) -> None:
+        """Record that the chained append in progress did not reach the log."""
+        self._append_failed = True
 
     @contextlib.contextmanager
     def _process_lock(self) -> Iterator[None]:
@@ -540,7 +572,14 @@ class AuditLogger:
         wrote and the in-memory anchor is current. Otherwise (another writer, a
         rotation, a truncation) the anchor is re-read from the tail exactly as at
         startup; a tail that is not a chained record leaves the anchor as it is.
+
+        After a failed append it does nothing: the anchor already counts the lost
+        record, and re-reading the tail would cover the gap with another writer's
+        records or a rotated file's tail. The next record then breaks the chain
+        where the loss happened, which ``--verify-audit`` reports.
         """
+        if self._append_failed:
+            return
         current = self._stat_active()
         if current is not None and current == self._seen:
             return
@@ -692,7 +731,9 @@ class AuditLogger:
         ``logging`` swallows I/O errors from the handler itself (it reports them to
         stderr and returns), so a write that failed on disk still advances the anchor;
         the missing record then shows up as a ``seq`` gap that ``--verify-audit``
-        reports, which is the intended tamper-evident outcome. ``_chain_lock``
+        reports, which is the intended tamper-evident outcome. The handler flags the
+        failure, so the next append keeps that anchor even if another process wrote
+        or the log rotated in between (:meth:`_sync_chain`). ``_chain_lock``
         serializes the seccomp-notify supervisor thread against the tool-call path
         inside one process; the ``flock`` on ``.<log name>.lock`` serializes relay
         processes sharing the log, and ``_sync_chain`` continues from a record
@@ -707,6 +748,8 @@ class AuditLogger:
                     entry["prev"] = self._prev
                     chain = _chain_value(self._prev, entry)
                     entry["chain"] = chain
+                    # The handler sets the flag again if this write fails.
+                    self._append_failed = False
                     self._log.info(formatter(entry))
                     self._seq += 1
                     self._prev = chain

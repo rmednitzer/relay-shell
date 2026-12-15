@@ -9,7 +9,10 @@ each other's records before appending.
 
 from __future__ import annotations
 
+import gc
 import json
+import logging
+import os
 import subprocess
 import sys
 import textwrap
@@ -17,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from relay_shell import audit as audit_mod
 from relay_shell.audit import AuditLogger, verify_chain
 
 _WRITER = textwrap.dedent(
@@ -141,3 +145,123 @@ def test_lock_file_never_matches_the_audit_glob(tmp_path: Path) -> None:
     AuditLogger(str(log), chain=True).record(tool="t", args={}, output="", exit_code=0, tier=0)
     assert [p.name for p in tmp_path.glob("audit.jsonl*")] == ["audit.jsonl"]
     assert (tmp_path / ".audit.jsonl.lock").is_file()
+
+
+# --- a failed append stays visible (review follow-up) ------------------------
+
+
+def _fail_next_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the next audit write fail the way a full disk does: the handler reports it."""
+    original = audit_mod._AuditFileHandler.emit
+    state = {"failed": False}
+
+    def emit(self: logging.Handler, record: logging.LogRecord) -> None:
+        if not state["failed"]:
+            state["failed"] = True
+            self.handleError(record)
+            return
+        original(self, record)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    monkeypatch.setattr(audit_mod._AuditFileHandler, "emit", emit)
+
+
+def _append_from_another_process(path: Path) -> None:
+    code = (
+        "import sys\n"
+        "from relay_shell.audit import AuditLogger\n"
+        "AuditLogger(sys.argv[1], chain=True).record("
+        "tool='other', args={}, output='', exit_code=0, tier=0)\n"
+    )
+    subprocess.run([sys.executable, "-c", code, str(path)], check=True, timeout=60)
+
+
+def test_failed_append_is_not_covered_by_another_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "audit.jsonl"
+    logger = AuditLogger(str(log), chain=True)
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)  # seq 0
+    _fail_next_write(monkeypatch)
+    logger.record(tool="a", args={"lost": True}, output="", exit_code=0, tier=0)  # lost
+    assert logger.degraded
+    _append_from_another_process(log)  # continues from seq 0 on disk: writes seq 1
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)
+    records = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [r["tool"] for r in records] == ["a", "other", "a"]
+    # The writer that lost a record keeps its anchor: its next record does not chain
+    # onto the other writer's, so the verifier reports the break at the loss.
+    assert records[2]["prev"] != records[1]["chain"]
+    assert not verify_chain(str(log)).ok
+
+
+def test_failed_append_is_not_covered_by_a_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "audit.jsonl"
+    logger = AuditLogger(str(log), chain=True)
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)  # seq 0
+    _fail_next_write(monkeypatch)
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)  # seq 1, lost
+    rotated = tmp_path / "audit.jsonl.1"
+    log.rename(rotated)
+    log.touch()
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)
+    first = json.loads(log.read_text().splitlines()[0])
+    # Not re-anchored on the rotated tail (seq 0): the gap at seq 1 stays visible.
+    assert first["seq"] == 2
+
+
+def test_chain_resyncs_again_after_a_successful_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "audit.jsonl"
+    logger = AuditLogger(str(log), chain=True)
+    _fail_next_write(monkeypatch)
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)  # seq 0, lost
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)  # seq 1, written
+    _append_from_another_process(log)  # seq 2
+    logger.record(tool="a", args={}, output="", exit_code=0, tier=0)
+    seqs = [json.loads(x)["seq"] for x in log.read_text().splitlines()]
+    # Once a write succeeded, the next append picks up the other writer's record.
+    assert seqs == [1, 2, 3]
+
+
+# --- the lock descriptor is released (review follow-up) ---------------------
+
+
+def _lock_fds(lock: Path) -> int:
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink(f"/proc/self/fd/{fd}") == str(lock):
+                count += 1
+        except OSError:
+            continue
+    return count
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+def test_discarded_loggers_release_the_lock_descriptor(tmp_path: Path) -> None:
+    log = tmp_path / "audit.jsonl"
+    lock = tmp_path / ".audit.jsonl.lock"
+    for _ in range(25):
+        AuditLogger(str(log), chain=True)
+    gc.collect()
+    # The newest logger is still live (the shared audit handler refers to it); the 24
+    # it replaced released their descriptors.
+    assert _lock_fds(lock) == 1
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+def test_close_releases_the_lock_descriptor(tmp_path: Path) -> None:
+    log = tmp_path / "audit.jsonl"
+    lock = tmp_path / ".audit.jsonl.lock"
+    logger = AuditLogger(str(log), chain=True)
+    assert logger.chain_lock and _lock_fds(lock) == 1
+    logger.close()
+    logger.close()  # idempotent
+    assert not logger.chain_lock and _lock_fds(lock) == 0
+    # Still writes, as a single process without the lock does.
+    logger.record(tool="t", args={}, output="", exit_code=0, tier=0)
+    assert verify_chain(str(log)).ok

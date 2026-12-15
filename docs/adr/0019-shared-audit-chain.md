@@ -36,7 +36,10 @@ one chain.
    write. If they match, nobody else wrote and the in-memory anchor is current. If not (another
    process appended, or the file was rotated or truncated), it re-reads the anchor from the tail
    with the same rules as at startup: the newest rotated sibling when the active file is empty,
-   and no fallback past a malformed non-empty tail.
+   and no fallback past a malformed non-empty tail. The one exception is the append after a
+   write that failed: the in-memory anchor already counts the lost record, so it is kept, and
+   that append breaks the chain where the record went missing instead of continuing another
+   writer's records or a rotated file's tail over the gap.
 3. **The lock file's name never matches `audit.jsonl*`.** The leading dot keeps it out of
    rotated-sibling discovery, the evidence shipper's `--include='audit.jsonl*'` and the
    verifier's `glob("audit.jsonl*")`.
@@ -46,6 +49,9 @@ one chain.
    one append, the record is written anyway. Audit never breaks a tool call (ADR 0007).
 5. **Unchained logs are unchanged.** Without the chain no lock file is created and no lock is
    taken; the record format stays byte-identical in both modes.
+6. **The lock descriptor belongs to its logger.** It is closed by `AuditLogger.close()` or when
+   the logger is collected, so a process that builds several loggers (`--check-config`, tests,
+   a rebuilt server) holds one descriptor, not one per logger.
 
 ## Consequences
 
@@ -72,6 +78,7 @@ Controlled process: the audit trail's integrity evidence. Controller: each relay
   unusable as evidence for an incident.
 - **Hazards.** H-1: legitimate operation produces chain breaks, so real breaks are dismissed as
   noise (→ L-1). H-2: an audit write blocks or fails because of the coordination (→ L-2).
+  H-3: a record that was never written leaves no trace in the chain (→ L-1).
 - **Unsafe control actions.**
   - UCA-1: a process appends a record linked to a stale anchor while another process has
     appended (H-1).
@@ -79,6 +86,10 @@ Controlled process: the audit trail's integrity evidence. Controller: each relay
   - UCA-3: the lock file is taken for a log segment and shipped or verified as one (H-1).
   - UCA-4: the logger follows a planted symlink at the lock path and creates or locks a file
     elsewhere (H-2).
+  - UCA-5: after a failed append, the next append re-reads the anchor from a tail another
+    writer or a rotation produced, so the chain closes over the lost record (H-3).
+  - UCA-6: every discarded logger keeps its lock descriptor open until the process runs out of
+    descriptors and audit writes fail (H-2).
 - **Constraints.**
   - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
     Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
@@ -92,6 +103,13 @@ Controlled process: the audit trail's integrity evidence. Controller: each relay
     `test_lock_file_never_matches_the_audit_glob`.
   - SC-4 (UCA-4): `O_NOFOLLOW` and a regular-file check. Verified by
     `test_symlinked_lock_is_not_followed` and `test_lock_file_is_private_and_beside_the_log`.
+  - SC-5 (UCA-5): the handler flags a failed write and the next append keeps the in-memory
+    anchor. Verified by `test_failed_append_is_not_covered_by_another_writer`,
+    `test_failed_append_is_not_covered_by_a_rotation` and
+    `test_chain_resyncs_again_after_a_successful_append`.
+  - SC-6 (UCA-6): a finalizer and `close()` release the descriptor. Verified by
+    `test_discarded_loggers_release_the_lock_descriptor` and
+    `test_close_releases_the_lock_descriptor`.
 - **Causal scenarios.** CS-1: an operator runs two MCP clients against one host; both start
   relay-shell over stdio with the chain on; their interleaved records fork the chain, and the
   weekly verification report shows a break that is ignored, as is the next one, which is real

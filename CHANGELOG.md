@@ -37,8 +37,10 @@ All notable changes to this project are documented here. The format follows
   (every stdio client starts its own) no longer fork the hash chain (ADR 0019). Chained
   writers serialize on an advisory `flock` of `.<log name>.lock` beside the log (mode 0600,
   outside the `audit.jsonl*` set the evidence tools read) and continue from the log's tail
-  when another process appended. `server_info.audit.chain_lock` reports whether the lock is
-  held; if it cannot be opened the logger behaves as before. Unchained logs are unchanged.
+  when another process appended. A record that failed to write is never covered over: the
+  writer's next record keeps its own anchor, so `--verify-audit` reports the break where it
+  went missing. `server_info.audit.chain_lock` reports whether the lock is held; if it cannot
+  be opened the logger behaves as before. Unchained logs are unchanged.
 - The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
   Every valid hourly run merged the live segment's last record into
   `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
