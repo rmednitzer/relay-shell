@@ -426,8 +426,12 @@ file of `source`, a program run by path, the `if=` input of `dd`) with a short S
 the references it could not bind with the reason (not found, an expansion such as `$VAR`, on
 the remote host, over a size bound, `after a directory change`, `after HOME changes`,
 `resolved through PATH`, `invalid path`, `session: cwd unknown`). A reference resolves
-where the shell resolves it: after a plain absolute `cd` it resolves in that directory,
-after any other directory change it is not bound; `~` uses the `HOME` of `env_json` when
+where the shell resolves it: after a plain absolute `cd` it resolves in that directory
+only while what follows depends on that `cd` succeeding (`cd /srv && ./x.sh`,
+`cd /srv || exit; ./x.sh`, or `cd /srv; ./x.sh` after `set -e`), because a failed `cd`
+leaves the shell where it was; after any other directory change it is not bound. A file
+an interpreter loads before its code (`bash --rcfile`, `node --require ./x.js -e ...`) is
+bound too. `~` uses the `HOME` of `env_json` when
 it sets one; the slash-less file of `source`/`.` is searched on the effective `PATH` and
 then in the working directory. A command past the 256 KiB parse limit, or one where the
 script an interpreter runs is uncertain, is planned with a note that part of it could not be

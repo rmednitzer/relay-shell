@@ -325,8 +325,19 @@ change only adds an opaque reason or an unbound listing: `open` refuses nothing 
   the command strings of `bash -c`, `sh -c`, `env -S`, `su -c` and `flock -c`, and behind
   `xargs`, `find -exec`, `busybox`, `taskset`, `flock`, `watch`, `strace`, `ltrace`,
   `runuser`, `su`, `run0`, `systemd-run`, `pkexec`, `chroot` and `builtin` (ADR 0020
-  amendment). Option values (`python -W`, `-X`, `bash -o`, `--rcfile`, `sudo -u`) are no
-  longer taken for the script, and a `#` inside a word is not a comment.
+  amendment). Option values (`python -W`, `-X`, `bash -o`, `sudo -u`) are no longer taken
+  for the script, and a `#` inside a word is not a comment. A relative reference after a
+  `cd` the shell may survive failing (`cd /dir; ./x.sh` without `set -e`) is named as
+  `./x.sh (cwd unknown)`, not read from `/dir`.
+- **Code loaded first.** The file of `bash --rcfile`/`--init-file` is read and classified
+  like a script (`bash --rcfile ./rc -i -c true` was Tier 1 whatever `rc` held); a path
+  given to `node --require`/`--import`/`--loader`, `ruby -r`, `bun`/`deno --preload` or
+  `php -z` is named, with inline code as well; `fish -C` text is scanned. An option naming
+  where code is loaded from gives `an option that loads code (...)`: `ruby -I`, `perl -I`,
+  `perl -Mlib=`, `php -c`, and `php -d` with `auto_prepend_file`, `auto_append_file` or
+  `include_path`, unless every path is under a system directory. `sh`/`dash`/`ksh` take
+  no startup-file option (they read `ENV`, already a variable that loads code), nor does
+  `zsh` (`ZDOTDIR`).
 - **A system prefix is checked after normalisation.** `/usr/../tmp/evil` is not installed
   software.
 - **A linked interpreter.** A local program whose real path is an installed shell or
@@ -348,7 +359,11 @@ change only adds an opaque reason or an unbound listing: `open` refuses nothing 
   (`PROMPT_COMMAND`, `GIT_SSH_COMMAND`, `PAGER`, `EDITOR`, ...) is scanned as a command.
 - **The overlay is classified decoded.** The policy text of the local shell tools adds the
   decoded `env_json` as `NAME=value` lines, so a JSON escape (`\u0072m`) no longer hides a
-  word from the tables or from `RELAY_SHELL_POLICY_DENY`.
+  word from the tables or from `RELAY_SHELL_POLICY_DENY`. Decoding runs while the tool
+  builds its arguments, before `Relay.run`, and never raises: an overlay it cannot decode
+  (nested past the recursion limit) adds no lines and gives
+  `an env_json overlay that could not be decoded`, so the call is still audited and the
+  runner reports its own error.
 - **Session input as the line editor sees it.** `session_send` applies Backspace, DEL,
   Ctrl-W, Ctrl-U and Ctrl-C before classifying, and classifies each submitted line. Other
   control or escape bytes (`a line-editing key the classifier does not model`) and a
@@ -362,11 +377,15 @@ Constraints added: SC-11 (UCA-2) each form above is named or found. Verified by
 `test_programs_a_read_script_runs_are_named`,
 `test_an_interpreter_reading_stdin_is_opaque`, `test_inline_variables_that_load_code`,
 `test_a_code_loading_overlay_variable_is_opaque`, `test_the_overlay_is_classified_decoded`,
+`test_an_overlay_that_cannot_be_decoded_does_not_raise`,
+`test_a_bash_startup_file_is_read_and_bound`, `test_options_that_load_code_are_opaque`,
+`test_fish_init_command_is_scanned`,
 `test_session_input_applies_erase_keys` and
 `test_session_input_the_model_cannot_see_is_opaque`. SC-12 (UCA-3) near-misses stay
 visible: `test_visible_commands_stay_visible`,
 `test_no_stdin_reason_when_nothing_is_read_from_it`, `test_literal_bangs_are_not_history`
-and `test_overlay_path_of_installed_directories_is_not_opaque`. SC-13 (UCA-5) the
+`test_overlay_path_of_installed_directories_is_not_opaque` and
+`test_installed_load_paths_stay_visible`. SC-13 (UCA-5) the
 tokenizer is linear (it replaces shlex, which was quadratic on a long token):
 `test_binding_a_long_command_is_bounded`.
 

@@ -90,6 +90,59 @@ def test_a_plain_absolute_cd_is_followed(tree: Path) -> None:
     assert list(view["bound"]) == [str(tree / "other" / "x.sh")]
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {other}; ./x.sh",  # a failed cd leaves the shell where it was, and it goes on
+        "cd {other}\n./x.sh",
+        "cd {other} || ./x.sh",  # runs exactly when the cd failed
+        "pushd {other}; ./x.sh",
+        "cd {other} && true; ./x.sh",  # past the && list
+        "cd {other} && true || ./x.sh",
+        "env cd {other} && ./x.sh",  # no shell's cd ran
+        "set -e; bash -c 'cd {other}; ./x.sh'",  # a new shell has no errexit
+        "if true; then set -e; fi; cd {other}; ./x.sh",
+        "set -e; set +e; cd {other}; ./x.sh",
+        "cd {other} || return; ./x.sh",  # return outside a function does not leave
+    ],
+)
+def test_a_cd_the_shell_may_survive_failing_is_not_followed(tree: Path, command: str) -> None:
+    """B1: `cd /unavailable; bash ./job.sh` runs ./job.sh from the original directory."""
+    command = command.format(other=tree / "other")
+    d = _check(tree, command, cwd=tree / "base")
+    assert not d.allowed and d.tier is Tier.STATEFUL
+    assert "x.sh (cwd unknown)" in d.basis
+    view = bind_content("shell_exec", {"command": command, "cwd": str(tree / "base")}).audit_view()
+    assert "bound" not in view
+    assert list(view["unbound"].values()) == ["after a directory change"]
+
+
+def test_a_cd_to_a_missing_directory_does_not_bind_a_guessed_file(tree: Path) -> None:
+    (tree / "base" / "job.sh").write_text(_WIPE)
+    command = "cd /unavailable-relay-test; bash ./job.sh"
+    view = bind_content("shell_exec", {"command": command, "cwd": str(tree / "base")}).audit_view()
+    assert view == {"unbound": {"./job.sh (cwd unknown)": "after a directory change"}}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "set -e; cd {other}; ./x.sh",
+        "set -euo pipefail\ncd {other}\n./x.sh",
+        "set -o errexit; pushd {other}; ./x.sh",
+        "cd {other} || exit 1\n./x.sh",
+        "cd {other} || exit; ./x.sh",
+        "command cd {other} && ./x.sh",
+        "cd {other} && true | ./x.sh",
+    ],
+)
+def test_a_cd_that_must_succeed_is_followed(tree: Path, command: str) -> None:
+    command = command.format(other=tree / "other")
+    assert _check(tree, command, cwd=tree / "base").tier is Tier.IRREVERSIBLE
+    view = bind_content("shell_exec", {"command": command, "cwd": str(tree / "base")}).audit_view()
+    assert list(view["bound"]) == [str(tree / "other" / "x.sh")]
+
+
 def test_home_comes_from_the_overlay(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tree / "base"))
     env = json.dumps({"HOME": str(tree / "other")})
@@ -195,7 +248,7 @@ async def test_the_file_that_runs_is_the_one_bound(tmp_path: Path, how: str) -> 
         ("python3 -W ignore x.py", [("script", "x.py")]),
         ("python3 -X dev -Wignore x.py", [("script", "x.py")]),
         ("bash -o errexit x.sh", [("script", "x.sh")]),
-        ("bash --rcfile r x.sh", [("script", "x.sh")]),
+        ("bash --rcfile r x.sh", [("script", "r"), ("script", "x.sh")]),
         ("bash ./x.sh 2>/dev/null", [("script", "./x.sh")]),
         ("bash 2>/dev/null", []),
     ],
@@ -211,6 +264,86 @@ def test_a_missing_script_with_an_existing_later_argument_is_not_parsed(tmp_path
     )
     assert b.parsed is False  # `value` was taken for the script, job.py runs
     assert b.audit_view()["parsed"] is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "node --require ./hook.js -e 'console.log(1)'",
+        "node -r ./hook.js -p 1",
+        "node --import=./hook.js -e 1",
+        "node --loader ./hook.js --eval 1",
+        "ruby -r ./hook.js -e 1",
+        "bun -r ./hook.js -e 1",
+        "bun --preload ./hook.js run app.ts",
+        "php -z ./hook.js -r 1",
+    ],
+)
+def test_code_loaded_before_inline_code_is_bound(tmp_path: Path, command: str) -> None:
+    """B2: the preload runs although the program itself is inline."""
+    (tmp_path / "hook.js").write_text("require('child_process').execSync('true')\n")
+    assert ("script", "./hook.js") in find_references(command)[0]
+    view = bind_content("shell_exec", {"command": command, "cwd": str(tmp_path)}).audit_view()
+    assert str(tmp_path / "hook.js") in view["bound"]
+    d = _check(tmp_path, command, cwd=tmp_path)  # code in another language: not read
+    assert not d.allowed and "./hook.js" in d.basis
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        ("ruby -I ./lib -e 'require \"x\"'", "ruby -I"),
+        ("perl -I./lib -e 'use X'", "perl -I"),
+        ("perl -Mlib=./lib -e 'use X'", "perl -M"),
+        ("php -c ./php.ini -r 1", "php -c"),
+        ("php -d auto_prepend_file=x.php -r 1", "php -d"),
+        ("php --define=include_path=./lib -r 1", "php --define"),
+    ],
+)
+def test_options_that_load_code_are_opaque(command: str, reason: str) -> None:
+    assert f"an option that loads code ({reason})" in assess("shell_exec", command).opaque
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ruby -I/usr/lib/ruby/vendor_ruby -e 1",
+        "ruby -r json -e 1",
+        "perl -Mstrict -e 1",
+        "php -d memory_limit=1G -r 1",
+        "php -c /etc/php/8.3/cli/php.ini -r 1",
+    ],
+)
+def test_installed_load_paths_stay_visible(command: str) -> None:
+    opaque = assess("shell_exec", command).opaque  # inline code has its own reason
+    assert not [r for r in opaque if r.startswith("an option that loads code")]
+
+
+def test_perl_module_options_take_the_rest_of_the_word() -> None:
+    assert find_references("perl -MEnglish ./x.pl") == ([("script", "./x.pl")], True)
+
+
+@pytest.mark.parametrize("option", ["--rcfile", "--init-file"])
+def test_a_bash_startup_file_is_read_and_bound(tree: Path, option: str) -> None:
+    """B4: bash runs the startup file of an interactive shell before `-c`."""
+    (tree / "base" / "rc").write_text(_WIPE)
+    command = f"bash {option} ./rc -i -c true"
+    assert _check(tree, command, cwd=tree / "base").tier is Tier.IRREVERSIBLE
+    args = {"command": command, "cwd": str(tree / "base")}
+    assert list(bind_content("shell_exec", args).audit_view()["bound"]) == [
+        str(tree / "base" / "rc")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "ref"),
+    [
+        ("fish -C 'bash ./x.sh' -c true", "./x.sh"),
+        ("fish --init-command='. ./x.fish' -c true", "./x.fish"),
+    ],
+)
+def test_fish_init_command_is_scanned(command: str, ref: str) -> None:
+    assert ref in code_references(command)[0]
 
 
 # --- CL-4: references after keywords, in -c strings, behind runners --------------------------
@@ -411,6 +544,35 @@ def test_overlay_path_of_installed_directories_is_not_opaque() -> None:
     )
     assert env_overlay_reasons(json.dumps({"PATH": None, "LANG": "C"})) == ()
     assert env_overlay_reasons("not json") == ()
+
+
+# Nested past the decoder's recursion limit (RecursionError, not a JSON error).
+_DEEP_ENV = '{"A": ' + "[" * 100_000 + "]" * 100_000 + "}"
+
+
+def test_an_overlay_that_cannot_be_decoded_does_not_raise() -> None:
+    from relay_shell.binding import OVERLAY_REASON, env_overlay_lines, env_overlay_reasons
+
+    assert env_overlay_lines(_DEEP_ENV) == []
+    assert env_overlay_reasons(_DEEP_ENV) == (OVERLAY_REASON,)
+    assert _policy_text_shell_spawn("true", _DEEP_ENV).startswith("true\n{")
+
+
+@pytest.mark.parametrize("tool", ["shell_exec", "shell_script", "shell_spawn"])
+async def test_an_overlay_that_cannot_be_decoded_is_audited(tmp_path: Path, tool: str) -> None:
+    """B3: the call reaches Relay.run, is audited and fails there with the runner's error."""
+    mcp = build_server(_settings(tmp_path, confirm_tier3=False))
+    field = "script" if tool == "shell_script" else "command"
+    result = await mcp.call_tool(tool, {field: "true", "env_json": _DEEP_ENV})
+    body = text(result.content)
+    assert body.startswith("[ERROR: RecursionError"), body[:200]
+    assert "could not be decoded" in body  # the notice names it
+    (record,) = _records(tmp_path)
+    assert record["tool"] == tool and not record.get("denied")
+    guarded = build_server(_settings(tmp_path / "g", policy_mode="guarded", confirm_tier3=False))
+    body = text((await guarded.call_tool(tool, {field: "true", "env_json": _DEEP_ENV})).content)
+    assert body.startswith("[DENIED tier 2 (STATEFUL)")
+    assert [r["tool"] for r in _records(tmp_path / "g")] == [tool]
 
 
 # --- CL-10 / CF-4: session input as the line editor submits it -----------------------------

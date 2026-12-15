@@ -18,6 +18,10 @@ the command string of ``bash -c``, ``su -c`` and ``env -S`` is read the same way
 * the script of a shell or script interpreter (``bash x.sh``, ``python3 y.py``,
   ``sh < z.sh``, ``awk -f p.awk``, ``pwsh -File s.ps1``), unless the code is inline
   (``-c``, ``-e``) or a module (``-m``);
+* code loaded before that, inline code or not: ``bash --rcfile``/``--init-file``, a path
+  given to ``node --require``/``--import``/``--loader``, ``ruby -r`` or ``php -z``, and the
+  text of ``fish -C``; an option naming where code is loaded from (``ruby -I``,
+  ``perl -I``/``-Mlib=``, ``php -c``, ``php -d auto_prepend_file=``) is a hidden-code reason;
 * the file of ``source``/``.``: a name without a slash is looked up on the effective
   ``PATH`` (``env_json`` included) first, as the shell does;
 * a program run by path (``./deploy``, ``/opt/tool/run``); when it is a link to a shell or
@@ -25,11 +29,14 @@ the command string of ``bash -c``, ``su -c`` and ``env -S`` is read the same way
 * the input file of ``dd`` (``if=``).
 
 A relative reference is resolved against the call's ``cwd``, or against the directory of a
-plain ``cd /absolute/dir`` earlier in the command. After any other directory change
-(``cd`` to a relative or computed directory, ``pushd``/``popd``, a ``cd`` in a subshell,
-pipeline or conditional, ``sudo -i``, ``find -execdir``) it cannot be resolved and is
-listed as unbound. ``~`` is the effective ``HOME`` (``env_json`` included); after the
-command assigns ``HOME`` it is unbound.
+plain top-level ``cd /absolute/dir`` (or ``pushd``) when what follows runs only if that cd
+succeeded: for the rest of a ``cd /dir && ...`` list, after ``cd /dir || exit``, or after
+``cd /dir;`` once ``set -e`` is on. A cd that fails leaves the shell where it was, so after
+``cd /dir; ...`` without ``set -e`` the directory is not known. After any other directory
+change (``cd`` to a relative or computed directory, ``popd``, ``cd -``, a ``cd`` in a
+subshell, pipeline or conditional, ``sudo -i``, ``find -execdir``) it cannot be resolved
+either; such a reference is listed as unbound. ``~`` is the effective ``HOME``
+(``env_json`` included); after the command assigns ``HOME`` it is unbound.
 
 It does not follow references inside those files, see through variables, globs
 or command substitution, or hash anything on a remote host; such references are
@@ -59,6 +66,7 @@ from typing import Any
 from .redaction import _scrub_str
 
 __all__ = [
+    "OVERLAY_REASON",
     "STDIN_REASON",
     "CodeScan",
     "ContentBinding",
@@ -277,9 +285,15 @@ class _Lang:
     code: str = ""  # short options whose value is a program file
     inline: str = ""  # short options for inline code or a module (shells: the -c string)
     moves: str = ""  # short options that run the program in another directory
+    also: str = ""  # short options whose value is code loaded too, if it is a path (ruby -r)
+    loads: str = ""  # short options naming where code is loaded from (ruby -I, perl -Mlib=)
+    text: str = ""  # short options whose value is shell text run at startup (fish -C)
     long_value: frozenset[str] = frozenset()
     long_code: frozenset[str] = frozenset()  # the value is the program file
     long_also: frozenset[str] = frozenset()  # the value is code too, if it is a path
+    long_file: frozenset[str] = frozenset()  # the value is a file of code run first (--rcfile)
+    long_loads: frozenset[str] = frozenset()  # names where code is loaded from (php -c)
+    long_text: frozenset[str] = frozenset()  # the value is shell text run at startup
     long_inline: frozenset[str] = frozenset()
     long_moves: frozenset[str] = frozenset()
     info: frozenset[str] = frozenset()  # print and exit (``--version``)
@@ -294,13 +308,33 @@ def _prefixes(word: str, shortest: int) -> frozenset[str]:
 
 
 _INFO = frozenset({"--version", "--help", "-h", "-?", "-v", "-V", "-VV"})
+# bash runs the file of --rcfile/--init-file when the shell is interactive (-i, or a
+# terminal): it is bound and read like a script, whether or not the shell will be.
 _SHELL_LANG = _Lang(
     shell=True,
     value="oO",
     inline="c",
     long_value=frozenset({"--rcfile", "--init-file"}),
+    long_file=frozenset({"--rcfile", "--init-file"}),
     info=frozenset({"--version", "--help"}),
 )
+# fish has no startup-file option, but -C/--init-command runs shell text before the
+# command; the other value options name output files or debug settings.
+_FISH_LANG = _Lang(
+    shell=True,
+    value="dop",
+    inline="c",
+    text="C",
+    long_value=frozenset(
+        {"--init-command", "--debug", "--debug-output", "--profile", "--profile-startup"}
+    ),
+    long_text=frozenset({"--init-command"}),
+    info=frozenset({"--version", "--help", "-v", "-h"}),
+)
+# Options whose value says where a program loads code from (a library directory, an ini
+# file, a file prepended to every script): like the matching variables (RUBYLIB, PERL5LIB,
+# PHPRC) they are opaque unless every path is installed software.
+_CODE_SETTINGS = frozenset({"auto_prepend_file", "auto_append_file", "include_path"})
 _PYTHON_LANG = _Lang(
     value="WXQ",
     inline="cm",
@@ -308,11 +342,18 @@ _PYTHON_LANG = _Lang(
     info=frozenset({"-V", "-VV", "--version", "-h", "-?", "--help"}),
 )
 _LANGS: dict[str, _Lang] = {
-    "perl": _Lang(value="I", inline="eE", info=frozenset({"-v", "-V", "--version", "-h"})),
+    "perl": _Lang(
+        value="IMm",  # -M/-m take the rest of the word (-MEnglish is not -E)
+        inline="eE",
+        loads="IM",
+        info=frozenset({"-v", "-V", "--version", "-h"}),
+    ),
     "ruby": _Lang(
         value="IrCE",
         inline="e",
         moves="C",
+        also="r",
+        loads="I",
         long_value=frozenset({"--encoding", "--external-encoding", "--internal-encoding"}),
         info=frozenset({"-v", "--version", "-h", "--help"}),
     ),
@@ -342,6 +383,8 @@ _LANGS: dict[str, _Lang] = {
             {"-c", "--php-ini", "-d", "--define", "-z", "--zend-extension", "-t", "--docroot"}
         ),
         long_code=frozenset({"-f", "--file", "-F", "--process-file"}),
+        long_also=frozenset({"-z", "--zend-extension"}),
+        long_loads=frozenset({"-c", "--php-ini", "-d", "--define"}),
         long_inline=frozenset({"-r", "--run", "-B", "--process-begin", "-R", "--process-code"}),
         info=frozenset({"-v", "--version", "-h", "--help", "-i", "--info", "-m", "--modules"}),
     ),
@@ -355,14 +398,18 @@ _LANGS: dict[str, _Lang] = {
     "tclsh": _Lang(cluster=False),
     "deno": _Lang(
         cluster=False,
-        long_value=frozenset({"--config", "-c", "--import-map", "--lock", "--cert", "-L"}),
+        long_value=frozenset(
+            {"--config", "-c", "--import-map", "--lock", "--cert", "-L", "--preload"}
+        ),
+        long_also=frozenset({"--preload"}),
         long_inline=frozenset({"eval"}),
         info=_INFO,
         subcommands=True,
     ),
     "bun": _Lang(
         cluster=False,
-        long_value=frozenset({"--config", "-c", "--cwd"}),
+        long_value=frozenset({"--config", "-c", "--cwd", "--preload", "-r"}),
+        long_also=frozenset({"--preload", "-r"}),
         long_inline=frozenset({"-e", "--eval", "-p", "--print"}),
         long_moves=frozenset({"--cwd"}),
         info=_INFO,
@@ -404,6 +451,8 @@ _PWSH_LANG = _Lang(
 
 def _lang(name: str) -> _Lang | None:
     """How ``name`` reads a program, or ``None`` if it is not a shell or interpreter."""
+    if name == "fish":
+        return _FISH_LANG
     if name in _SHELLS:
         return _SHELL_LANG
     if _PYTHON.match(name):
@@ -576,6 +625,12 @@ _DECLARE = frozenset({"export", "declare", "typeset", "local", "readonly"})
 # `&&`/`||` may not run.
 _NOT_AFTER = frozenset({"|", "|&", "&&", "||"})
 _NOT_BEFORE = frozenset({"|", "|&", "&"})
+# A cd the shell may survive failing: its directory is followed only where what runs
+# next depends on it having succeeded. Operators that keep `cd /x && a | b $(c)` one list:
+_CHAIN = frozenset({"&&", "|", "|&", "(", ")", "<(", ">("})
+# How a top-level absolute cd is followed, by the operator after it: `&&` for the rest of
+# that list; `;` or a line end only once `set -e` ran; `||` only before a plain `exit`.
+_FOLLOW = {"&&": "chain", ";": "seq", "": "seq", "||": "or"}
 
 
 def _runs_code(name: str) -> bool:
@@ -610,6 +665,26 @@ def variable_reason(name: str, value: str) -> str:
     return f"a variable that loads code ({name})"
 
 
+def _load_reason(name: str, opt: str, value: str) -> str:
+    """The opaque reason for interpreter option ``opt`` with ``value``, or ``""``.
+
+    ``ruby -I ./lib``, ``perl -Mlib=./lib``, ``php -c ./php.ini`` and ``php -d
+    auto_prepend_file=x`` make the program load code from a place the text does not show,
+    as ``RUBYLIB``, ``PERL5LIB`` and ``PHPRC`` do. Installed paths are exempt.
+    """
+    if opt in ("-d", "--define"):  # php: only a setting that loads a file
+        key, _, value = value.partition("=")
+        if key.strip() not in _CODE_SETTINGS:
+            return ""
+    elif opt == "-M":  # perl: only `use lib`
+        if not value.startswith("lib="):
+            return ""
+        value = value[4:]
+    if all(_installed(p) for p in re.split(r"[:,]", value)):
+        return ""
+    return f"an option that loads code ({name} {opt})"
+
+
 # --- scanning ---------------------------------------------------------------------------
 
 
@@ -622,6 +697,9 @@ class _State:
     path_changed: bool = False
     blocks: int = 0  # open if/while/for/case/{ blocks
     parens: int = 0  # open subshells and substitutions
+    errexit: bool = False  # `set -e` ran unconditionally: a failed top-level cd ends the shell
+    chain: bool = False  # cwd holds only while the `cd /x && ...` list lasts
+    or_exit: str | None = None  # `cd /x || exit`: the directory, once that exit is seen
 
     def copy(self) -> _State:
         return dataclasses.replace(self)
@@ -659,6 +737,8 @@ class _Scanner:
         if depth > _MAX_DEPTH:
             self.parsed = False
             return
+        if depth:  # a command string runs in a new shell: no errexit, no pending list
+            st.errexit, st.chain, st.or_exit = False, False, None
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -681,9 +761,15 @@ class _Scanner:
                 segment = []
                 st.parens = max(0, st.parens + text.count("(") - text.count(")"))
                 prev = text
+                if st.chain and text not in _CHAIN:
+                    # Past `cd /x && ...`: what follows also runs when the cd failed.
+                    st.cwd, st.chain = None, False
             else:
                 segment.append((text, kind))
         self._segment(segment, prev, "", st, depth)
+        if st.chain:
+            st.cwd, st.chain = None, False
+        st.or_exit = None
 
     def _segment(
         self, segment: list[tuple[str, int]], prev: str, nxt: str, st: _State, depth: int
@@ -702,6 +788,18 @@ class _Scanner:
                 continue
             words.append((text, kind))
             i += 1
+        after_cd, st.or_exit = st.or_exit, None
+        if (
+            after_cd
+            and prev == "||"
+            and nxt in ("", ";")
+            and not st.blocks
+            and not st.parens
+            and len(words) <= 2
+            and words[:1] == [("exit", _WORD)]
+        ):
+            st.cwd = after_cd  # `cd /x || exit`: what follows runs only in /x
+            return
         conditional = bool(st.blocks) or prev in _NOT_AFTER or nxt in _NOT_BEFORE
         j = 0
         while j < len(words) and words[j][1] == _WORD and words[j][0] in _KEYWORDS:
@@ -717,8 +815,8 @@ class _Scanner:
             j += 2 if word == "function" else 1
         plain = [w for w, _ in words[j:]]
         if plain:
-            cd_ok = not conditional and st.parens == 0 and st.blocks == 0
-            self._command(plain, redirects, st, depth, cd_ok=cd_ok)
+            top = not conditional and st.parens == 0 and st.blocks == 0
+            self._command(plain, redirects, st, depth, follow=_FOLLOW.get(nxt, "") if top else "")
 
     # -- one simple command
 
@@ -785,8 +883,10 @@ class _Scanner:
         st: _State,
         depth: int,
         *,
-        cd_ok: bool,
+        follow: str = "",
     ) -> None:
+        """One simple command. ``follow`` says how a ``cd`` in it may be followed (see
+        :data:`_FOLLOW`); ``""`` when it runs in a pipeline, a block, a subshell or a list."""
         n = len(words)
         i = 0
         moved = False
@@ -802,6 +902,8 @@ class _Scanner:
             spec = _WRAPPERS.get(name)
             if spec is None:
                 break
+            if name not in ("command", "builtin"):
+                follow = ""  # `sudo cd /x` runs no shell's cd: the directory is not known
             if "/" in argv0:
                 self._item("program", argv0, None if moved else st.cwd, st)
             i, wrap_moved, after_option, done = self._wrapper(
@@ -813,7 +915,10 @@ class _Scanner:
         base = None if moved else st.cwd
         rest = words[i + 1 :]
         if name in ("cd", "pushd", "popd"):
-            self._chdir(name, rest, st, cd_ok=cd_ok and not moved)
+            self._chdir(name, rest, st, "" if moved else follow)
+            return
+        if name == "set":
+            self._set(rest, st, ran=bool(follow))
             return
         if name in _DECLARE:
             for word in rest:
@@ -963,23 +1068,51 @@ class _Scanner:
                 self.parsed = False
                 return True
             split = [w for w, kind in (_tokens(value) or []) if kind != _OP]
-            self._command(["env", *split, *words[nxt:]], [], st, depth + 1, cd_ok=False)
+            self._command(["env", *split, *words[nxt:]], [], st, depth + 1)
             return True
         return False
 
-    def _chdir(self, name: str, rest: list[str], st: _State, *, cd_ok: bool) -> None:
+    def _chdir(self, name: str, rest: list[str], st: _State, follow: str) -> None:
+        """Track the directory a ``cd``/``pushd``/``popd`` leaves the shell in.
+
+        A cd that fails leaves the shell where it was, and the shell goes on unless the
+        next command depends on the cd (``&&``), ``set -e`` is on, or the next command is
+        ``exit`` (``|| exit``). Anywhere else the directory is not known.
+        """
         target = rest[0] if len(rest) == 1 else ""
-        if (
-            cd_ok
-            and name != "popd"
+        clean = (
+            name != "popd"
             and target.startswith("/")
             and not _EXPANSION.search(target)
             and ".." not in target.split("/")
             and "\0" not in target
-        ):
-            st.cwd = posixpath.normpath(target)
-        else:
-            st.cwd = None
+        )
+        st.cwd = None
+        if not clean:
+            return
+        target = posixpath.normpath(target)
+        if follow == "chain":
+            st.cwd, st.chain = target, True
+        elif follow == "seq" and st.errexit:
+            st.cwd = target
+        elif follow == "or":
+            st.or_exit = target
+
+    def _set(self, rest: list[str], st: _State, *, ran: bool) -> None:
+        """``set -e`` / ``-o errexit`` (followed only when it surely ran) and ``set +e``."""
+        k = 0
+        while k < len(rest):
+            word = rest[k]
+            if word in ("-", "--") or len(word) < 2 or word[0] not in "-+":
+                break
+            on = word[0] == "-"
+            hits = "e" in word[1:]
+            if "o" in word[1:]:
+                k += 1
+                hits = hits or (k < len(rest) and rest[k] == "errexit")
+            if hits:
+                st.errexit = on and (ran or st.errexit)
+            k += 1
 
     def _find(self, rest: list[str], st: _State, depth: int) -> None:
         j = 0
@@ -995,7 +1128,7 @@ class _Scanner:
             if action.endswith("dir"):
                 nested.cwd = None  # runs in each found file's directory
             if j + 1 < k:
-                self._command(rest[j + 1 : k], [], nested, depth, cd_ok=False)
+                self._command(rest[j + 1 : k], [], nested, depth)
             j = k + 1
 
     def _interp(
@@ -1012,9 +1145,10 @@ class _Scanner:
         j = 0
         inline = command_string = stdin = info = moved = False
         files: list[str] = []  # the program file (-f), instead of a positional script
-        extra: list[str] = []  # code it loads as well (node --require ./x.js)
+        extra: list[str] = []  # code it loads as well (node --require ./x.js, --rcfile)
+        texts: list[str] = []  # shell text it runs at startup (fish -C)
         if lang.subcommands:
-            j = self._subcommand(rest)
+            j, moved = self._subcommand(lang, rest, extra)
             if j < 0:
                 return
         while j < n:
@@ -1037,8 +1171,13 @@ class _Scanner:
                 inline = True
                 break
             opt, eq, attached = low.partition("=")
-            if eq and attached and (opt in lang.long_code or opt in lang.long_also):
-                (files if opt in lang.long_code else extra).append(word.partition("=")[2])
+            if eq and attached and opt in lang.long_value | lang.long_code:
+                value = word.partition("=")[2]
+                if opt in lang.long_code:
+                    files.append(value)
+                else:
+                    moved = moved or opt in lang.long_moves
+                    self._long_option(name, lang, opt, value, extra, texts)
                 j += 1
                 continue
             if low in lang.long_code:
@@ -1050,11 +1189,11 @@ class _Scanner:
                 continue
             if low in lang.long_value:
                 moved = moved or low in lang.long_moves
-                if low in lang.long_also and j + 1 < n and _path_like(rest[j + 1]):
-                    extra.append(rest[j + 1])
+                value = rest[j + 1] if j + 1 < n else ""
+                self._long_option(name, lang, low, value, extra, texts)
                 j += 2
                 continue
-            if "=" in word or word.startswith("--") or not lang.cluster:
+            if word.startswith("--") or not lang.cluster:
                 j += 1
                 continue
             consumed = 1
@@ -1067,25 +1206,37 @@ class _Scanner:
                         continue
                     inline = True
                     break
-                if letter in lang.value or letter in lang.code:
+                if letter in lang.value or letter in lang.code or letter in lang.text:
                     value = word[k + 1 :]
                     if not value:
                         value = rest[j + 1] if j + 1 < n else ""
                         consumed = 2
                     if letter in lang.code:
                         files.append(value)
+                    elif letter in lang.text:
+                        texts.append(value)
+                    elif letter in lang.also and _path_like(value):
+                        extra.append(value)
+                    if letter in lang.loads:
+                        self._reason(_load_reason(name, "-" + letter, value))
                     break
                 if lang.shell and letter == "s":
                     stdin = True
             if inline:
                 break
             j += consumed
-        if inline:
-            return
         where = None if moved else base
         kind = "script" if lang.shell else "code"
+        # What the program loads before its own code runs is bound even when that code is
+        # inline (node --require ./hook.js -e '...').
         for ref in (*extra, *files):
             self._item(kind, ref, where, st)
+        for code in texts:
+            nested = st.copy()
+            nested.cwd = where
+            self.text(code, nested, depth + 1)
+        if inline:
+            return
         if command_string:
             if j < n:
                 nested = st.copy()
@@ -1105,24 +1256,53 @@ class _Scanner:
             # A REPL, or code piped in: the program is not in the text.
             self.reasons[STDIN_REASON] = None
 
-    def _subcommand(self, rest: list[str]) -> int:
-        """deno/bun: index of the script after ``run``, or -1 when nothing runs a file."""
+    def _reason(self, reason: str) -> None:
+        if reason:
+            self.reasons[reason] = None
+
+    def _long_option(
+        self, name: str, lang: _Lang, opt: str, value: str, extra: list[str], texts: list[str]
+    ) -> None:
+        """Note what an interpreter's long option with ``value`` makes it load or run."""
+        if opt in lang.long_file:
+            if value:
+                extra.append(value)
+        elif opt in lang.long_also and _path_like(value):
+            extra.append(value)
+        elif opt in lang.long_text:
+            texts.append(value)
+        if opt in lang.long_loads:
+            self._reason(_load_reason(name, opt, value))
+
+    def _subcommand(self, lang: _Lang, rest: list[str], extra: list[str]) -> tuple[int, bool]:
+        """deno/bun: index of the script after ``run`` (-1 when nothing runs a file), and
+        whether an option before it runs the program elsewhere (``bun --cwd /x run a.ts``).
+        A path given to a preload option before it is added to ``extra``."""
         j = 0
+        moved = False
         while j < len(rest) and rest[j].startswith("-"):
-            j += 1
+            opt, eq, attached = rest[j].partition("=")
+            if opt in lang.long_inline:
+                return 0, False  # inline code: the option loop reads it
+            takes = opt in lang.long_value and not eq
+            value = attached if eq else (rest[j + 1] if takes and j + 1 < len(rest) else "")
+            if opt in lang.long_also and _path_like(value):
+                extra.append(value)
+            moved = moved or opt in lang.long_moves
+            j += 2 if takes else 1
         if j >= len(rest):
-            return 0  # options only: let the option loop see them
+            return 0, False  # options only: let the option loop see them
         sub = rest[j]
         if sub in ("run", "serve"):
-            return j + 1
+            return j + 1, moved
         if sub == "eval":
-            return -1
+            return -1, moved
         if sub == "repl":
             self.reasons[STDIN_REASON] = None
-            return -1
+            return -1, moved
         if "." in sub or "/" in sub:
-            return j  # bun x.ts
-        return -1
+            return j, moved  # bun x.ts
+        return -1, moved
 
 
 def _scan(text: str, budget: int, limit: int | None = None) -> _Scanner:
@@ -1269,7 +1449,7 @@ def _derived(item: _Item, real_name: str) -> _Scanner:
     """The references of a program run by path that is a link to ``real_name``."""
     scanner = _Scanner(2 * REFERENCE_PARSE_LIMIT)
     st = _State(item.base, item.home_changed, item.path_changed)
-    scanner._command([real_name, *(item.tail or ())], list(item.redirects), st, 1, cd_ok=False)
+    scanner._command([real_name, *(item.tail or ())], list(item.redirects), st, 1)
     return scanner
 
 
@@ -1602,26 +1782,44 @@ def _bind(tool: str, args: Mapping[str, Any]) -> ContentBinding:
 # --- the env_json overlay ---------------------------------------------------------------
 
 
+# The overlay could not be decoded here (nested past the recursion limit, say). The tool
+# still reaches Relay.run, which audits it; the executor decodes it there and fails or
+# ignores it, but the classifier cannot say which variables it sets.
+OVERLAY_REASON = "an env_json overlay that could not be decoded"
+
+
 def env_overlay_lines(env_json: str) -> list[str]:
     """The ``env_json`` overlay as the shell would see it set, for the classifier and the
     deny list: a decoded ``NAME=value`` line per variable (a JSON escape such as ``\\u0072m``
     is decoded, as the executor decodes it), then the value of each command variable
     (``PROMPT_COMMAND``, ``GIT_SSH_COMMAND``, ``PAGER``...) on its own line, classified as a
-    command. ``[]`` when the overlay is not a JSON object (the executor ignores it)."""
-    env = _overlay({"env_json": env_json})
-    lines = [f"{key}={value}" for key, value in env.items() if value is not None]
-    lines += [
-        str(value)
-        for key, value in env.items()
-        if key in COMMAND_VARIABLES and value is not None and str(value).strip()
-    ]
+    command. ``[]`` when the overlay is not a JSON object (the executor ignores it).
+
+    Never raises: it runs while a tool builds its policy text, before ``Relay.run``, so an
+    overlay it cannot decode gives ``[]`` (and :data:`OVERLAY_REASON` from
+    :func:`env_overlay_reasons`) and the call is still audited.
+    """
+    try:
+        env = _overlay({"env_json": env_json})
+        lines = [f"{key}={value}" for key, value in env.items() if value is not None]
+        lines += [
+            str(value)
+            for key, value in env.items()
+            if key in COMMAND_VARIABLES and value is not None and str(value).strip()
+        ]
+    except Exception:  # noqa: BLE001 - RecursionError, MemoryError...: never before the audit
+        return []
     return lines
 
 
 def env_overlay_reasons(env_json: str) -> tuple[str, ...]:
-    """Opaque reasons for the variables of an ``env_json`` overlay that load code."""
-    env = _overlay({"env_json": env_json})
-    reasons = (
-        variable_reason(str(key), str(value)) for key, value in env.items() if value is not None
-    )
+    """Opaque reasons for the variables of an ``env_json`` overlay that load code, or
+    :data:`OVERLAY_REASON` when it cannot be decoded. Never raises."""
+    try:
+        env = _overlay({"env_json": env_json})
+        reasons = [
+            variable_reason(str(key), str(value)) for key, value in env.items() if value is not None
+        ]
+    except Exception:  # noqa: BLE001 - RecursionError, MemoryError...: never before the audit
+        return (OVERLAY_REASON,)
     return tuple(dict.fromkeys(r for r in reasons if r))

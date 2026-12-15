@@ -260,7 +260,8 @@ More H-3 cases are modelled: the text the classifier sees now includes the decod
 line editor submits it (erase keys applied, each submitted line separately), and input the
 model cannot follow (other control bytes, history expansion) is opaque instead of read as
 literal text; a reference resolves after an inline `cd`, through `PATH` and with the
-overlay's `HOME` as the shell resolves it, or is left unresolved; `/usr/../tmp/x` is not a
-system path. SC-3 is extended accordingly, verified by `tests/test_binding_v19.py`
+overlay's `HOME` as the shell resolves it, or is left unresolved (after a `cd` the shell
+may survive failing, the directory is not known); the startup file of `bash --rcfile` is
+read like a script; `/usr/../tmp/x` is not a system path. SC-3 is extended accordingly, verified by `tests/test_binding_v19.py`
 (ADR 0020 and ADR 0022 amendments). This note changes no tier table; the audit
 corrections above do.
