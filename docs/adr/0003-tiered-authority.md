@@ -252,3 +252,15 @@ This note extends the 2026-10-14 STPA trace; the IDs are reused.
   '...'`) is data to the classifier. `find -exec` still counts after any word (`echo find
   . -exec reboot` is Tier 3, accepted). The version-18 `rm` long-option scan is kept as it
   was, so `rm x; ls --force` stays Tier 3 (accepted, SC-10).
+
+## 2026-12-15: what the shell sees (H-3, patterns version 19)
+
+More H-3 cases are modelled: the text the classifier sees now includes the decoded
+`env_json` overlay, so a JSON escape cannot hide a word; `session_send` is classified as the
+line editor submits it (erase keys applied, each submitted line separately), and input the
+model cannot follow (other control bytes, history expansion) is opaque instead of read as
+literal text; a reference resolves after an inline `cd`, through `PATH` and with the
+overlay's `HOME` as the shell resolves it, or is left unresolved; `/usr/../tmp/x` is not a
+system path. SC-3 is extended accordingly, verified by `tests/test_binding_v19.py`
+(ADR 0020 and ADR 0022 amendments). This note changes no tier table; the audit
+corrections above do.

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import patterns
-from .binding import ScriptSources, code_references
+from .binding import REFERENCE_PARSE_LIMIT, ScriptSources, scan_code
 
 __all__ = [
     "BASIS_OPAQUE",
@@ -140,6 +140,9 @@ BASIS_OPAQUE = "runs code the classifier cannot see"
 
 # How many script names a basis lists before "and N more".
 _MAX_NAMED = 3
+# The scripts the relay read are checked for the programs they run (not read in turn):
+# at most this much of their text is parsed in all.
+_NESTED_PARSE_BUDGET = 4 * REFERENCE_PARSE_LIMIT
 
 
 @dataclass(frozen=True)
@@ -150,27 +153,66 @@ class Assessment:
     opaque: tuple[str, ...] = ()
 
 
+def _named(what: str, names: list[str]) -> str:
+    shown = ", ".join(names[:_MAX_NAMED])
+    more = f" and {len(names) - _MAX_NAMED} more" if len(names) > _MAX_NAMED else ""
+    return f"{what} ({shown}{more})"
+
+
 def opaque_reasons(
-    text: str, *, resolved: frozenset[str] = frozenset(), references: bool = True
+    text: str,
+    *,
+    resolved: frozenset[str] = frozenset(),
+    references: bool = True,
+    also: tuple[str, ...] = (),
 ) -> list[str]:
     """Why ``text`` runs code its words do not show, or ``[]``.
 
-    ``references`` also names the scripts and local programs it runs, except those in
-    ``resolved`` (their text was read and is classified with the command).
+    ``references`` also parses it: the scripts and local programs it runs are named,
+    except those in ``resolved`` (their text was read and is classified with the command),
+    and so is a program it reads from standard input or a variable it sets that loads code.
+    ``also`` names more scripts it runs (found once a program was resolved).
     """
     reasons = patterns.opaque_matches(text)
     if references:
         try:
-            refs, complete = code_references(text)
+            found = scan_code(text)
+            refs, complete = list(found.refs), found.complete
+            reasons += found.reasons
         except Exception:  # noqa: BLE001 - a parse failure must not fail the call
             refs, complete = [], False
         if not complete:
             reasons.append("a command too long to check for scripts")
-        unread = [ref for ref in refs if ref not in resolved]
+        unread = [ref for ref in dict.fromkeys((*refs, *also)) if ref not in resolved]
         if unread:
-            shown = ", ".join(unread[:_MAX_NAMED])
-            more = f" and {len(unread) - _MAX_NAMED} more" if len(unread) > _MAX_NAMED else ""
-            reasons.append(f"a script or program it runs ({shown}{more})")
+            reasons.append(_named("a script or program it runs", unread))
+    return reasons
+
+
+def _script_reasons(texts: tuple[str, ...]) -> list[str]:
+    """Why the scripts the relay read run code their text does not show (ADR 0022).
+
+    A script's own hidden code is named as for a command; the scripts and programs it runs
+    are named too, never read in turn (CL-5): the classifier saw the script, not them.
+    """
+    reasons: list[str] = []
+    nested: list[str] = []
+    budget = _NESTED_PARSE_BUDGET
+    for text in texts:
+        reasons += patterns.opaque_matches(text)
+        if len(text) > min(budget, REFERENCE_PARSE_LIMIT):
+            reasons.append("a script too long to check for the programs it runs")
+            continue
+        budget -= len(text)
+        try:
+            found = scan_code(text)
+        except Exception:  # noqa: BLE001 - a parse failure must not fail the call
+            reasons.append("a script too long to check for the programs it runs")
+            continue
+        reasons += found.reasons
+        nested += found.refs
+    if nested:
+        reasons.append(_named("a script or program its scripts run", list(dict.fromkeys(nested))))
     return reasons
 
 
@@ -189,9 +231,9 @@ def assess(tool: str, command: str = "", *, scripts: ScriptSources | None = None
     scripts = scripts or ScriptSources()
     opaque: tuple[str, ...] = ()
     if tool in _COMMAND_TOOLS:
-        reasons = opaque_reasons(command_text, resolved=scripts.resolved)
-        for script in scripts.texts:
-            reasons += opaque_reasons(script, references=False)
+        reasons = opaque_reasons(command_text, resolved=scripts.resolved, also=scripts.unread)
+        reasons += scripts.reasons
+        reasons += _script_reasons(scripts.texts)
         opaque = tuple(dict.fromkeys(reasons))
     text = "\n".join((command_text, *scripts.texts)) if scripts.texts else command_text
     tier, basis = _assess_text(tool, text)

@@ -41,20 +41,85 @@ from . import patterns, seccomp
 from .errors import SessionError
 from .util import gen_id
 
-__all__ = ["LocalPtyTransport", "Session", "SessionRegistry", "Transport"]
+__all__ = [
+    "LocalPtyTransport",
+    "Session",
+    "SessionRegistry",
+    "Transport",
+    "typed_lines",
+    "typed_reasons",
+]
 
 _READ_CHUNK = 65536
-# Characters that end or discard the line being typed into a PTY: Enter (LF/CR),
-# Ctrl-C and Ctrl-U. Everything typed since the last of these is one pending line.
-_LINE_RESET = "\n\r\x03\x15"
 _PENDING_MAX = 4096
+# The line a shell runs is the line its editor submits, not the bytes typed (CL-10): the
+# editing keys a terminal's line discipline and readline share are applied to it. Enter
+# (LF/CR) submits the line, Ctrl-C and Ctrl-U discard it, BS and DEL erase a character
+# and Ctrl-W the word before the cursor. Any other control character (Tab completion,
+# an arrow key's escape sequence, Ctrl-R, Ctrl-Y) edits it in a way not modelled: it is
+# kept in the line, so the line is reported as one the classifier cannot fully see.
+_ENTER = "\n\r"
+_DISCARD = "\x03\x15"
+_ERASE = "\x08\x7f"
+_WERASE = "\x17"
+# Marks a pending line longer than _PENDING_MAX: its start was dropped, so it is unknown.
+_TRUNCATED = "\x00"
+_UNMODELLED = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Bash history expansion in an interactive shell: `!!`, `!$`, `!-2`, `!word`, and a line
+# starting with `^old^new`. `!` before a blank, `=`, `(` or `"` is literal.
+_HISTORY = re.compile(r"(?<![\\$])!(?![\s=(\"]|$)|^\^")
+_SINGLE_QUOTED = re.compile(r"'[^']*'")
+REASON_LINE_EDIT = "a line-editing key the classifier does not model"
+REASON_HISTORY = "a shell history expansion"
+
+
+def typed_lines(pending: str, typed: str) -> tuple[list[str], str]:
+    """The lines a terminal submits, and the line left pending, when ``typed`` is written
+    after the partial line ``pending``, with BS/DEL, Ctrl-W, Ctrl-U and Ctrl-C applied.
+
+    Linear in ``typed``. The pending line is bounded: a longer one keeps its end behind a
+    marker that makes it unknown (:data:`REASON_LINE_EDIT`), which an erase never removes.
+    """
+    lines: list[str] = []
+    line = list(pending)
+    for ch in typed:
+        if ch in _ENTER:
+            lines.append("".join(line))
+            line = []
+        elif ch in _DISCARD:
+            line = []
+        elif ch in _ERASE:
+            if line and line[-1] != _TRUNCATED:
+                line.pop()
+        elif ch in _WERASE:
+            while line and line[-1] in " \t":
+                line.pop()
+            while line and line[-1] not in " \t" + _TRUNCATED:
+                line.pop()
+        else:
+            line.append(ch)
+    rest = "".join(line)
+    if len(rest) > _PENDING_MAX:
+        rest = _TRUNCATED + rest[-_PENDING_MAX:].lstrip(_TRUNCATED)
+    return lines, rest
+
+
+def typed_reasons(pending: str, typed: str) -> tuple[str, ...]:
+    """Why the lines of :func:`typed_lines` may not be what the shell runs, or ``()``."""
+    lines, rest = typed_lines(pending, typed)
+    reasons: dict[str, None] = {}
+    for line in (*lines, rest):
+        if _UNMODELLED.search(line):
+            reasons[REASON_LINE_EDIT] = None
+        maybe = "!" in line or line.startswith("^")
+        if maybe and _HISTORY.search(_SINGLE_QUOTED.sub("", line)):
+            reasons[REASON_HISTORY] = None
+    return tuple(reasons)
 
 
 def _advance_line(pending: str, typed: str) -> str:
     """The partial line left on a PTY after ``typed`` is written after ``pending``."""
-    cut = max(typed.rfind(ch) for ch in _LINE_RESET)
-    line = typed[cut + 1 :] if cut >= 0 else pending + typed
-    return line[-_PENDING_MAX:]
+    return typed_lines(pending, typed)[1]
 
 
 _TAIL_BYTES = 512
