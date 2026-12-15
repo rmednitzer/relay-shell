@@ -102,8 +102,8 @@ Every tool body is identical in shape (`Relay.run`):
 5. **Audit** - one JSON line: timestamp, tool, tier, denied flag, redacted and
    length-bounded args, SHA-256 of the final output, output byte length, exit
    code, plus `request_id`, `client_id` and an `action` marker (`intent`, `confirm_plan`,
-   `confirm_execute`, `confirm_stale`, `confirm_full`, `cancelled`, `cancelled_queued`,
-   `queue_full`) when set, the file binding of a Tier-3 confirmation (`content`, ADR 0020),
+   `confirm_execute`, `confirm_stale`, `confirm_full`, `confirm_too_large`, `cancelled`,
+   `cancelled_queued`, `queue_full`) when set, the file binding of a Tier-3 confirmation (`content`, ADR 0020),
    and `confirm_consumed: true` on a lane refusal of a confirmed call. The output body
    is never written. With
    `RELAY_SHELL_AUDIT_CHAIN=true` the line additionally carries `seq`/`prev`/`chain`

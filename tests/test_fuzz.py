@@ -23,7 +23,7 @@ from hypothesis import strategies as st
 
 from relay_shell import patterns
 from relay_shell.policy import Tier, classify
-from relay_shell.redaction import redact, redact_args
+from relay_shell.redaction import SHELL_FIELDS, redact, redact_args
 
 # --- profiles ---------------------------------------------------------------
 #
@@ -208,6 +208,7 @@ _SHELL_BLOCKS = st.sampled_from(
         "`",
         "\n",
         "\t",
+        "\\!",
         " ",
         "x",
         "abc123",
@@ -229,6 +230,10 @@ def test_redact_never_removes_shell_syntax(command: str) -> None:
     kept = [c for c in out if c in _SYNTAX]
     given_ = [c for c in command if c in _SYNTAX]
     assert sorted(kept) == sorted(given_), f"{command!r} -> {out!r}"
+    # The same holds for every argument a shell runs, through the audit path (R3).
+    for field in SHELL_FIELDS:
+        shown = redact_args({field: command}, max_len=100_000)[field]
+        assert sorted(c for c in shown if c in _SYNTAX) == sorted(given_), (field, shown)
 
 
 # --- redact_args: structural properties -------------------------------------

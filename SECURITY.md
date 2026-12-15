@@ -158,14 +158,24 @@ server instructions and `operating_guide`, and the MCP tool annotations
   quotes. So a command, redirect or substitution glued to a secret
   (`curl -H Authorization:x http://h/;rm -rf /srv`, `token=x>/etc/passwd`,
   `--password "$(rm -rf /srv)"`) stays visible in the record and in a signed challenge; a
-  quoted value with nothing before the substitution is shown as is. A private-key block is
+  quoted value with nothing before the substitution is shown as is. This lexing applies
+  only to the arguments a shell runs: `command` (`shell_exec`, `shell_spawn`, `ssh_exec`,
+  `ssh_spawn`, `ssh_fanout`), `script` (`shell_script` with `bash` or `sh`), `stdin` and
+  `session_send` `data`. `stdin` counts as shell text on purpose: the policy classifies it
+  as command text and a shell fed it runs it, so a command hidden in it matters more than
+  the tail of a secret with live shell syntax piped to another program. Every other
+  argument (`env_json`, a `python` script, paths, hosts) is literal data no shell parses:
+  a matched value in it is replaced whole, `$(` and backticks included
+  (`{"PASSWORD": "$(x)"}` records `{"PASSWORD": "[REDACTED]"}`), while a bare value still
+  ends where its rule ends it. An `env_json` value a later shell runs (`PROMPT_COMMAND`) is
+  data too: only a secret-shaped span in it is replaced. A private-key block is
   recognised only when its body is PEM-shaped (header lines, base64, whitespace), and one
   that spans unquoted lines (stdin, a here-document) is replaced line by line, keeping the
   line breaks and any line that is not a single base64 word. The consequences: an unquoted
   secret that itself contains one of those characters is cut at the first, and its tail is
   recorded (quote the value, which the quote-aware rules consume whole); a bare
   `Authorization:` header value is a word, or a scheme and a credential, plus `, word`
-  continuations; and a single word made only of base64 characters on its own line inside a
+  continuations (a quoted one is replaced up to its closing quote, at any length); and a single word made only of base64 characters on its own line inside a
   key block is still replaced (the line break stays visible). Also covered: `:=` and `=>`
   assignments, an unterminated PEM private-key block (header and base64 body lines; a
   command on the next line stays visible), `https://TOKEN@host` user-info with no colon
@@ -173,7 +183,8 @@ server instructions and `operating_guide`, and the MCP tool annotations
   `*_PASS=`/`pass=`/`"pass":`, `Cookie:`/`Set-Cookie:` headers, `?key=`/`&key=` query
   parameters, AWS `Signature=`/`X-Amz-Signature=`, `.netrc` `password`, Vault `hvs.`/`hvb.`/
   `hvr.` tokens, Discord webhook URLs, and the secret flags of `aws configure set`,
-  `redis-cli -a/--pass`, `unzip|zip -P`, `ldap* -w`, `smbclient -U user%PW`,
+  `redis-cli -a/--pass`, `unzip|zip -P`, `ldap* -w`, `smbclient -U user%PW` (a
+  backslash-escaped character is part of the password there and in `curl -u user:PW`),
   `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`, `az login -p` and
   `nmcli ... password|psk`. `stdin` of `shell_exec` is recorded under the same rules: a
   secret in it is redacted only when it has one of these shapes. **Input typed into a PTY

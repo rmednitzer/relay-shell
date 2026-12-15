@@ -264,21 +264,29 @@ _VALUE_RUN = r"""(?:[^\s"'\r\n]{1,256}+(?=["'])|""" + _WORD + ")"
 #
 #   1. Quoted CLI flag    ->  `-H "Authorization: Bearer X"`
 #   2. JSON dict literal  ->  `{"Authorization": "Bearer X"}`
-#      Both run to the closing quote (at most 4096 characters, which keeps a quote-free
-#      line full of `authorization:` prefixes linear; a longer value falls through to 3).
+#      Both run to the closing quote. When the header name is preceded by a quote (group
+#      `hq`) or the value opens with one (group `vq`) the run has no length bound: each
+#      such run starts after a quote and stops at the next one, so the runs never overlap
+#      and the rule stays linear. With neither, the run is bounded at 4096 characters,
+#      which keeps a quote-free line full of `authorization:` prefixes linear; a longer
+#      value falls through to 3.
 #      The optional `["']?` in the prefix spans the quote-colon-quote transition.
 #   3. Bare value         ->  `Authorization: Bearer X`, `curl -H Authorization:X`
 #      A word (`_HEADER_TOKEN`: no whitespace, quote, comma or shell syntax), a second word
-#      when a space follows the colon (the scheme and its credential), then any number of
-#      `, word` continuations: AWS Signature v4 and Digest put a secret after a comma. The
-#      value ends at anything else, so `Authorization:x http://h/;rm -rf /srv` keeps the URL
-#      and the command, and a tab, `$(`, backtick, `)` or redirect is never consumed (v19;
-#      before, the value ran to the end of the line).
+#      when a space or an opening quote precedes it (the scheme and its credential), then
+#      any number of `, word` continuations: AWS Signature v4 and Digest put a secret after
+#      a comma. The value ends at anything else, so `Authorization:x http://h/;rm -rf /srv`
+#      keeps the URL and the command, and a tab, `$(`, backtick, `)` or redirect is never
+#      consumed (v19; before, the value ran to the end of the line). A quoted value whose
+#      closing quote lies beyond the redaction scan window lands here too, and still loses
+#      its scheme and credential.
 _HEADER_TOKEN = r"""(?:\\.|\$(?!\()|[^\s"',\\$;&|<>()`])++"""
+_HEADER_QUOTED_BEFORE = r"(?:(?<=[\"'])(?P<hq>)|)"
 _HEADER_VALUE = (
-    r"(?:[^\"'\r\n]{1,4096}+(?=[\"'])"
-    r"|(?:(?<=\s)" + _HEADER_TOKEN + r"(?:[ ]+(?!-)" + _HEADER_TOKEN + r")?"
-    r"|(?<!\s)" + _HEADER_TOKEN + r")"
+    r"(?:(?(hq)[^\"'\r\n]++(?=[\"'])"
+    r"|(?(vq)[^\"'\r\n]++(?=[\"'])|[^\"'\r\n]{1,4096}+(?=[\"'])))"
+    r"|(?:(?<=[\s\"'])" + _HEADER_TOKEN + r"(?:[ ]+(?!-)" + _HEADER_TOKEN + r")?"
+    r"|(?<![\s\"'])" + _HEADER_TOKEN + r")"
     r"(?:[ ]*,[ ]*" + _HEADER_TOKEN + r")*+)"
 )
 
@@ -288,14 +296,18 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # over-scrubs `otherfield=val`: audit-fidelity loss, not a leak.
     (
         re.compile(
-            r"(?i)\b(?P<prefix>(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)" + _HEADER_VALUE
+            r"(?i)" + _HEADER_QUOTED_BEFORE + r"\b(?P<prefix>(?:proxy-)?authorization"
+            r"[\"']?\s*[:=]\s*(?P<vq>[\"'])?)" + _HEADER_VALUE
         ),
         r"\g<prefix>[REDACTED]",
     ),
     # Cookie / Set-Cookie header value (v19): a session cookie is a bearer credential.
     # Colon separator only, so `--cookie=FILE` and `cookie=1` are not headers.
     (
-        re.compile(r"(?i)\b(?P<prefix>(?:set-)?cookie[\"']?\s*:\s*[\"']?)" + _HEADER_VALUE),
+        re.compile(
+            r"(?i)" + _HEADER_QUOTED_BEFORE + r"\b(?P<prefix>(?:set-)?cookie"
+            r"[\"']?\s*:\s*(?P<vq>[\"'])?)" + _HEADER_VALUE
+        ),
         r"\g<prefix>[REDACTED]",
     ),
     # Bearer <token>
@@ -372,9 +384,11 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\g<prefix>[REDACTED]",
     ),
     # A `key=` query parameter (v19): `?key=` / `&key=` is how Google, Maps, YouTube
-    # and many other HTTP APIs take an API key. The value is a URL query value.
+    # and many other HTTP APIs take an API key. The value is a URL query value; an
+    # escaped character is part of it (`abc\!def`), except an escaped `&` or `#`, which
+    # still ends the query value.
     (
-        re.compile(r"(?i)(?P<prefix>[?&]key=)[^\s&#\"'\\$;|<>()`]+"),
+        re.compile(r"(?i)(?P<prefix>[?&]key=)(?:\\[^\s&#]|[^\s&#\"'\\$;|<>()`])+"),
         r"\g<prefix>[REDACTED]",
     ),
     # The 64-hex request signature of AWS Signature v4 (v19): `Signature=` in an
@@ -466,6 +480,11 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 # at a shell control operator. Same shape as the generic CLI-flag rule.
 _SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|""" + _WORD + ")"
 
+# The password half of `user:PASSWORD` / `user%PASSWORD`: `_WORD` without its quoted
+# segments (an opening quote before the user name closes after the password, so a quote
+# ends it). An escaped character is one unit, so `abc\!def` and `\!abc` are taken whole.
+_PASSWORD_RUN = r"""(?:\\.|\$(?!\()|[^\s"'\\$;&|<>()`])+"""
+
 # Command-scoped credential flags (v12). Each is anchored on its command with a
 # bounded gap, because the flags are overloaded (`-u` is a uid in `docker exec`,
 # `-p` a port in `ssh`/`nmap`) and an unscoped rule would over-scrub. They keep
@@ -473,12 +492,14 @@ _SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|""" + _WORD + ")"
 # every rule linear on adversarial input.
 COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # curl / wget / httpie: `-u user:pass`, `--user user:pass`, `--proxy-user ...`.
-    # Only the password half is collapsed; the user name is kept.
+    # Only the password half is collapsed; the user name is kept. The password is
+    # `_PASSWORD_RUN`: a backslash-escaped character is one unit of it (`abc\!def`,
+    # `\!abc`), as in `_WORD`, so a password is not cut, or skipped, at a backslash.
     (
         re.compile(
             r"(?i)(?P<prefix>(?<![\w-])(?:curl|wget|xh|httpie)\b[^|;&\n]{0,512}?"
             r"(?<![A-Za-z0-9-])(?:-u|--user|--proxy-user)(?:=|\s+)[\"']?[^\s:\"']+:)"
-            r"(?:\$(?!\()|[^\s\"'\\$;&|<>()`])+"
+            + _PASSWORD_RUN
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -544,8 +565,7 @@ COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?P<prefix>\b(?:smbclient|rpcclient|smbcacls|smbget|smbmap)\b[^|;&\n]{0,256}?"
-            r"(?<![A-Za-z0-9-])(?:-U|--user)(?:=|[ \t]*)[\"']?[^\s%\"';&|]+%)"
-            r"(?:\$(?!\()|[^\s\"'\\$;&|<>()`])+"
+            r"(?<![A-Za-z0-9-])(?:-U|--user)(?:=|[ \t]*)[\"']?[^\s%\"';&|]+%)" + _PASSWORD_RUN
         ),
         r"\g<prefix>[REDACTED]",
     ),

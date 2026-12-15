@@ -104,7 +104,7 @@ Every record must contain `ts, tool, tier, denied, args, output_sha256,
 output_len, exit_code` at minimum; a missing required field is an audit
 regression. `request_id`, `client_id`, and `action` are context-dependent and
 may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` /
-`confirm_full` only under
+`confirm_full` / `confirm_too_large` (signature approval only) only under
 the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
 adds `content` (the file binding) to those records when the command names local files;
 `cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while

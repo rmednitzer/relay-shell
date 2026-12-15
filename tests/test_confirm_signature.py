@@ -22,6 +22,7 @@ from relay_shell.approval import (
     CHALLENGE_PREFIX,
     MAX_SIGNATURE_CHARS,
     NAMESPACE,
+    ChallengeTooLarge,
     SignatureVerifier,
     build_challenge,
     signature_namespace,
@@ -89,18 +90,29 @@ def test_challenge_is_one_ascii_line_naming_the_operation() -> None:
 
 
 def test_challenge_truncates_long_args_but_keeps_the_binding() -> None:
+    """Long data arguments are cut at the bound with a marker; what runs is not (R4)."""
     line = build_challenge(
         token="t",
         tool="shell_exec",
-        args={"command": "x" * 50_000},
+        args={"command": "rm -rf /srv/old", "env_json": "x" * 50_000},
         op_hash="cd" * 32,
         expires="e",
         server="s",
     )
     body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert body["args"].startswith('{"command":"rm -rf /srv/old",')
     assert body["args"].endswith("[truncated; bound by op]")
     assert body["op"] == "cd" * 32
     assert len(line) < 6000
+    with pytest.raises(ChallengeTooLarge):
+        build_challenge(
+            token="t",
+            tool="shell_exec",
+            args={"command": "x" * 50_000},
+            op_hash="cd" * 32,
+            expires="e",
+            server="s",
+        )
 
 
 def test_challenge_states_how_many_spans_were_redacted() -> None:
@@ -430,3 +442,83 @@ def test_server_refuses_to_start_with_a_bad_signers_file(tmp_path: Path) -> None
     os.chmod(path, 0o644)
     with pytest.raises(ValueError, match="allowed signers"):
         build_server(_signed_settings(tmp_path, str(path)))
+
+
+# --- Review R4: what runs is always in the signed line ----------------------------------
+
+
+async def test_padding_in_env_json_cannot_push_the_script_out_of_the_challenge(
+    tmp_path: Path,
+) -> None:
+    """R4: arguments render alphabetically no more; `script` comes first and whole, and
+    padding in `env_json` is cut, with a marker, at the data cap."""
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    script = f"rm -rf {victim}"
+    env = json.dumps({"PAD": "A" * 5000, "API_TOKEN": "SyntheticToken123"})
+    res = await mcp.call_tool("shell_script", {"script": script, "env_json": env})
+    _, line = _plan(_text(res.content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert body["args"].startswith(json.dumps({"script": script}, separators=(",", ":"))[:-1])
+    args = body["args"]
+    assert '"env_json":"{\\"PAD\\": \\"AAAA' in args and "...(+" in args
+    assert len(line) < 4096 + 1024
+    assert victim.exists()
+
+    # The same padding in a key that sorts before `script` cannot hide it either.
+    res = await mcp.call_tool("shell_script", {"script": script, "cwd": "", "env_json": env})
+    assert script in json.loads(_plan(_text(res.content))[1][len(CHALLENGE_PREFIX) :])["args"]
+
+
+async def test_a_script_too_long_for_the_challenge_is_refused(tmp_path: Path) -> None:
+    """R4: what runs is never signed cut. Over the bound, the plan is refused (fail closed):
+    no token, nothing runs, `isError`, audited `confirm_too_large`."""
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    script = "\n".join([": padding line"] * 400 + [f"rm -rf {victim}"])
+    res = await mcp.call_tool("shell_script", {"script": script})
+    body = _text(res.content)
+    assert body.startswith("[REFUSED tier 3 (IRREVERSIBLE): the command, script or target")
+    assert "more than the 4096 a signed challenge shows" in body
+    assert "token=" not in body and CHALLENGE_PREFIX not in body
+    assert res.is_error is True
+    assert victim.exists()
+    rec = _records(cfg.audit_path)[-1]
+    assert (rec["action"], rec["denied"], rec["tier"]) == ("confirm_too_large", True, 3)
+
+    # A long command is refused the same way; one that fits is planned as before.
+    long_cmd = "echo " + "x" * 4200 + f"; rm -rf {victim}"
+    res = await mcp.call_tool("shell_exec", {"command": long_cmd})
+    assert _text(res.content).startswith("[REFUSED tier 3") and res.is_error is True
+    fits = "echo " + "x" * 3800 + f"; rm -rf {victim}"
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", {"command": fits})).content))
+    assert fits in json.loads(line[len(CHALLENGE_PREFIX) :])["args"]
+    assert victim.exists()
+
+
+async def test_a_long_script_without_signature_approval_is_unchanged(tmp_path: Path) -> None:
+    """R4 is signature mode only: the token-only broker plans a long script as before."""
+    cfg = Settings(
+        transport="stdio",
+        audit_path=str(tmp_path / "audit.jsonl"),
+        policy_mode="open",
+        ssh_known_hosts="ignore",
+        ssh_config=str(tmp_path / "no_ssh_config"),
+        inventory="",
+        auth_state_dir=str(tmp_path / "oauth"),
+        confirm_tier3=True,
+        confirm_ttl=300,
+    )
+    mcp = build_server(cfg)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    script = "\n".join([": padding line"] * 400 + [f"rm -rf {victim}"])
+    body = _text((await mcp.call_tool("shell_script", {"script": script})).content)
+    assert body.startswith("[CONFIRM REQUIRED tier 3") and 'token="' in body
+    assert victim.exists()

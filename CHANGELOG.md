@@ -277,11 +277,21 @@ All notable changes to this project are documented here. The format follows
   key. A redacted value now ends where the shell ends the word, the redactor checks each
   span against the command's quoting and keeps every operator, redirect and substitution,
   and a key block must look like one. A quoted value that is only a command substitution
-  (`--password "$(cat f)"`) is shown as it is.
-- The signed confirmation challenge (`RELAY_SHELL_CONFIRM_APPROVAL=signature`) shows each
-  argument up to the challenge's 4096-character bound instead of the audit record's 500,
-  and carries `"redacted": N` when redaction replaced N spans of what the operator signs.
-  A challenge with nothing redacted is unchanged.
+  (`--password "$(cat f)"`) is shown as it is. This applies to the arguments a shell runs
+  (`command`, a `bash`/`sh` `script`, `stdin`, session `data`); every other argument
+  (`env_json`, a `python` script) is data, and a secret value in it is replaced whole, a
+  `$(` or backtick included. A backslash-escaped character is part of a `curl -u user:PW`,
+  `smbclient -U user%PW` or `?key=` value, and a quoted `Authorization` or `Cookie` value
+  is replaced up to its closing quote at any length.
+- The signed confirmation challenge (`RELAY_SHELL_CONFIRM_APPROVAL=signature`) shows what
+  runs and where (host, command, script, interpreter, stdin, session data, working
+  directory, transfer paths) first and in full, then the other arguments in key order, each
+  cut at the audit record's 500 characters, so padding in `env_json` can no longer push the
+  command out of the 4096-character line. A Tier-3 call whose command or script does not
+  fit in the line is refused (`[REFUSED tier 3 ...]`, audited `action=confirm_too_large`)
+  instead of being offered for signature cut; split it or run it as a local script file.
+  The line carries `"redacted": N` when redaction replaced N spans of what the operator
+  signs. The token-only broker and open mode are unchanged.
 
 ## [0.5.3] - 2026-11-12
 

@@ -4,18 +4,31 @@ AU-1: the bare ``Authorization:`` value ran to the end of the line, and the othe
 values ran through ``>``, ``$(``, backticks and ``)``, so a command glued to a secret
 vanished from the audit record and from the signed confirmation challenge.
 CF-1: a quoted value or a fake key block could wrap a sub-command in a secret-shaped
-span. AU-6: secret shapes that reached the record verbatim. Synthetic secrets only.
+span. AU-6: secret shapes that reached the record verbatim. Review R1-R3: a backslash in
+a bare password, a quoted header value over 4096 characters, and literal data fields
+(`env_json`) lexed as shell. Synthetic secrets only.
 """
 
 from __future__ import annotations
 
 import time
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
+from helpers import audit_lines
 from relay_shell import patterns
-from relay_shell.redaction import _scrub_str, redact, redact_args_counted, redact_counted
+from relay_shell.config import Settings
+from relay_shell.redaction import (
+    SHELL_FIELDS,
+    _scrub_str,
+    redact,
+    redact_args,
+    redact_args_counted,
+    redact_counted,
+)
+from relay_shell.server import _shell_fields, build_server
 
 SECRET = "Zq7xK9pLm2Vb"
 # Shell syntax a redacted span must never swallow (`$(` counts as `$` and `(`).
@@ -325,10 +338,210 @@ def test_patterns_version_bumped() -> None:
         " #'\n" * 50_000,
         "mysql -p" + "a$(" * 66_000,
         "token=" + "a$(" * 66_000,
+        # Review R1/R2: the escape unit and the unbounded quoted header run.
+        '"authorization:' * 15_000,
+        'authorization:"x ' * 12_000,
+        "'authorization: x " * 12_000,
+        '"' + "authorization: x " * 12_000,
+        '{"Cookie": "' * 10_000,
+        "curl -u u:" + "\\!" * 100_000,
+        "curl -u u:\\a " * 15_000,
+        "smbclient -U u%" + "\\x" * 100_000,
+        "?key=" + "\\a" * 100_000,
     ],
 )
 def test_v19_rules_stay_linear(payload: str) -> None:
     started = time.perf_counter()
     redact(payload)
+    redact(payload, shell=False)
     _scrub_str(payload, 4096)
     assert time.perf_counter() - started < 3.0
+
+
+# --- Review R1: a backslash-escaped character is part of a bare password ---------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (r"curl -u user:abc\!def https://h", "curl -u user:[REDACTED] https://h"),
+        (r"curl -u user:\!abcdef https://h", "curl -u user:[REDACTED] https://h"),
+        (r"curl --user=user:abc\;def https://h", "curl --user=user:[REDACTED] https://h"),
+        (r"wget --proxy-user u:a\ b https://h", "wget --proxy-user u:[REDACTED] https://h"),
+        (r"smbclient //h/s -U user%abc\!def", "smbclient //h/s -U user%[REDACTED]"),
+        (r"smbclient //h/s -U user%\!abcdef", "smbclient //h/s -U user%[REDACTED]"),
+        (r"curl https://h/v1?key=abc\!def", "curl https://h/v1?key=[REDACTED]"),
+        (r"curl https://h/v1?key=\!abcdef", "curl https://h/v1?key=[REDACTED]"),
+    ],
+)
+def test_an_escaped_character_is_part_of_the_password(text: str, expected: str) -> None:
+    """Under-scrub: the value no longer ends (or is skipped) at a backslash."""
+    assert redact(text) == expected
+    assert redact(text, shell=False) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            r"curl -u user:abc\!def https://h;rm -rf /srv",
+            "curl -u user:[REDACTED] https://h;rm -rf /srv",
+        ),
+        (
+            r"curl -u user:abc\!def$(rm -rf /srv)",
+            "curl -u user:[REDACTED]$(rm -rf /srv)",
+        ),
+        (r"curl -u user:abc\!def|sh", "curl -u user:[REDACTED]|sh"),
+        ("curl -u 'user:abc' https://h", "curl -u 'user:[REDACTED]' https://h"),
+        (
+            r"smbclient //h/s -U user%abc\!def;rm -rf /srv",
+            "smbclient //h/s -U user%[REDACTED];rm -rf /srv",
+        ),
+        # An escaped `&` or `#` still ends a query value: the next parameter stays.
+        (r"curl https://h/v1?key=abc\&x=1", r"curl https://h/v1?key=[REDACTED]\&x=1"),
+        ("curl 'https://h/v1?key=abc&x=1'", "curl 'https://h/v1?key=[REDACTED]&x=1'"),
+    ],
+)
+def test_an_escaped_password_still_ends_at_shell_syntax(text: str, expected: str) -> None:
+    """Over-scrub pair: the escape unit never runs across live shell syntax."""
+    assert redact(text) == expected
+
+
+# --- Review R2: a quoted header value longer than 4096 characters ----------------------
+
+_LONG = "Q" * 5000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"Authorization": "Bearer ' + _LONG + '"}',
+        '{"Proxy-Authorization": "Basic ' + _LONG + '"}',
+        '{"Authorization": "Digest u=' + _LONG + " r=" + _LONG + '"}',
+        "-H 'Authorization: Bearer " + _LONG + "'",
+        '-H "Cookie: sid=' + _LONG + " other=" + _LONG + '"',
+        'Authorization="Bearer ' + _LONG + '"',
+    ],
+)
+def test_a_long_quoted_header_value_is_redacted_whole(text: str) -> None:
+    """Under-scrub: past 4096 characters the credential no longer stays visible."""
+    for shell in (True, False):
+        out = redact(text, shell=shell)
+        assert "Q" not in out, out[:120]
+        assert out.count("[REDACTED]") == 1
+    shown, replaced = redact_args_counted({"env_json": text}, max_len=100_000)
+    assert "Q" not in shown["env_json"] and replaced == 1
+
+
+def test_a_long_quoted_header_cut_by_the_scan_window_loses_its_credential() -> None:
+    """The closing quote lies beyond the scan window: the bare branch takes the scheme
+    and the credential."""
+    text = '{"Authorization": "Bearer ' + "Q" * 40_000 + '"}'
+    assert "Q" not in _scrub_str(text, 500, None, False)
+    assert "Q" not in _scrub_str(text, 500)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '{"Authorization": "x", "url": "' + _LONG + '"}',
+            '{"Authorization": "[REDACTED]", "url": "' + _LONG + '"}',
+        ),
+        (
+            '-H "Authorization: Bearer x" https://h; rm -rf /srv',
+            '-H "Authorization: [REDACTED]" https://h; rm -rf /srv',
+        ),
+        (
+            "-H 'Authorization: Bearer " + _LONG + "' https://h; rm -rf /srv",
+            "-H 'Authorization: [REDACTED]' https://h; rm -rf /srv",
+        ),
+        (
+            "curl -H Authorization:" + _LONG + " https://h;rm -rf /srv",
+            "curl -H Authorization:[REDACTED] https://h;rm -rf /srv",
+        ),
+        (
+            '-H "Authorization: Bearer x$(rm -rf /srv)"',
+            '-H "Authorization: [REDACTED]$(rm -rf /srv)"',
+        ),
+    ],
+)
+def test_a_quoted_header_value_ends_at_its_quote(text: str, expected: str) -> None:
+    """Over-scrub pair: the unbounded quoted run stops at the closing quote and, in shell
+    text, at live shell syntax."""
+    assert redact(text) == expected
+
+
+# --- Review R3: literal data fields are not lexed as shell -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('{"PASSWORD": "$(SyntheticPassword123)"}', '{"PASSWORD": "[REDACTED]"}'),
+        ('{"DB_PASSWORD": "ab`cd"}', '{"DB_PASSWORD": "[REDACTED]"}'),
+        ('{"API_TOKEN": "pre$(fix"}', '{"API_TOKEN": "[REDACTED]"}'),
+        ('{"X": "Authorization: Bearer $(abc)"}', '{"X": "Authorization: [REDACTED]"}'),
+    ],
+)
+def test_env_json_is_redacted_as_data(value: str, expected: str) -> None:
+    """Under-scrub: `env_json` is JSON for the environment, never run by a shell, so a `$(`
+    or backtick in it is part of the secret, not syntax."""
+    assert redact_args({"env_json": value}) == {"env_json": expected}
+    shown, replaced = redact_args_counted({"env_json": value}, max_len=500)
+    assert shown == {"env_json": expected} and replaced == 1
+
+
+@pytest.mark.parametrize("field", sorted(SHELL_FIELDS))
+def test_shell_fields_keep_their_structure(field: str) -> None:
+    """Over-scrub pair: the text a shell runs still keeps every piece of shell syntax."""
+    for text in (
+        'echo --password "$(rm -rf /srv)"',
+        "token=x;rm -rf /srv",
+        f'DB_PASSWORD="{SECRET}`rm -rf /srv`"',
+    ):
+        out = redact_args({field: text})[field]
+        assert _syntax(out) == _syntax(text), (field, out)
+    assert redact_args({field: "token=x;rm -rf /srv"})[field] == "token=[REDACTED];rm -rf /srv"
+
+
+def test_data_fields_still_end_a_bare_value_at_shell_syntax() -> None:
+    """Plain redaction does not widen a bare value: the rules themselves end it."""
+    assert redact("token=x;rm -rf /srv", shell=False) == "token=[REDACTED];rm -rf /srv"
+    assert redact_args({"cwd": "token=x;y"}) == {"cwd": "token=[REDACTED];y"}
+    assert redact_args({"env_json": '{"A": "ls; rm -rf /srv"}'}) == {
+        "env_json": '{"A": "ls; rm -rf /srv"}'
+    }
+
+
+def test_a_non_shell_script_is_redacted_as_data() -> None:
+    assert "script" in _shell_fields("shell_script", {"interpreter": "bash"})
+    assert "script" in _shell_fields("shell_script", {"interpreter": " SH "})
+    assert "script" not in _shell_fields("shell_script", {"interpreter": "python"})
+    assert _shell_fields("shell_exec", {"command": "x"}) == SHELL_FIELDS
+    script = 'api_key = "$(SyntheticKey)"\n'
+    fields = _shell_fields("shell_script", {"interpreter": "python"})
+    assert redact_args({"script": script}, shell_fields=fields) == {
+        "script": 'api_key = "[REDACTED]"\n'
+    }
+    assert redact_args({"script": script}) == {"script": script}
+
+
+async def test_the_audit_record_redacts_env_json_as_data(tmp_path: Path) -> None:
+    """R3 end to end: `shell_exec` records `env_json` with the plain rules and `command`
+    with the shell-aware ones."""
+    cfg = Settings(
+        transport="stdio",
+        audit_path=str(tmp_path / "audit.jsonl"),
+        policy_mode="open",
+        ssh_known_hosts="ignore",
+        ssh_config=str(tmp_path / "no_ssh_config"),
+        inventory="",
+        auth_state_dir=str(tmp_path / "oauth"),
+    )
+    mcp = build_server(cfg)
+    env = '{"API_TOKEN": "$(SyntheticToken123)"}'
+    await mcp.call_tool("shell_exec", {"command": 'echo --password "$(true)"', "env_json": env})
+    args = audit_lines(tmp_path / "audit.jsonl")[-1]["args"]
+    assert args["env_json"] == '{"API_TOKEN": "[REDACTED]"}'
+    assert args["command"] == 'echo --password "$(true)"'

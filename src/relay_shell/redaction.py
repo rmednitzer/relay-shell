@@ -54,6 +54,14 @@ scanned again, and a value with nothing secret before the cut (``--password
 replaced line by line, so its line structure stays visible. The cost is that an
 unquoted secret containing one of those characters is cut there and its tail recorded.
 
+That lexing applies only to text a shell runs (:data:`SHELL_FIELDS`: ``command``,
+``script``, ``stdin`` and session ``data``; a ``shell_script`` with a non-shell
+interpreter is excluded by the server). Every other argument is literal data that no
+shell parses (``env_json`` is parsed as JSON and copied into the environment), so
+characters such as ``$(`` or ``;`` in it are not syntax and a matched value is replaced
+whole: ``{"PASSWORD": "$(x)"}`` loses ``$(x)``. ``redact(text)`` lexes by default;
+``shell=False`` gives the plain rules.
+
 The compiled regex tables live in :mod:`relay_shell.patterns`.
 """
 
@@ -64,7 +72,17 @@ from typing import Any
 
 from . import patterns
 
-__all__ = ["redact", "redact_args", "redact_args_counted", "redact_counted"]
+__all__ = ["SHELL_FIELDS", "redact", "redact_args", "redact_args_counted", "redact_counted"]
+
+# Tool arguments whose text a shell runs, so redaction keeps their shell structure
+# visible: the command line (`shell_exec`, `shell_spawn`, `ssh_exec`, `ssh_spawn`,
+# `ssh_fanout`), a script (`shell_script`), `stdin` and the text typed into a session
+# (`session_send` `data`). `stdin` is here on purpose: the policy classifies it as command
+# text, and fed to a shell (`bash`, `sh -s`, `ssh host`) it runs; showing a command hidden
+# in it matters more than the tail of a secret with live shell syntax in it that is piped
+# to another program. Every other argument (`env_json`, paths, host names, numbers) is
+# data and gets the plain rules.
+SHELL_FIELDS: frozenset[str] = frozenset({"command", "script", "stdin", "data"})
 
 # Every whole-match rule has a fixed, case-sensitive structural anchor. This
 # substring gate skips the provider-token regexes on inputs that cannot match.
@@ -261,7 +279,7 @@ def _redact_key_lines(span: str) -> tuple[str, int]:
     return "".join(pieces), count
 
 
-def _sub(pat: re.Pattern[str], text: str) -> tuple[str, int]:
+def _sub(pat: re.Pattern[str], text: str, shell: bool = True) -> tuple[str, int]:
     """Replace each value ``pat`` matches with the placeholder, never across shell syntax.
 
     The value is the match after its ``prefix`` group (the whole match when there is
@@ -270,6 +288,8 @@ def _sub(pat: re.Pattern[str], text: str) -> tuple[str, int]:
     kept and searched again. A value that is empty or only quotes before the cut is not a
     secret and is left alone. A whole-match span (a private-key block) that holds a live
     newline or tab is replaced piece by piece so those stay (:func:`_redact_key_lines`).
+    With ``shell`` false the text is data, not a command: nothing is cut and every match
+    is replaced whole.
     """
     placeholder = patterns.REDACTION_PLACEHOLDER
     has_prefix = "prefix" in pat.groupindex
@@ -285,9 +305,11 @@ def _sub(pat: re.Pattern[str], text: str) -> tuple[str, int]:
             break
         start = m.end("prefix") if has_prefix else m.start()
         end = m.end()
-        if states is None:
-            states = _shell_states(text)
-        cut = _structure_at(text, states, start, end)
+        cut = -1
+        if shell:
+            if states is None:
+                states = _shell_states(text)
+            cut = _structure_at(text, states, start, end)
         if cut >= 0 and not has_prefix and text[cut] in "\n\t":
             redacted, replaced = _redact_key_lines(text[start:end])
             if replaced:
@@ -319,27 +341,31 @@ def _sub(pat: re.Pattern[str], text: str) -> tuple[str, int]:
     return "".join(out), count
 
 
-def _apply(pat: Any, repl: str, text: str) -> tuple[str, int]:
+def _apply(pat: Any, repl: str, text: str, shell: bool = True) -> tuple[str, int]:
     if isinstance(pat, re.Pattern):
-        return _sub(pat, text)
+        return _sub(pat, text, shell)
     # A patched table entry that is not a compiled pattern (tests): plain substitution.
     out = pat.sub(repl, text)
     placeholder = patterns.REDACTION_PLACEHOLDER
     return out, max(out.count(placeholder) - text.count(placeholder), 0)
 
 
-def redact(text: str) -> str:
-    """Replace secret-looking spans in ``text`` with a placeholder."""
-    return redact_counted(text)[0]
+def redact(text: str, *, shell: bool = True) -> str:
+    """Replace secret-looking spans in ``text`` with a placeholder.
+
+    ``shell`` says ``text`` is run by a shell, so no span may remove its shell syntax;
+    pass ``False`` for literal data (see :data:`SHELL_FIELDS`).
+    """
+    return redact_counted(text, shell=shell)[0]
 
 
-def redact_counted(text: str) -> tuple[str, int]:
+def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
     """:func:`redact`, plus the number of spans it replaced."""
     placeholder = patterns.REDACTION_PLACEHOLDER
     total = 0
-    out, n = _apply(patterns.URL_CREDS_PATTERN, "", text)
+    out, n = _apply(patterns.URL_CREDS_PATTERN, "", text, shell)
     total += n
-    out, n = _apply(patterns.URL_TOKEN_USERINFO_PATTERN, "", out)
+    out, n = _apply(patterns.URL_TOKEN_USERINFO_PATTERN, "", out, shell)
     total += n
     # These prefix rules have mandatory literal anchors. An inexpensive
     # substring gate avoids repeated full-buffer regex scans when no matching
@@ -372,20 +398,20 @@ def redact_counted(text: str) -> tuple[str, int]:
             and not any(hint in lowered for hint in prefix_hints[index])
         ):
             continue
-        out, n = _apply(pat, repl, out)
+        out, n = _apply(pat, repl, out, shell)
         total += n
         # A substitution may introduce a marker but does not introduce a new
         # credential prefix absent from the input; reevaluate for safety.
         lowered = out.lower()
     for pat, repl in patterns.COMMAND_SCOPED_PREFIX_PATTERNS:
-        out, n = _apply(pat, repl, out)
+        out, n = _apply(pat, repl, out, shell)
         total += n
     if any(hint in out for hint in _WHOLE_MATCH_HINTS):
         for pat in patterns.REDACTION_PATTERNS:
-            out, n = _apply(pat, placeholder, out)
+            out, n = _apply(pat, placeholder, out, shell)
             total += n
     if patterns.MYSQL_FAMILY_CLI_PATTERN.search(out):
-        out, n = _apply(patterns.MYSQL_COMPACT_PASSWORD_PATTERN, "", out)
+        out, n = _apply(patterns.MYSQL_COMPACT_PASSWORD_PATTERN, "", out, shell)
         total += n
     return out, total
 
@@ -402,9 +428,10 @@ def redact_counted(text: str) -> tuple[str, int]:
 #   2. Delimiter-terminated patterns must be bounded or have an end fallback:
 #      the PEM block bounds its body to 8 KB (RED-2, < margin); the quoted
 #      CLI-flag value falls back to an end-of-line branch (RED-8) so a truncated
-#      quoted value still collapses instead of leaking its post-space tail. The
-#      quoted header value is bounded at 4 KB (< margin); past that, the bare
-#      branch still takes the scheme and the credential (v19).
+#      quoted value still collapses instead of leaking its post-space tail. A
+#      quoted header value whose closing quote lies beyond the window (or, with no
+#      quote before the header name or value, beyond 4 KB) falls to the bare
+#      branch, which still takes the scheme and the credential (v19).
 # The dropped tail is truncated out of the audit record regardless, so bounding
 # the scan cannot leak a secret the full-string scan would have caught. The
 # margin sits above the 8 KB PEM bound, the one span whose match length the
@@ -412,9 +439,11 @@ def redact_counted(text: str) -> tuple[str, int]:
 _REDACT_SCAN_MARGIN = 16384
 
 
-def _scrub_str(text: str, max_len: int, counter: list[int] | None = None) -> str:
+def _scrub_str(
+    text: str, max_len: int, counter: list[int] | None = None, shell: bool = True
+) -> str:
     scanned = text[: max_len + _REDACT_SCAN_MARGIN]
-    red, replaced = redact_counted(scanned)
+    red, replaced = redact_counted(scanned, shell=shell)
     if counter is not None:
         counter[0] += replaced
     overflow = len(red) - max_len  # redacted chars beyond the cap (scanned part)
@@ -426,39 +455,48 @@ def _scrub_str(text: str, max_len: int, counter: list[int] | None = None) -> str
     return red
 
 
-def _scrub(value: Any, max_len: int, counter: list[int] | None = None) -> Any:
+def _scrub(value: Any, max_len: int, counter: list[int] | None = None, shell: bool = False) -> Any:
     if isinstance(value, bytes):
         # RED-4: bytes would otherwise fall through unredacted. No wrapper
         # passes bytes today; decode defensively (lossy, never raises).
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
-        return _scrub_str(value, max_len, counter)
+        return _scrub_str(value, max_len, counter, shell)
     if isinstance(value, dict):
         # RED-5: scrub keys too; a nested caller-supplied dict could carry a
-        # secret in a key.
+        # secret in a key. A key is data, never shell text.
         return {
-            (_scrub_str(k, max_len, counter) if isinstance(k, str) else k): _scrub(
-                v, max_len, counter
+            (_scrub_str(k, max_len, counter, False) if isinstance(k, str) else k): _scrub(
+                v, max_len, counter, shell
             )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_scrub(v, max_len, counter) for v in value]
+        return [_scrub(v, max_len, counter, shell) for v in value]
     return value
 
 
-def redact_args(args: dict[str, Any], max_len: int = 500) -> dict[str, Any]:
-    """Return a redacted, length-bounded copy of an audit-argument mapping."""
-    return {k: _scrub(v, max_len) for k, v in args.items()}
+def redact_args(
+    args: dict[str, Any], max_len: int = 500, shell_fields: frozenset[str] = SHELL_FIELDS
+) -> dict[str, Any]:
+    """Return a redacted, length-bounded copy of an audit-argument mapping.
+
+    The arguments named in ``shell_fields`` are shell text and keep their shell
+    structure (see :func:`redact`); every other argument is data and is redacted with
+    the plain rules, a matched value replaced whole.
+    """
+    return {k: _scrub(v, max_len, None, k in shell_fields) for k, v in args.items()}
 
 
-def redact_args_counted(args: dict[str, Any], max_len: int) -> tuple[dict[str, Any], int]:
+def redact_args_counted(
+    args: dict[str, Any], max_len: int, shell_fields: frozenset[str] = SHELL_FIELDS
+) -> tuple[dict[str, Any], int]:
     """:func:`redact_args` with a caller-chosen value cap, plus the number of spans replaced.
 
-    The signed confirmation challenge (ADR 0015) uses this with the challenge's own size
-    bound instead of the audit record's 500-character cap, and states the count, so the
-    operator can see that what they sign is not the full text.
+    The signed confirmation challenge (ADR 0015) uses this with its own caps instead of
+    the audit record's 500 characters, and states the count, so the operator can see
+    that what they sign is not the full text.
     """
     counter = [0]
-    out = {k: _scrub(v, max_len, counter) for k, v in args.items()}
+    out = {k: _scrub(v, max_len, counter, k in shell_fields) for k, v in args.items()}
     return out, counter[0]
