@@ -1,9 +1,11 @@
 """File-backed OAuth 2.1 authorization-server provider.
 
-Modeled on a production MCP gateway's provider: dynamic client registration
-with optional single-client lockdown, PKCE (the SDK enforces the challenge),
-short-lived authorization codes, rotating refresh tokens, and lazy expiry on
-read. State is file-backed under ``auth_state_dir``; no database.
+A common shape for an MCP authorization server: dynamic client registration
+with optional single-client lockdown, operator approval of new clients
+(``RELAY_SHELL_AUTH_REQUIRE_APPROVAL``, see :mod:`relay_shell.auth.admin`), PKCE
+(the SDK enforces the challenge), short-lived authorization codes, rotating
+refresh tokens, and lazy expiry on read. State is file-backed under
+``auth_state_dir``; no database.
 
 This is optional and only constructed for the HTTP transport when
 ``RELAY_SHELL_AUTH_ENABLED=true``. Errors here must surface as auth failures, never

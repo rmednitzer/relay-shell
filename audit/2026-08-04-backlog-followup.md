@@ -1,8 +1,11 @@
 # Backlog follow-up — 2026-08-04 (EVID-1, PERF-4)
 
+> Redacted 2026-12-14: names and descriptions of private systems were replaced
+> with neutral wording. Findings, dispositions and evidence are unchanged.
+
 - **Baseline**: `rmednitzer/relay-shell` at `e5da318` (`main` after PR #159, the
   2026-08-04 audit pass).
-- **Branch**: `claude/vertex-relay-audit-gaps-fb6e2k` (restarted from `main`
+- **Branch**: `claude/[redacted]-relay-audit-gaps-fb6e2k` (restarted from `main`
   after #159 merged).
 - **Scope**: close the two items the 2026-08-04 audit pass
   (`audit/2026-08-04-engagement.md`) deferred — **EVID-1** (audit-evidence

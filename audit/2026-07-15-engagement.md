@@ -1,13 +1,16 @@
-# Assurance engagement — 2026-07-15 (full audit + Vertex/Axiom comparison)
+# Assurance engagement — 2026-07-15 (full audit + prior-art comparison)
 
 - **Baseline**: `rmednitzer/relay-shell` at `4256f73` (`main` HEAD at engagement
   start: PR #127 merged).
 - **Branch**: `claude/relay-shell-audit-comparison-6j7y69`.
+
+> Redacted 2026-12-14: names and descriptions of private systems were replaced
+> with neutral wording. Findings, dispositions and evidence are unchanged.
 - **Scope**: a full repeatable validation pass (runbook §2 / ADR 0005 steps
   1–4), the dependency + static + secret scanner battery, a defensive review of
   the trust-boundary modules, **and** a comparative analysis of `relay-shell`
-  against two sibling MCP control planes (referred to here as the *control
-  plane* and the *data plane*) to identify concrete, in-scope lessons — the
+  against prior-art MCP server designs to identify concrete, in-scope
+  lessons — the
   highest-value of which (a Tier-3 confirmation broker) is **implemented in this
   pass** under [ADR 0009](../docs/adr/0009-tier3-confirmation-broker.md).
 - **Posture note**: `relay-shell` is, by design (ADR 0002), an unsandboxed,
@@ -130,22 +133,22 @@ No P0/P1 and no **pre-existing** critical/high/medium security finding; the
 scanner battery and steps 1–4 are clean. SR-1 was a defect in this PR's own new
 code, caught and fixed in-flight by the review pass.
 
-## 6. Comparative analysis — lessons from the control/data planes
+## 6. Comparative analysis — lessons from prior art
 
-The two sibling MCP servers in the operating environment implement a materially
-different safety and observability model. Each candidate lesson is tagged
+The prior-art designs reviewed implement a materially different safety and
+observability model. Each candidate lesson is tagged
 **adopt** / **adapt** / **defer** / **reject** with rationale, so scope stays
 honest and capability is preserved (CLAUDE.md "when uncertain").
 
 | # | Lesson (origin) | `relay-shell` gap | Disposition |
 |---|---|---|---|
 | **L1** | **plan → authorize → execute broker** — a privileged/irreversible op returns a single-use, TTL token; a distinct authorize step must intervene before execution. | Single-pass allow/deny in `Relay.run`; a Tier-3 op is either run with no friction (`open`) or refused wholesale (`guarded`) — no per-call confirmation middle ground. | **ADOPT — implemented this pass** (ADR 0009; §1/§4 above). Adapted to `relay-shell`'s idiom: opt-in, default-off, centrally gated, bound to the operation hash. |
-| **L2** | **in-band `audit` tool** — chain-verify + correlate-by-input-hash exposed as a live tool (query, verify, correlate actions). | `relay-shell --verify-audit` is CLI-only and `audit_tail` only lists; there is no in-band verify or correlate-by-input-`sha256`. | **ADAPT → backlog `AUD-1` (P2).** A read-only `audit_verify`/correlate tool mirroring `audit_tail`'s wiring (Tier 0, stable audit `tool` name). Kept off this PR to bound scope; the CLI verify already covers the operator/forensic path (deliberately off the tool surface per ADR 0007 — the tradeoff must be weighed in the ADR the new tool would need). |
-| **L3** | **deploy-host HIDS** — file-integrity + config-drift monitoring (etckeeper / AIDE / fail2ban / lynis) around the service. | `deploy/` hardens systemd + Caddy CIDR + logrotate but the docs do not cover host-integrity / config-drift monitoring for the deployment host. | **ADOPT (docs-only) → backlog `DOC-6` (P2).** A `docs/deployment.md` hardening subsection; in scope per the CLAUDE.md GitHub checklist ("docs clearly explain secure deployment"). No code. |
-| **L4** | **KEV/EPSS dependency intel** — a CVE store carrying Known-Exploited + exploit-probability signal for prioritization. | `pip-audit` gates on CVE *presence* with no exploit-in-the-wild prioritization. | **DEFER → backlog `OPS-2` (P3).** Advisory enrichment only: `pip-audit` already fails closed, so this is prioritization, not a gate. Low value for a small, tightly-pinned dependency set; revisit if the set grows. |
-| — | Semantic search over docs/audit, scheduled briefings, multi-host fleet orchestration, local-inference data plane. | Out of scope for a focused single-purpose shell/SSH server (ADR 0001's single-process architecture). | **REJECT** (recorded so the comparison is complete, not silently dropped). |
+| **L2** | **in-band `audit` tool** — chain-verify + correlate-by-input-hash exposed as a live tool. | `relay-shell --verify-audit` is CLI-only and `audit_tail` only lists; there is no in-band verify or correlate-by-input-`sha256`. | **ADAPT → backlog `AUD-1` (P2).** A read-only `audit_verify`/correlate tool mirroring `audit_tail`'s wiring (Tier 0, stable audit `tool` name). Kept off this PR to bound scope; the CLI verify already covers the operator/forensic path (deliberately off the tool surface per ADR 0007 — the tradeoff must be weighed in the ADR the new tool would need). |
+| **L3** | **deploy-host HIDS** — file-integrity + config-drift monitoring around the service. | `deploy/` hardens systemd + Caddy CIDR + logrotate but the docs do not cover host-integrity / config-drift monitoring for the deployment host. | **ADOPT (docs-only) → backlog `DOC-6` (P2).** A `docs/deployment.md` hardening subsection; in scope per the CLAUDE.md GitHub checklist ("docs clearly explain secure deployment"). No code. |
+| **L4** | **KEV/EPSS dependency intel** — Known-Exploited + exploit-probability signal for vulnerability prioritization. | `pip-audit` gates on CVE *presence* with no exploit-in-the-wild prioritization. | **DEFER → backlog `OPS-2` (P3).** Advisory enrichment only: `pip-audit` already fails closed, so this is prioritization, not a gate. Low value for a small, tightly-pinned dependency set; revisit if the set grows. |
+| — | Capabilities unrelated to running shell and SSH operations. | Out of scope for a focused single-purpose shell/SSH server (ADR 0001's single-process architecture). | **REJECT** (recorded so the comparison is complete, not silently dropped). |
 
-The through-line: the sibling planes treat **consequential actions as
+The through-line: the prior art treats **consequential actions as
 multi-step, independently-verified events** rather than single admissions.
 `relay-shell` already embodies this for *observability* (hash-chained audit,
 seccomp-notify); L1 extends it to *admission* for the irreversible tier, which

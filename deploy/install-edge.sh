@@ -4,22 +4,27 @@ set -euo pipefail
 # relay-shell edge installer - idempotent.
 #
 # Installs Caddy and lays down the relay-shell Caddyfile with automated TLS
-# via ACME (Let's Encrypt by default, ZeroSSL fallback). Provisioning and
-# renewal are handled by Caddy's built-in ACME client; there is no cron and
-# no certbot. Certificates persist across restarts under Caddy's data dir.
+# via ACME (Let's Encrypt unless RELAY_SHELL_EDGE_ACME_CA names another CA).
+# Provisioning and renewal are handled by Caddy's built-in ACME client; there is
+# no cron and no certbot. Certificates persist across restarts under Caddy's
+# data dir. Values are read from the environment or from
+# /etc/relay-shell/relay-shell.env (RELAY_SHELL_EDGE_* keys only; ADR 0004).
 #
 # Required:
 #   RELAY_SHELL_EDGE_DOMAIN        public hostname (DNS A/AAAA must point here)
 #   RELAY_SHELL_EDGE_ACME_EMAIL    contact email for ACME registration
 #
 # Recommended:
-#   RELAY_SHELL_EDGE_CLIENT_CIDRS  space-separated source allowlist for
-#                                  tool traffic (defaults to
-#                                  loopback only, which blocks remote clients)
+#   RELAY_SHELL_EDGE_CLIENT_CIDRS  space-separated source allowlist for every
+#                                  path except the public OAuth endpoints:
+#                                  /mcp, /metrics, /healthz, /readyz (defaults
+#                                  to loopback only, which blocks remote clients)
 #
 # Optional:
 #   RELAY_SHELL_EDGE_UPSTREAM      loopback upstream (default 127.0.0.1:8080)
 #   RELAY_SHELL_EDGE_ACME_CA       ACME directory override (e.g. LE staging)
+#   RELAY_SHELL_EDGE_CADDY_GPG_FPR fingerprint of the Caddy apt repo key; when
+#                                  set, a key that does not match is refused
 #   RELAY_SHELL_EDGE_OPEN_FIREWALL set to 1 to open 80/443 via ufw if present
 #   RELAY_SHELL_EDGE_DRY_RUN       set to 1 to print the parameterized
 #                                  Caddyfile template and exit

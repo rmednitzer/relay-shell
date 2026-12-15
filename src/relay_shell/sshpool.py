@@ -5,6 +5,11 @@ handed to asyncssh so its full semantics (``ProxyJump``, per-host options) are
 honoured; explicit arguments overlay it. ``known_hosts`` policy is explicit:
 ``strict`` (verify against the known_hosts file), ``ignore`` (no verification),
 or ``accept-new`` (trust-on-first-use, persisted to the known_hosts file).
+
+A remote command or transfer that times out, or whose connection fails after the
+command was sent, is reported as "outcome unknown" (a ``[TIMEOUT after Ns]``
+string, or :class:`~relay_shell.errors.OutcomeUnknownError`): it may have run.
+A failed command keeps the end of its output as well as the start (ADR 0018).
 """
 
 from __future__ import annotations

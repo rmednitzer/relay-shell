@@ -2,6 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-12-14
+- Amended by ADR 0020 (2026-12-14): a confirmed Tier-3 call with bound files is checked again
+  after it takes its slot, and is refused there if a bound file changed.
 
 ## Context
 
@@ -15,11 +17,11 @@ run-to-completion calls ran at once, so a burst of parallel calls (a client fann
 a retry storm, a model loop) grew memory, processes and open channels without limit.
 `AGENTS.md` asks for bounded concurrency.
 
-A comparison with a sibling MCP control plane found the shape that works there: every
-tool call is admitted through a bounded lane for its category, calls over the limit
-queue rather than fail, queue wait and occupancy are reported, and short status and
-cancel calls run in a reserved lane that is never full, so an operator can always see
-and stop work while long calls hold every slot.
+Bounded execution lanes are a common pattern in MCP control planes: every tool call is
+admitted through a bounded lane for its category, calls over the limit queue rather than
+fail, queue wait and occupancy are reported, and short status and cancel calls run in a
+reserved lane that is never full, so an operator can always see and stop work while long
+calls hold every slot.
 
 ADR 0013 makes the default posture open: no command is refused for what it does, and
 resource bounds are listed honestly. A concurrency bound that refused calls would add a
@@ -88,57 +90,67 @@ ones.
 - ADR 0013's list of what can stop or delay a call gains this entry: it delays a call, and
   refuses one only when the queue is full.
 
-## Safety and security analysis
+## STPA
 
 Scope: when an admitted run-to-completion call starts. Classification, admission,
-confirmation, audit content and the bounds of a single call are unchanged.
+confirmation, audit content and the bounds of a single call are unchanged. Controlled
+process: the relay host's execution capacity. Controllers: the runner's execution lane;
+the MCP client issuing and cancelling calls. Feedback: `server_info.execution`, the
+occupancy gauges and the audit records.
 
-- Losses: **L-1** an unintended or repeated change on a managed host; **L-2** loss of the
-  relay host's availability to the operator (memory or process exhaustion); **L-3** the
+- **Losses.** L-1: an unintended or repeated change on a managed host. L-2: loss of the
+  relay host's availability to the operator (memory or process exhaustion). L-3: the
   operator cannot see or stop work in progress.
-- Hazards: **H-1** unbounded concurrent buffering and children (L-2); **H-2** the means to
-  observe and stop work are unavailable while work saturates the server (L-3); **H-3** an
-  audit trail that cannot tell whether a cancelled call ran (L-1); **H-4** unbounded
-  request state retained by waiting calls (L-2).
-- Unsafe control actions and constraints:
-  - **UCA-1** (provided unsafely) admitting an unbounded number of concurrent runs →
-    **SC-1** at most `max_concurrent_calls` run-to-completion calls hold a slot
-    (`test_over_limit_calls_wait_and_control_tools_do_not`,
-    `test_waiters_are_admitted_in_arrival_order`).
-  - **UCA-2** (too late) `session_kill` / `server_info` / `audit_tail` delayed behind
-    queued work → **SC-2** control tools are outside the lane
-    (`test_lane_membership_is_pinned`; `test_over_limit_calls_wait_and_control_tools_do_not`
-    answers `server_info` and `session_list` while the lane is full).
-  - **UCA-3** (too late) a refusal or confirmation request delayed behind queued work,
-    tempting a caller to retry → **SC-3** admission happens after every gate
-    (`test_refusals_never_wait_for_a_slot`).
-  - **UCA-4** (not provided) a slot not given back after a failure, a timeout or a cancel,
-    starving every later call → **SC-4** release in `finally` around the work only
-    (`test_slot_is_released_when_the_work_fails`,
-    `test_slot_is_released_when_the_running_call_is_cancelled`,
-    `test_cancelled_waiter_takes_no_slot`).
-  - **UCA-5** (wrong order) a cancelled waiter recorded like a cancelled run, so the
-    operator cannot tell whether it had effects → **SC-5** a distinct `cancelled_queued`
-    record and no `intent` record (`test_cancel_while_queued_is_audited_as_never_started`).
-  - **UCA-6** (provided unsafely) retaining every call that arrives while the lane is full
-    → **SC-6** at most `max_queued_calls` wait; a call past that is refused, audited
-    `queue_full` and never run (`test_queue_is_bounded`, `test_zero_queue_bound_never_waits`,
-    `test_call_past_the_queue_bound_is_refused_and_audited`).
-  - **UCA-7** (wrong order) a waiter counted only once it is admitted, so cancelled waiters
-    never reach the Prometheus counter and overload is hidden from dashboards → **SC-7** the
-    queue counter is bumped as the call joins the queue
-    (`test_cancelled_waiters_are_counted_as_queued`).
-- Causal scenarios: **CS-1** a client retries on its own deadline while the first call is
+- **Hazards.** H-1: unbounded concurrent buffering and children (→ L-2). H-2: the means to
+  observe and stop work are unavailable while work saturates the server (→ L-3). H-3: an
+  audit trail that cannot tell whether a cancelled call ran (→ L-1). H-4: unbounded request
+  state retained by waiting calls (→ L-2).
+- **Unsafe control actions.**
+  - UCA-1 (provided unsafely): admitting an unbounded number of concurrent runs (H-1).
+  - UCA-2 (too late): `session_kill` / `server_info` / `audit_tail` delayed behind queued
+    work (H-2).
+  - UCA-3 (too late): a refusal or confirmation request delayed behind queued work,
+    tempting a caller to retry (→ L-1).
+  - UCA-4 (not provided): a slot not given back after a failure, a timeout or a cancel,
+    starving every later call (→ L-2).
+  - UCA-5 (wrong order): a cancelled waiter recorded like a cancelled run, so the operator
+    cannot tell whether it had effects (H-3).
+  - UCA-6 (provided unsafely): retaining every call that arrives while the lane is full
+    (H-4).
+  - UCA-7 (wrong order): a waiter counted only once it is admitted, so cancelled waiters
+    never reach the Prometheus counter and overload is hidden from dashboards (H-2).
+- **Constraints.**
+  - SC-1 (UCA-1): at most `max_concurrent_calls` run-to-completion calls hold a slot.
+    Verified by `tests/test_execution_lane.py::test_over_limit_calls_wait_and_control_tools_do_not`
+    and `test_waiters_are_admitted_in_arrival_order`.
+  - SC-2 (UCA-2): control tools are outside the lane. Verified by
+    `test_lane_membership_is_pinned`; `test_over_limit_calls_wait_and_control_tools_do_not`
+    answers `server_info` and `session_list` while the lane is full.
+  - SC-3 (UCA-3): admission happens after every gate. Verified by
+    `test_refusals_never_wait_for_a_slot`.
+  - SC-4 (UCA-4): the slot is released in `finally` around the work only. Verified by
+    `test_slot_is_released_when_the_work_fails`,
+    `test_slot_is_released_when_the_running_call_is_cancelled` and
+    `test_cancelled_waiter_takes_no_slot`.
+  - SC-5 (UCA-5): a distinct `cancelled_queued` record and no `intent` record. Verified by
+    `test_cancel_while_queued_is_audited_as_never_started`.
+  - SC-6 (UCA-6): at most `max_queued_calls` wait; a call past that is refused, audited
+    `queue_full` and never run. Verified by `test_queue_is_bounded`,
+    `test_zero_queue_bound_never_waits` and
+    `test_call_past_the_queue_bound_is_refused_and_audited`.
+  - SC-7 (UCA-7): the queue counter is bumped as a call joins the queue. Verified by
+    `test_cancelled_waiters_are_counted_as_queued`.
+- **Causal scenarios.** CS-1: a client retries on its own deadline while the first call is
   still queued and then runs: both may run. The first call's cancellation takes it out of
   the queue (SC-5 records that it never started) only if the client cancels it; a client
-  that abandons a call without cancelling it can cause a duplicate run, as it can today
-  without the lane. **CS-2** a limit set too low makes ordinary attended use queue; the
-  occupancy gauges and `server_info.execution` show it. **CS-3** a client that retries a
-  `queue_full` refusal at once adds to the burst; the text says to retry later, and the
-  refusal costs no slot and no stored arguments.
-- Residual: the lane bounds the number of calls, not their cost. A single call can still
-  use its full timeout and output budget, and transfers with `timeout=0` can hold a slot
-  for as long as they run.
+  that abandons a call without cancelling it can cause a duplicate run, as it can without
+  the lane. CS-2: a limit set too low makes ordinary attended use queue; the occupancy
+  gauges and `server_info.execution` show it. CS-3: a client that retries a `queue_full`
+  refusal at once adds to the burst; the text says to retry later, and the refusal costs no
+  slot and no stored arguments.
+- **Residuals.** The lane bounds the number of calls, not their cost. A single call can
+  still use its full timeout and output budget, and transfers with `timeout=0` can hold a
+  slot for as long as they run.
 
 ## Rejected alternatives
 

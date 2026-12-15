@@ -99,9 +99,10 @@ short version:
 
 | If you change                | Also update                                                                            |
 |------------------------------|----------------------------------------------------------------------------------------|
-| Add or remove a tool         | `docs/tools.md`, `tests/test_server.py::_EXPECTED`, README capability tables, `_INSTRUCTIONS` in `server.py` |
+| Add or remove a tool         | `docs/tools.md`, `tests/test_server.py::_EXPECTED`, README capability tables, `_INSTRUCTIONS` and `_TOOL_HINTS` in `server.py`, `lanes.EXECUTION_LANE_TOOLS` and `tests/test_execution_lane.py` for a run-to-completion tool (runbook §6.1) |
 | Add or remove an env var     | `.env.example`, `Settings`, `docs/deployment.md` (and `notices.config_warnings` if it widens access) |
 | Add or change a module       | `docs/architecture.md` module table                                                    |
+| Add or change a metric       | `docs/deployment.md` §9a, the README observability paragraph, `tests/test_metrics.py`  |
 | Add a runtime dependency     | `pyproject.toml` bound, `requirements.txt` pin, `requirements/runtime.in`, all affected runtime/development hashed profiles, and a justification in the PR body |
 | Change dependency/build/audit tooling | Matching `.in` inputs and all affected hashed outputs using their recorded commands (runbook §6.6), `tests/test_release_workflows.py` |
 | Change audit-record fields   | `docs/architecture.md` request lifecycle, `tests/test_audit.py`, runbook §2.3          |
@@ -130,8 +131,8 @@ worth calling out explicitly:
 
 A PR is security-sensitive if it touches any of: `patterns.py`, `audit.py`,
 `redaction.py`, `policy.py`, the `Relay.run()` body or a resource handler in
-`server.py`, `auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `sshpool.py`,
-`verifier.py`, `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the
+`server.py`, `auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `binding.py`,
+`approval.py`, `sshpool.py`, `verifier.py`, `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the
 release/SBOM workflows and their tooling locks (the canonical list, with per-file
 rationale, is runbook §3.3). The PR-template checklist (under
 `.github/`) has a section for these; tick it and walk the runbook §3.3
@@ -205,7 +206,7 @@ local. Review policy changes and actual dependency extraction before merging.
 
 ## CI run ownership
 
-The PR-validation workflows updated here coalesce first attempts for the same PR.
+The PR-validation workflows coalesce first attempts for the same PR.
 Manual reruns use separate run-ID/attempt groups, so rerunning an old revision
 cannot cancel or replace current-head validation. Non-PR invocations also use
 unique run-ID/attempt groups to preserve each revision's evidence.
@@ -216,6 +217,4 @@ Explicit diagnostic/publication serialization in other workflows remains separat
 workflows have distinct file prefixes to avoid cancelling a caller or sibling.
 Cancelling an obsolete PR run is not a successful check; the current head still
 needs all required results. Revision identity and signing gates remain separate.
-Publication workflows retain their existing serialization and cache isolation.
-Revert this repository's workflow change to restore the earlier scheduling;
-no service deployment or application-data migration is involved.
+Publication workflows keep their own serialization and cache isolation.

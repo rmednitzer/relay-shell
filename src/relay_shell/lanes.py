@@ -2,8 +2,8 @@
 
 ``shell_exec``, ``ssh_exec`` and the other tools that run a command or a
 transfer to completion buffer up to ``max_output_hard`` bytes each while they
-run. Nothing bounded how many of them ran at once, so a burst of calls could
-grow memory and child processes without limit. The execution lane admits at
+run. Without a bound on how many run at once, a burst of calls could grow
+memory and child processes without limit. The execution lane admits at
 most ``RELAY_SHELL_MAX_CONCURRENT_CALLS`` of them; the rest wait their turn
 (FIFO). A waiting call still holds its arguments, so the number that may wait is
 bounded too: a call that would join ``RELAY_SHELL_MAX_QUEUED_CALLS`` waiters is

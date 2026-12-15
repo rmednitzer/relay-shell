@@ -105,8 +105,9 @@ output_len, exit_code` at minimum; a missing required field is an audit
 regression. `request_id`, `client_id`, and `action` are context-dependent and
 may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` only under
 the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
-adds `content` (the file binding) to those records when the command names local files; and
-`cancelled` when the caller went away mid-call; `intent` appears only under the
+adds `content` (the file binding) to those records when the command names local files;
+`cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while
+the call waited for an execution slot (ADR 0017); `intent` appears only under the
 opt-in write-ahead record `RELAY_SHELL_AUDIT_INTENT`. The default-off broker
 keeps the record byte-identical (no `action` field).
 
@@ -129,7 +130,13 @@ relay-shell --verify-audit --json
 # interior, or a non-genesis start (head-truncation). Pass --segment to verify
 # a mid-stream rotation segment. server_info reports whether the chain is even
 # on:  .audit.chain == true  and  .audit.format == "jsonl"
+# and whether the cross-process chain lock is held:  .audit.chain_lock == true
 ```
+
+Several relay processes may write one chained log; they serialize through the advisory lock
+`.audit.jsonl.lock` beside it ([ADR 0019](adr/0019-shared-audit-chain.md)). A chained logger
+that could not open the lock reports `chain_lock: false`: treat that as a finding when more
+than one process writes the log.
 
 A `FAILED` result is page-worthy: a missing/empty audit log, or an on-disk
 stream that diverged from what the relay emitted (`broken_at` localizes a
@@ -273,7 +280,8 @@ curl -sk -I "https://${RELAY_SHELL_EDGE_DOMAIN}/.well-known/oauth-protected-reso
 alertable; any HTTP response (including 401/403/404) means the listener is up.
 `scripts/healthcheck.sh --ready` is the readiness probe: it requires `GET /readyz`
 to answer 200, so a degraded audit sink or an unusable OAuth state directory
-fails it (ADR 0021).
+fails it ([ADR 0021](adr/0021-readiness-and-call-latency.md)). `GET /healthz` is the
+equivalent liveness route for a probe that wants a fixed path.
 
 ### 2.9 Audit-log hygiene
 
@@ -301,7 +309,8 @@ systemctl status relay-audit-evidence.timer
 `valid` must be `true` and `generated_at` recent; `valid: false` or a stale anchor means
 off-host publishing has stopped (read `chain-verification.jsonl` for the errors). A degraded
 audit (a bad path at start-up, a non-regular sink, or a write that failed at runtime) is
-reported in `server_info().audit.degraded`. That flag flipping to `true` in production
+reported in `server_info().audit.degraded`, the `relay_shell_audit_degraded` gauge and, over
+HTTP, a 503 from `GET /readyz` (ADR 0021). That flag flipping to `true` in production
 is page-worthy.
 
 ---
@@ -316,12 +325,13 @@ Use for every PR, your own or external.
       dependency-review, pip-audit, gitleaks).
 - [ ] No new file is undocumented in `docs/architecture.md` module table.
 - [ ] No new tool is missing from `docs/tools.md`,
-      `tests/test_server.py::_EXPECTED`, and the README capability tables.
-- [ ] No new MCP resource is missing from `docs/tools.md` §Resources,
-      the README Resources subsection, and the audit-tool-name table in
-      both places (resource reads are audited; the `tool` field must stay
-      stable so cardinality stays bounded and redaction can run on
-      user-controlled parts).
+      `tests/test_server.py::_EXPECTED`, `_TOOL_HINTS` and `_INSTRUCTIONS` in `server.py`,
+      and the README capability tables; a run-to-completion tool is added to
+      `EXECUTION_LANE_TOOLS` (ADR 0017).
+- [ ] No new MCP resource is missing from `docs/tools.md` §Resources (including its
+      audit-tool-name column) and the README resources paragraph (resource reads are
+      audited; the `tool` field must stay stable so cardinality stays bounded and
+      redaction can run on user-controlled parts).
 - [ ] No new env var is missing from `.env.example`, `Settings`, and
       `docs/deployment.md`.
 - [ ] A new setting whose permissive value widens what a caller can do has a matching entry in
@@ -332,16 +342,19 @@ Use for every PR, your own or external.
       scope, and regenerate all affected runtime/development/tooling hash locks
       for both qualified profiles (see §6.6 and `requirements/README.md`).
 - [ ] No new metric is undocumented in `docs/deployment.md` §9a and the
-      README diagnostics paragraph (HTTP transport adds metric blocks
+      README observability paragraph (HTTP transport adds metric blocks
       to the `/metrics` exposition).
 
 ### 3.2 Per-module focus areas
 
 | Module               | First thing to check                                                                              |
 |----------------------|---------------------------------------------------------------------------------------------------|
-| `server.py`          | Every new tool goes through `Relay.run()`. No tool ever raises into the transport.                |
-| `lanes.py`           | `EXECUTION_LANE_TOOLS` holds only run-to-completion tools; nothing that inspects or stops work (`session_*`, `server_info`, `audit_tail`, `operation_confirm`, forward close) joins it. In `Relay.run()` admission stays after every policy and confirmation gate, and `release()` stays in the `finally` around `work()` (ADR 0017). |
+| `server.py`          | Every new tool goes through `Relay.run()`. No tool ever raises into the transport. `/healthz`, `/readyz` and `/metrics` stay HTTP-only, unauthenticated by design and free of paths or detail; `readiness()` reports and never refuses a call (ADR 0021). |
+| `lanes.py`           | `EXECUTION_LANE_TOOLS` holds only run-to-completion tools; nothing that inspects or stops work (`session_*`, `server_info`, `audit_tail`, `operation_confirm`, forward close) joins it. In `Relay.run()` admission stays after every policy and confirmation gate, and `release()` stays in the `finally` around the content re-check, the intent record and `work()`; auditing and truncation run outside the slot (ADR 0017). |
 | `outcome.py`         | Every `Relay.run()` path that refuses, plans a confirmation, contains a failure or returns a documented failure string marks the call failed, and no completed call does; `RelayMCPServer.call_tool` only flips `is_error`, never the content (ADR 0016). |
+| `broker.py`          | Tokens stay single-use, TTL-bounded and bound to `sha256(tool \0 op_key)` and the planning `client_id`; the gate stays after the deny list and mode check; with a signature verifier, only `arm_signed` arms a token (ADR 0009, ADR 0015). |
+| `binding.py`         | Local file references are hashed within `MAX_REFERENCES` / `MAX_FILE_BYTES` / `MAX_TOTAL_BYTES`; anything not hashed (remote, variable, glob, over a bound) is listed as unbound, never dropped; parsing never fails a call. The runner re-checks the binding after the execution lane (ADR 0020). |
+| `util.py`            | `truncate` and `truncate_keep_tail` stay byte safe and keep at most `limit` bytes of the body (plus the marker); `CaptureBudget` holds at most 1.25 times its cap while a command runs, so a failed call can keep its tail (ADR 0018). |
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
 | `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. |
 | `audit.py`           | Output body never written, only `sha256` + `len`. `degraded` path still degrades, not crashes, and a runtime write failure (not just a bad path at start-up) sets `degraded`, and so does a seccomp-notify monitor that fails open (`mark_degraded`, first reason kept; ADR 0006). With `audit_chain` on, `seq`/`prev`/`chain` are appended under `_chain_lock` and the `flock` of `.<log name>.lock`, after `_sync_chain` picks up other processes' records, and `verify_chain` round-trips (ADR 0007, ADR 0019); the lock file's name never matches `audit.jsonl*`; the default-off path is byte-identical. |
@@ -352,7 +365,7 @@ Use for every PR, your own or external.
 | `auth/admin.py`      | Approve / reject only touch the named client's approval, codes and tokens; an unreadable store is an error, not empty. |
 | `shelltools.py`      | `start_new_session=True` preserved (so `killpg` works). Env overlay does not propagate JSON errors. Output is captured through `util.CaptureBudget`; a successful command returns its head only, and a timeout keeps the `[TIMEOUT after Ns]` prefix first (ADR 0018). |
 | `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. |
-| `metrics.py`         | Counter / gauge label cardinality stays bounded. The `tool` label on resource reads is the STABLE name, never a user-controlled string. Hand-rolled exposition stays compliant (HELP + TYPE per metric, label escaping). The `syscall` label on the seccomp counters comes from the fixed `NOTIFIED_SYSCALLS` set. |
+| `metrics.py`         | Counter / gauge label cardinality stays bounded. The `tool` label on resource reads is the STABLE name, never a user-controlled string. Hand-rolled exposition stays compliant (HELP + TYPE per metric, label escaping). The `syscall` label on the seccomp counters comes from the fixed `NOTIFIED_SYSCALLS` set. The duration histogram carries only `tool` and `outcome`, the wait histogram no labels, and both use fixed buckets (ADR 0021). |
 | `seccomp.py`         | Opt-in, default-off, `CAP_SYS_ADMIN`-gated; **never** latches `no_new_privs` (preserves set-uid/`sudo`). The supervisor only ever answers CONTINUE: it must never block/kill a child, and `stop()` must not close a listener that a surviving process still needs (it hands it to the detached server, ADR 0006 correction). `SECCOMP_FILTER_VERSION` bumps on any filter / notified-set change. `syscall_notify` events carry raw scalar register args only (no buffer dereference). Paired tests in `tests/test_seccomp.py`; the privileged paths are `seccomp`-marked. |
 | `verifier.py`        | Template lookup tries packaged `_deploy` first, then source-tree `deploy/`. Each pair in `DEFAULT_PAIRS` has a stable `name`; new pairs must be reflected in `docs/deployment.md` §10. |
 
@@ -696,17 +709,24 @@ audit-record shape, needs an ADR under `docs/adr/` before code lands; the
    - SSH-bound -> extend `sshpool.py`.
    - PTY-bound -> extend `sessions.py` (rarely needed; the session API is
      transport-agnostic).
-3. Register the tool in `server.py` as `@mcp.tool()`. The wrapper must:
+3. Register the tool in `server.py` as `@mcp.tool(annotations=_tool_annotations("<name>"))`,
+   with a row in `_TOOL_HINTS` (a missing row fails `build_server`). The wrapper must:
    - clamp its timeout/output budget via `app.clamp_timeout` / `app.clamp_output`;
    - call `app.run(...)` with `policy_text` covering **every** byte the
      executor will see (command + stdin + env_json + script body; for an SSH tool
      also the destination host and any jump host);
-   - return only through `app.run`, never raise.
+   - return only through `app.run`, never raise; report a failure as a documented
+     `[ERROR: ...]` or `[TIMEOUT after Ns]` string so the call gets `isError` (ADR 0016).
 4. Update, in the same PR:
    - `tests/test_server.py::_EXPECTED` (and the `len()` assertion).
+   - `policy._READ_ONLY_TOOLS` (Tier 0) or `policy._MUTATING_TOOLS` (Tier 2) when the
+     default tier is not Tier 1.
+   - `lanes.EXECUTION_LANE_TOOLS` and `tests/test_execution_lane.py` if the tool runs a
+     command or a transfer to completion; a tool that inspects or stops work stays out
+     (ADR 0017).
    - `docs/tools.md` table with the default tier and parameters.
    - README capability tables.
-   - `_INSTRUCTIONS` string at the bottom of `server.py`.
+   - `_INSTRUCTIONS` string near the end of `server.py`.
 5. Add tests:
    - Unit test of the underlying helper (in `tests/test_shell.py`,
      `tests/test_ssh_integration.py`, or a new module).
@@ -916,8 +936,8 @@ or the dated `audit/` pack.
 Open:
 
 - **BRK-2 (P3)**: rollback/verify pairing for the confirmation broker
-  (`rollback_command` / `verify_command` / `auto_rollback`), the part of the sibling
-  brokers deferred from ADR 0009. [ADR 0010](adr/0010-rollback-verify-broker.md)
+  (`rollback_command` / `verify_command` / `auto_rollback`), the part of the common
+  confirmation-broker pattern deferred from ADR 0009. [ADR 0010](adr/0010-rollback-verify-broker.md)
   (**Proposed**) specifies the design and the seven invariants a build must satisfy
   (chiefly: rollback/verify are themselves fully deny-list/tier-gated, never a policy
   bypass; bound into the confirmation identity; three distinct audit records;
@@ -1080,7 +1100,9 @@ cite them.
   line.
 - **8.20 Engagement packs.** `audit/<date>-engagement.md` is a frozen point-in-time
   record: never retro-edit a landed pack; add a new one per engagement; every fixed
-  finding names its closing PR; findings left open reappear in the next pack.
+  finding names its closing PR; findings left open reappear in the next pack. The one
+  exception is a privacy redaction (names or details of private systems), marked in
+  the pack with its date; findings, dispositions and evidence stay as they were.
 - **8.21 `BACKLOG.md`.** The register of audit-pass deferrals. Add a row per deferred
   finding; close rows by naming the PR, never delete them. Ongoing queue items live in
   §7 here.
@@ -1250,11 +1272,11 @@ tests do not establish server-side tag-rule rejection. Owner error/compromise or
 changes to the outer rules can invalidate the tag-push argument. The owner must
 verify the target and canonical workflow before creating a release tag.
 
- The three reports are individually
-classified as false positives for the claimed **untrusted revision** path, rather
-than suppressed by query/path exclusions. This disposition assumes protected main
-and its signing and owner-only tag-creation authorities remain trusted; it does not establish that reviewed code
-or hashed third-party dependencies cannot be malicious. Reopen if admission,
+The three reports are individually classified as false positives for the claimed
+**untrusted revision** path, rather than suppressed by query/path exclusions. This
+disposition assumes protected main and its signing and owner-only tag-creation authorities
+remain trusted; it does not establish that reviewed code or hashed third-party dependencies
+cannot be malicious. Reopen if admission,
 protected-main signer custody, owner-only tag creation, tag integrity, dispatch
 guards or checkout identity changes. This is a dated settings observation, not
 a claim that workflow tests enforce those external rules.

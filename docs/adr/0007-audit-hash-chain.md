@@ -2,6 +2,11 @@
 
 - Status: Accepted
 - Date: 2026-06-01
+- Amended by ADR 0019 (2026-12-14): chained writers in several relay processes serialize
+  on an advisory `flock` of `.<log name>.lock` and continue from the log's tail, so they
+  share one chain; `server_info.audit.chain_lock` reports the lock. The single-process
+  anchor described under "Restart- and rotation-safe" is the fallback when the lock file
+  cannot be opened.
 
 ## Context
 
@@ -31,7 +36,7 @@ records were reordered. The hash-not-body invariant protects output
 *confidentiality*, not record-stream *integrity*. That is the gap this ADR
 closes.
 
-The OWASP Logging Cheat Sheet (a trusted reference in `CLAUDE.md`) calls for
+The OWASP Logging Cheat Sheet (then a trusted reference in `CLAUDE.md`) calls for
 log integrity protection for this threat. The canonical construction is a hash
 chain: each record commits to the hash of the one before it, so any edit,
 insertion, reorder, or interior deletion is detectable by recomputation, even
@@ -139,8 +144,9 @@ in the file; tail-truncation and cross-file/durability off-host.
   §"Request lifecycle" (step 5) and `docs/runbook.md` §2.3. The default-off
   record is unchanged, so this is purely additive, the same compatibility
   promise ADR 0006 makes for its `syscall_notify` events.
-- `server_info().audit` reports `format` and `chain`, so the live integrity
-  posture is visible without re-deriving it from env names.
+- `server_info().audit` reports `format` and `chain` (and, since ADR 0019,
+  `chain_lock`), so the live integrity posture is visible without re-deriving it from
+  env names.
 - The runbook §2.3 "audit-the-audit" step gains a chain-verification check
   (`relay-shell --verify-audit`) when chaining is enabled. The §3.3
   security-sensitive checklist gains the chain fields alongside the existing

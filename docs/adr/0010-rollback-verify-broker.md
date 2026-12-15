@@ -2,17 +2,25 @@
 
 - Status: Proposed
 - Date: 2026-07-15
+- Note (2026-12-14): still deferred and not obsolete. No code implements it (there is no
+  `RELAY_SHELL_CONFIRM_ROLLBACK`, `verify_command` or `rollback_command`), and nothing since
+  has done part of it. Later decisions bear on a build: with signed approval (ADR 0015)
+  the operator signs a challenge line fixed at plan time, and the operation key binds the
+  local files a command runs or reads (ADR 0020), so commands bound under invariant 3
+  would belong in both; verify and rollback would pass through the execution lane
+  (ADR 0017); and invariant 7 would have to say how an SSH `OutcomeUnknownError`
+  (ADR 0018), which has no exit status, is treated.
 
 ## Context
 
 [ADR 0009](0009-tier3-confirmation-broker.md) added an opt-in, default-off
 **two-step confirmation broker** for Tier-3 (IRREVERSIBLE) operations. It
-explicitly **deferred** the other half of the sibling brokers it drew from:
+explicitly **deferred** the other half of the broker pattern it drew from:
 pairing an operation with a **rollback command**, a **post-execution verify
 command**, and an **auto-rollback** on verify failure, a materially larger
 surface needing its own ADR (runbook §7.1, BRK-2). This is that ADR.
 
-The pattern, as the sibling planes implement it: a destructive action is
+The pattern, as MCP control planes commonly implement it: a destructive action is
 submitted with (a) a `verify_command` that checks the system reached the
 intended state and (b) a `rollback_command` that undoes the action; after
 execute, the broker runs verify, and if `auto_rollback` is set and verify

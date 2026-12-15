@@ -19,9 +19,9 @@ the other process never saw. Verification then reported a break that was not tam
 an operator learns to ignore chain breaks, which defeats the chain. A reproduction with four
 writers of 150 records each produced `seq` values `0, 0, 1, 1, ...` on the old code.
 
-A comparison with a sibling MCP control plane found that its audit writer takes an exclusive
-file lock around each append, checks that its anchor still matches the log's tail, and
-continues from the tail when another writer appended, so a log with several writers stays
+A common pattern for chained audit logs in MCP control planes is a writer that takes an
+exclusive file lock around each append, checks that its anchor still matches the log's tail,
+and continues from the tail when another writer appended, so a log with several writers stays
 one chain.
 
 ## Decision
@@ -71,7 +71,7 @@ one chain.
 
 ## STPA
 
-Controlled process: the audit trail's integrity evidence. Controller: each relay process's
+Controlled process: the audit trail's integrity evidence. Controllers: each relay process's
 `AuditLogger`. Feedback: `--verify-audit`, the evidence verifier and `server_info.audit`.
 
 - **Losses.** L-1: tampering with the audit trail goes unnoticed. L-2: the audit trail is
@@ -80,16 +80,19 @@ Controlled process: the audit trail's integrity evidence. Controller: each relay
   noise (→ L-1). H-2: an audit write blocks or fails because of the coordination (→ L-2).
   H-3: a record that was never written leaves no trace in the chain (→ L-1).
 - **Unsafe control actions.**
-  - UCA-1: a process appends a record linked to a stale anchor while another process has
-    appended (H-1).
-  - UCA-2: a process waits indefinitely for the lock, stalling tool calls (H-2).
-  - UCA-3: the lock file is taken for a log segment and shipped or verified as one (H-1).
-  - UCA-4: the logger follows a planted symlink at the lock path and creates or locks a file
-    elsewhere (H-2).
-  - UCA-5: after a failed append, the next append re-reads the anchor from a tail another
-    writer or a rotation produced, so the chain closes over the lost record (H-3).
-  - UCA-6: every discarded logger keeps its lock descriptor open until the process runs out of
-    descriptors and audit writes fail (H-2).
+  - UCA-1 (provided unsafely): a process appends a record linked to a stale anchor while
+    another process has appended (H-1).
+  - UCA-2 (too late / too long): a process waits indefinitely for the lock, stalling tool
+    calls (H-2).
+  - UCA-3 (provided unsafely): the lock file is taken for a log segment and shipped or
+    verified as one (H-1).
+  - UCA-4 (provided unsafely): the logger follows a planted symlink at the lock path and
+    creates or locks a file elsewhere (H-2).
+  - UCA-5 (provided unsafely): after a failed append, the next append re-reads the anchor
+    from a tail another writer or a rotation produced, so the chain closes over the lost
+    record (H-3).
+  - UCA-6 (not provided): every discarded logger keeps its lock descriptor open until the
+    process runs out of descriptors and audit writes fail (H-2).
 - **Constraints.**
   - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
     Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
@@ -114,7 +117,7 @@ Controlled process: the audit trail's integrity evidence. Controller: each relay
   relay-shell over stdio with the chain on; their interleaved records fork the chain, and the
   weekly verification report shows a break that is ignored, as is the next one, which is real
   (UCA-1, prevented by SC-1). CS-2: a process is killed while holding the lock; the kernel
-  drops the lock with the process and the next writer continues (UCA-2, SC-2).
+  drops the lock with the process and the next writer continues (UCA-2, prevented by SC-2).
 - **Residuals.** A process that is stopped (`SIGSTOP`, a debugger) while holding the lock
   stalls the other processes' chained appends until it continues. An unchained writer, or any
   non-relay writer, still breaks the chain.

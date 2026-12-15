@@ -90,8 +90,9 @@ class Settings(BaseSettings):
     # Run-to-completion calls (shell_exec, shell_script, ssh_exec, ssh_fanout,
     # ssh_check, ssh_keyscan, ssh_upload, ssh_download) running at once. Each
     # buffers up to 1.25 x max_output_hard while it runs (the head plus the tails
-    # kept for a failed call, ADR 0018); more calls wait in FIFO order. Session,
-    # listing, diagnostic and confirmation tools never wait (ADR 0017).
+    # kept for a failed call, ADR 0018); more calls wait in FIFO order. Spawn,
+    # session, forward, listing, diagnostic and confirmation tools never wait
+    # (ADR 0017).
     max_concurrent_calls: int = Field(default=32, ge=1, le=1024)
     # Calls that may wait for a slot. A waiter holds its arguments (up to max_input),
     # so a call that would join this many waiters is refused at once instead of being
@@ -114,8 +115,9 @@ class Settings(BaseSettings):
     # Tier-3 (IRREVERSIBLE) operation that passes the deny list and mode check
     # is not executed on first request: the runner returns a single-use,
     # TTL-bounded token and the caller must arm it via the `operation_confirm`
-    # tool, then re-issue the exact same call. `confirm_ttl` bounds how long a
-    # minted token stays valid before it must be re-planned.
+    # tool, then re-issue the exact same call. The token also binds the content of
+    # the local files the command runs or reads (ADR 0020). `confirm_ttl` bounds
+    # how long a minted token stays valid before it must be re-planned.
     confirm_tier3: bool = False
     confirm_ttl: int = Field(default=120, ge=5, le=3600)
     # Who may arm a confirmation token (ADR 0015). `client` (default, ADR 0009): the
@@ -150,7 +152,8 @@ class Settings(BaseSettings):
     # Syscall-level audit channel (ADR 0006; opt-in, default off). When on,
     # locally-spawned children get a seccomp-bpf USER_NOTIF filter and the
     # supervisor appends one `syscall_notify` audit line per observed syscall
-    # (execve, privilege/namespace/mount changes, write-opens). It never blocks
+    # (execve, privilege/namespace/mount changes, write-opens, creat, openat2,
+    # privilege-relevant prctl options; ADR 0014 for the launcher). It never blocks
     # a syscall and activates only when the process holds CAP_SYS_ADMIN (so
     # set-uid/sudo behaviour is preserved); otherwise it no-ops.
     # `seccomp_notify_cap` bounds per-call event volume: beyond it one

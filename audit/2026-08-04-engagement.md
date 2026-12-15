@@ -1,8 +1,11 @@
 # Adversarial engagement — 2026-08-04 (audit + gap analysis)
 
+> Redacted 2026-12-14: names and descriptions of private systems were replaced
+> with neutral wording. Findings, dispositions and evidence are unchanged.
+
 - **Baseline**: `rmednitzer/relay-shell` at `edf72ae` (`main` after PR #158,
   cryptography v50).
-- **Branch**: `claude/vertex-relay-audit-gaps-fb6e2k`.
+- **Branch**: `claude/[redacted]-relay-audit-gaps-fb6e2k`.
 - **Scope**: a fresh in-depth repo audit and adversarial review across the
   trust-boundary core (policy/patterns/redaction/audit/broker + the `Relay.run`
   dispatch), the SSH/session/seccomp runtime, the OAuth/edge surface, and the

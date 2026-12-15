@@ -1,9 +1,9 @@
 # Caddyfile for the relay-shell HTTP transport.
 #
 # relay-shell binds 127.0.0.1:8080 by design. Caddy terminates TLS via ACME
-# (Let's Encrypt by default, ZeroSSL fallback), restricts the source to an
-# explicit CIDR allowlist, sets security headers, and reverse proxies to the
-# loopback MCP port.
+# (the CA in RELAY_SHELL_EDGE_ACME_CA, Let's Encrypt production by default),
+# restricts the source to an explicit CIDR allowlist, sets security headers,
+# and reverse proxies to the loopback MCP port.
 #
 # Automated provisioning and renewal are handled by Caddy's built-in ACME
 # client; no cron, no certbot. Certificates persist under Caddy's data
@@ -16,8 +16,9 @@
 #   RELAY_SHELL_EDGE_DOMAIN        Public hostname presented in the TLS cert
 #                                  (must have a DNS A/AAAA record pointing here)
 #   RELAY_SHELL_EDGE_ACME_EMAIL    Contact email for ACME registration
-#   RELAY_SHELL_EDGE_CLIENT_CIDRS  Space-separated allowlist for tool traffic
-#                                  (defaults to loopback only)
+#   RELAY_SHELL_EDGE_CLIENT_CIDRS  Space-separated source allowlist for /mcp and
+#                                  every other non-OAuth path (defaults to
+#                                  loopback only)
 #   RELAY_SHELL_EDGE_UPSTREAM      Loopback upstream (default 127.0.0.1:8080)
 #   RELAY_SHELL_EDGE_ACME_CA       Optional ACME directory override
 #                                  (e.g. Let's Encrypt staging for dry runs)
@@ -65,7 +66,7 @@
 	# EDGE-3: RFC 7009 token revocation. The OAuth provider enables revocation
 	# (RevocationOptions), so /revoke is advertised in the discovery metadata
 	# (revocation_endpoint). A remote client that obtained a token through the
-	# public flow above must be able to revoke it — token self-revocation is the
+	# public flow above must be able to revoke it: token self-revocation is the
 	# client's incident-response path for a leaked bearer token. Revocation
 	# requires presenting the token itself (RFC 7009), so public reachability is
 	# safe, exactly like /token. Without this handle the CIDR block below returns
@@ -73,8 +74,8 @@
 	handle /revoke {
 		import oauth_public
 	}
-	# MCP and all other operational paths are CIDR-restricted. Override
-	# RELAY_SHELL_EDGE_CLIENT_CIDRS for any extra operational paths you expose.
+	# MCP (/mcp) and every other path, including /metrics, /healthz and /readyz
+	# (ADR 0021), are restricted to RELAY_SHELL_EDGE_CLIENT_CIDRS.
 	@blocked not remote_ip {$RELAY_SHELL_EDGE_CLIENT_CIDRS:127.0.0.1/8 ::1}
 	handle @blocked {
 		respond "Forbidden" 403

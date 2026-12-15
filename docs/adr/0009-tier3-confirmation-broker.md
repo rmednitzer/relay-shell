@@ -2,6 +2,14 @@
 
 - Status: Accepted
 - Date: 2026-07-15
+- Amended by ADR 0015 (2026-11-23): opt-in `RELAY_SHELL_CONFIRM_APPROVAL=signature`, in
+  which only an operator's SSH signature over the challenge line arms a token.
+- Amended by ADR 0020 (2026-12-14): the operation key also binds the hashes of the local
+  files a Tier-3 command runs or reads, so a changed file needs a new confirmation
+  (audited `confirm_stale` when the change is caught just before the call runs).
+- See also ADR 0016 (a `[CONFIRM REQUIRED ...]` result sets the MCP `isError` flag) and
+  ADR 0017 (`operation_confirm` is outside the execution lane, and a confirmed call waits
+  for a slot only after this gate).
 
 ## Context
 
@@ -19,12 +27,12 @@ operator who needs occasional irreversible admin work must either run `open`
 (no gate) or maintain a `POLICY_ALLOW` regex. There is no *"permit, but require
 a deliberate second step for this specific irreversible call"* middle ground.
 
-This pass compared `relay-shell` against two sibling MCP control planes. Their
-pattern is a **plan → authorize → execute** operation broker: a privileged or
-destructive action is not run when first requested; it returns a single-use,
-TTL-bounded authorization token, and only a distinct second call presenting the
-token executes. That step forces a model persuaded within a single turn to take
-a separate, auditable action before an irreversible command runs. This ADR
+A common pattern in MCP control planes is a **plan → authorize → execute**
+operation broker: a privileged or destructive action is not run when first
+requested; it returns a single-use, TTL-bounded authorization token, and only a
+distinct second call presenting the token executes. That step forces a model
+persuaded within a single turn to take a separate, auditable action before an
+irreversible command runs. This ADR
 adapts the pattern into `relay-shell`'s idiom.
 
 ## Decision
@@ -142,8 +150,8 @@ layered on the deny list, never a replacement for it.
   places that switch on mode. A separate opt-in flag composes cleanly with any
   mode.
 - **Rollback / verify commands (`rollback_command`, `verify_command`,
-  `auto_rollback`) now.** The sibling broker also pairs an operation with a
-  rollback and a post-verify command. That is a materially larger surface
+  `auto_rollback`) now.** Brokers of this kind often also pair an operation with
+  a rollback and a post-verify command. That is a materially larger surface
   (executing *more* commands on the audited path, with their own policy/audit
   implications), deferred to the backlog (runbook §7.1) as a v2 built on this
   gate; see [ADR 0010](0010-rollback-verify-broker.md).

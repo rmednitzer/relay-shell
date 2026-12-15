@@ -60,6 +60,10 @@ type safety, and how much transport/auth code we own versus delegate.
   - Tested pins `mcp` 2.2.0 → 2.3.0 and `asyncssh` 2.24.0 → 2.24.1 (shipped in
     v0.4.0, 2026-10-15; `requirements.txt`, the `dev` extra and the pre-commit hook
     in lockstep). The supported ranges stay `mcp>=2,<3` and `asyncssh>=2.23.0,<3`.
+  - Tested pin `asyncssh` 2.24.1 → 2.24.2 (recorded 2026-12-14; a Renovate update of
+    `requirements.txt` and the hashed profile locks under `requirements/`). `mcp` stays at
+    2.3.0 and the supported ranges are unchanged. Since v0.5.0 the qualified interpreters
+    are Python 3.12 and 3.14; 3.13 was retired.
 
 ## Rejected
 

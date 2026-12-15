@@ -2,6 +2,10 @@
 
 - Status: Accepted
 - Date: 2026-07-15
+- Note (2026-12-14): since ADR 0018, one-shot SSH output is captured as bytes and decoded
+  as UTF-8 (`"replace"`) in `util.StreamCapture`; PTY sessions still decode in
+  `sessions.py`. The UTF-8 assumption below is unchanged. `PATTERNS_VERSION` is now 17
+  (ADR 0003).
 
 ## Context
 

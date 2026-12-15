@@ -4,7 +4,7 @@ set -euo pipefail
 # Probe for the relay-shell HTTP transport. Exit 0 = healthy.
 # For the stdio transport, liveness is the supervising client's concern.
 #
-#   healthcheck.sh          liveness: the listener answers HTTP at all
+#   healthcheck.sh          liveness: GET / gets any HTTP response (the listener is up)
 #   healthcheck.sh --ready  readiness: GET /readyz returns 200 (ADR 0021), i.e. the
 #                           audit sink is recording and, with OAuth on, the token
 #                           store directory is usable. 503 means not ready.

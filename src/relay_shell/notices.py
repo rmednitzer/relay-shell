@@ -46,6 +46,10 @@ _TIER_ADVICE = {
     ),
     Tier.STATEFUL: "It changes state that a user or dependent service may notice",
 }
+# The same call after the opt-in Tier-3 confirmation (ADR 0009) consumed its token.
+_CONFIRMED_ADVICE = (
+    "It may not be undoable and ran after its Tier-3 confirmation; verify the result"
+)
 
 _PRIVILEGE_ADVICE = (
     "It runs with elevated privileges and can change anything the target account can"
@@ -55,12 +59,23 @@ _PRIVILEGE_ADVICE = (
 def call_notices(
     decision: PolicyDecision,
     audit_args: Mapping[str, Any],
+    *,
+    confirmed: bool = False,
 ) -> list[str]:
-    """Notices for one admitted call: its tier, and any weakened SSH setting it used."""
+    """Notices for one admitted call: its tier, and any weakened SSH setting it used.
+
+    ``confirmed`` is true for a Tier-3 call that ran on a confirmation token, so its notice
+    does not claim the call had no confirmation step.
+    """
     notes: list[str] = []
     tier = decision.tier
     if tier >= NOTICE_MIN_TIER:
-        advice = _PRIVILEGE_ADVICE if decision.basis == BASIS_PRIVILEGE else _TIER_ADVICE[tier]
+        if decision.basis == BASIS_PRIVILEGE:
+            advice = _PRIVILEGE_ADVICE
+        elif confirmed and tier == Tier.IRREVERSIBLE:
+            advice = _CONFIRMED_ADVICE
+        else:
+            advice = _TIER_ADVICE[tier]
         notes.append(
             f"tier {int(tier)} ({tier.name}), {decision.basis}. {advice}. "
             "Classification is a heuristic, not a boundary"

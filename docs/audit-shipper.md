@@ -1,7 +1,8 @@
 # Shipping the audit log off-host
 
-`relay-shell` writes one JSON object per tool call to a local audit
-file (`/var/log/relay-shell/audit.jsonl` by default). On its own that
+`relay-shell` writes one JSON object per line to a local audit file
+(`/var/log/relay-shell/audit.jsonl` by default): one record per tool call, plus the opt-in
+`intent` and `syscall_notify` records and resource and prompt reads. On its own that
 file is evidence only until the host is compromised: an attacker with
 sufficient privilege can rotate it, mask it, or block writes. The
 audit guarantee survives only if the records are shipped to a system
@@ -52,6 +53,13 @@ A shipper that meets the project's audit posture must:
 5. **Send over TLS** to a remote collector. Examples below use TLS
    for transport; the listener-side configuration is out of scope
    (it is your SIEM / log-aggregator's responsibility).
+6. **Read only the log.** With `RELAY_SHELL_AUDIT_CHAIN=true` the directory also holds
+   `.audit.jsonl.lock`, the advisory lock that lets several relay processes (one per stdio
+   client, or a client next to the HTTP service) append to one chained log
+   ([ADR 0019](adr/0019-shared-audit-chain.md)). It holds no records. The examples below name
+   `audit.jsonl` explicitly; if you match files by pattern, use `audit.jsonl*`, which the
+   leading dot keeps the lock out of, never `*`. Records from several processes interleave in
+   the one file, so nothing changes for the shipper.
 
 The relay's installer creates `/var/log/relay-shell/audit.jsonl` as
 `0600 relay-shell:relay-shell` (see `deploy/install.sh` and
@@ -255,16 +263,12 @@ risk acceptance (see §0).
 sudo systemctl status vector --no-pager
 sudo journalctl -u vector -n 100 --no-pager | grep -iE "error|warn" || true
 
-# Drive one tool call through the relay and confirm it lands at the
-# remote side. From the relay host (Settings(audit_path=...) wins
-# over the env var, so pass the path explicitly here):
-python -c "
-import asyncio
-from relay_shell.config import Settings
-from relay_shell.server import build_server
-m = build_server(Settings(audit_path='/var/log/relay-shell/audit.jsonl'))
-asyncio.run(m.call_tool('server_info', {}))
-"
+# End-to-end: make one tool call through the running relay (for example
+# server_info from your MCP client) and confirm the record lands at the
+# remote side. Do not append from a separate ad-hoc relay process: one
+# without the service's settings writes unchained records that end the
+# chain, and one run as root can create .audit.jsonl.lock with an owner
+# the service cannot open (docs/deployment.md section 6a).
 
 # Internal metrics: events received, retries, buffer usage.
 curl -s http://127.0.0.1:9598/metrics | grep -E '^vector_(events|errors|buffer)'

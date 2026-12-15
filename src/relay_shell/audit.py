@@ -1,8 +1,15 @@
 """Append-only, output-hashed audit trail.
 
-One JSON object per line. The output *body* is never written - only its
+One record per line: a JSON object by default, or CEF / LEEF
+(``RELAY_SHELL_AUDIT_FORMAT``). The output *body* is never written - only its
 SHA-256 and byte length - so the log is safe to ship off-host. Arguments are
 redacted by the caller (see :mod:`relay_shell.redaction`) before they arrive here.
+
+With ``RELAY_SHELL_AUDIT_CHAIN`` (JSONL only) each record carries ``seq``,
+``prev`` and ``chain`` so :func:`verify_chain` can detect an edit, insertion,
+deletion or reorder (ADR 0007). Relay processes that share one log serialize
+their chained appends with an advisory lock, ``.<log name>.lock`` beside it
+(ADR 0019); ``server_info`` reports whether it is held as ``audit.chain_lock``.
 
 The handler is rotation-safe (:class:`logging.handlers.WatchedFileHandler`):
 make ``audit.jsonl`` append-only on disk with ``chattr +a`` and rotate it with

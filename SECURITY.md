@@ -33,9 +33,11 @@ Code review and CI do not prove deployed configuration or legal compliance.
 `relay-shell` is operator infrastructure. It deliberately runs **without an internal
 sandbox** and executes commands with the full privileges of its service
 account. That is the point of the tool; see
-`docs/adr/0002-no-sandbox-full-access.md`. Security is achieved by
-**compensating controls** and by **deployment discipline**, not by
-constraining the executor.
+`docs/adr/0002-no-sandbox-full-access.md`. It is also **open by default**
+(`docs/adr/0013-open-by-default-with-unsafe-notices.md`): with the default settings no command
+is refused for what it does; every call is classified and audited, and a risky one is answered
+with a notice. Every control that refuses or delays a call is opt-in. Security is achieved by
+**compensating controls** and by **deployment discipline**, not by constraining the executor.
 
 ### Trust boundary
 
@@ -54,11 +56,26 @@ server instructions and `operating_guide`, and the MCP tool annotations
     a trailing `[NOTICE ...]` line (ADR 0013). `server_info.warnings` lists the permissive
     settings. A notice is information, not a control.
   - `guarded`: Tier 2+ refused unless `RELAY_SHELL_POLICY_ALLOW` matches.
-  - `readonly`: only Tier 0 permitted.
+  - `readonly`: only Tier 0 permitted (a command is never Tier 0, so none runs).
   `RELAY_SHELL_POLICY_DENY` is always enforced first, in every mode.
+- **Opt-in Tier-3 confirmation** (`RELAY_SHELL_CONFIRM_TIER3=true`,
+  `docs/adr/0009-tier3-confirmation-broker.md`). An irreversible call returns a single-use
+  token instead of running; the client arms it with `operation_confirm` and re-issues the
+  exact call within `RELAY_SHELL_CONFIRM_TTL` seconds. The token is bound to the tool, every
+  executor-visible byte and argument, the authenticated client it was issued to, and the
+  content of the local files the command runs or reads (ADR 0020): a bound file that changes
+  before the call runs needs a new confirmation. References the relay cannot hash (on a remote
+  host, behind an expansion such as `$VAR`, over a size bound) are listed in the plan as
+  unbound. The broker runs after the deny list and mode check, so it adds a step and never
+  admits a call they refuse. With the default `RELAY_SHELL_CONFIRM_APPROVAL=client` the client
+  that received the token can arm it, so the approval is only as strong as that client's own
+  prompt to its user; with `signature` only an SSH signature over the plan's challenge by a
+  key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` arms it (ADR 0015), so the model cannot
+  approve its own irreversible call.
 - **Append-only audit** (`audit.jsonl`). One JSON object per line:
-  timestamp, tool, redacted/truncated args, SHA-256 of the output, output
-  byte length, exit code, request id, client id, tier. The output **body is
+  timestamp, tool, tier, denied flag, redacted/truncated args, SHA-256 of the output, output
+  byte length, exit code, request id, client id, and for confirmation, cancellation and
+  intent records an `action` (with the content binding in `content`). The output **body is
   never written**, only its hash and length. Make the file append-only on
   disk (`chattr +a`) and ship it off-host; the bundled logrotate config
   preserves the attribute across rotation. See
@@ -87,7 +104,15 @@ server instructions and `operating_guide`, and the MCP tool annotations
   `deploy/evidence/` verifier checks every retained segment and the seams between
   them and gates the off-host copy on the result (it tolerates logrotate pruning the
   oldest segments, see its README for what that does and does not detect). A runtime
-  write failure marks the audit sink degraded rather than silently dropping records.
+  write failure marks the audit sink degraded (`server_info.audit.degraded`,
+  `relay_shell_audit_degraded`, a 503 from `/readyz`) rather than failing silently; calls
+  keep running, so alert on it. A process crash can leave an execution without a completion
+  record; opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
+- **Syscall audit channel (optional).** With `RELAY_SHELL_SECCOMP_NOTIFY=true` and
+  `CAP_SYS_ADMIN`, a locally spawned child's `execve`, privilege, namespace, mount, write-`open`
+  and privilege-relevant `prctl` syscalls are recorded as extra audit lines
+  (`docs/adr/0006-seccomp-notify-audit-channel.md`). It observes and never blocks; it is not a
+  sandbox.
 - **Secret redaction.** Audited arguments are scrubbed for bearer tokens,
   API keys, private-key blocks, `Authorization` headers, long-name CLI
   flags (both `--password` and single-dash `-token=` forms, including
@@ -134,12 +159,11 @@ server instructions and `operating_guide`, and the MCP tool annotations
   heuristic does not recognise is still recorded. See
   `src/relay_shell/redaction.py` for the full pattern set.
 - **OAuth client approval.** Dynamic registration is open and the authorization
-  endpoint has no login step, so a registered client could previously obtain tokens
-  with no operator involvement (and a corrupt `clients.json` reopened registration).
-  New clients are now *pending* until the operator approves them on the host
-  (`relay-shell --auth-approve`; `RELAY_SHELL_AUTH_REQUIRE_APPROVAL`, default on),
-  existing clients are carried over as approved at upgrade, and an unparsable state
-  file fails closed. See `docs/auth.md` (Operator approval).
+  endpoint has no login step, so without a gate any client that can register could obtain
+  tokens. New clients are *pending* until the operator approves them on the host
+  (`relay-shell --auth-approve`; `RELAY_SHELL_AUTH_REQUIRE_APPROVAL`, default on), and an
+  unparsable state file fails closed instead of reopening registration. See `docs/auth.md`
+  (Operator approval).
 - **SSH host identity.** Host keys are verified: `RELAY_SHELL_SSH_KNOWN_HOSTS` is `strict`
   (known hosts only), `accept-new` (trust on first use; a changed key is refused) or
   `ignore` (never verifies). A caller may pass a weaker `known_hosts` per call unless
@@ -157,9 +181,13 @@ server instructions and `operating_guide`, and the MCP tool annotations
   refused without running; session, listing and diagnostic tools never wait,
   ADR 0017), bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
-  session lifetime). Failure paths return a structured error string, flagged
+  session lifetime). Policy text over `RELAY_SHELL_MAX_INPUT` is refused before any pattern
+  runs over it. Failure paths return a structured error string, flagged
   with the MCP `isError` field (ADR 0016); a tool never raises into the transport.
-  The flag means a call did not do what was asked, not that it had no effect.
+  The flag means a call did not do what was asked, not that it had no effect. An SSH timeout,
+  or a connection lost after the command was sent, is reported as `outcome unknown`
+  (`OutcomeUnknownError`, ADR 0018): the remote command may have run, partly or fully, so
+  reconcile the remote state before retrying a mutation.
 - **Optional OAuth 2.1 edge** (HTTP transport): dynamic
   client registration with single-client lockdown, PKCE, file-backed
   access/refresh tokens (stored hashed, never raw) with rotation and expiry. **Opt-in, disabled by
@@ -176,7 +204,11 @@ These are **required**, not optional, for any non-local deployment:
    - **Privileged** (maximum capability): root/system-level service on an isolated host
    In either posture, document and review the decision.
 2. Bind the HTTP transport to loopback and place a TLS reverse proxy in
-   front with an IP allowlist (reference `deploy/Caddyfile`).
+   front with an IP allowlist (reference `deploy/Caddyfile`). Besides `/mcp`, the HTTP
+   transport serves `/metrics`, `/healthz` and `/readyz` without authentication (they bypass
+   OAuth by design, ADR 0021); the allowlist is what keeps them private. Their bodies carry
+   counters and booleans, not arguments or output. The relay refuses to start HTTP without
+   OAuth on a non-loopback address unless `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`.
 3. Apply the systemd unit and hardening drop-in (`deploy/systemd/`).
 4. Scope SSH credentials per role; prefer one key per scope, revocable
    independently. Do not reuse a single all-powerful key. Use
@@ -187,10 +219,11 @@ These are **required**, not optional, for any non-local deployment:
    as equivalent to compromise of the service account.
 7. If `RELAY_SHELL_POLICY_DENY` / `RELAY_SHELL_POLICY_ALLOW` are set (both are unanchored
    `re.search` patterns, and an `ALLOW` match admits the whole call, so anchor its start;
-   `docs/tools.md` lists the per-tool probe text), review the regex for catastrophic backtracking. The pattern is compiled
-   with stdlib `re` (no timeout) and matched on every tool call on the
-   asyncio event loop; a pathological pattern is a self-inflicted DoS.
-   Prefer simple, anchored, atomic-group-free literals.
+   `docs/tools.md` lists the per-tool probe text), review the regex for catastrophic
+   backtracking. The pattern is compiled with stdlib `re` (no timeout) and matched on every
+   tool call on the asyncio event loop; a pathological pattern is a self-inflicted DoS.
+   Prefer simple literals without nested quantifiers: short substrings for `DENY` (a fully
+   anchored deny is easy to defeat with appended text), start-anchored ones for `ALLOW`.
 
 ### Residual risk
 
@@ -225,12 +258,13 @@ Goals: acknowledge within 7 days; share a fix or mitigation plan within
 
 ## Scope and resource admission
 
-In scope: authentication/authorization or tier bypass, audit evasion, secret
-leakage, transport defects and privilege gain beyond the documented posture.
-Intended, authenticated, policy-permitted shell/SSH execution and the explicitly
-unsandboxed service-account posture are not themselves vulnerabilities.
-Relevant exploitable dependency issues remain in scope.
+In scope: authentication/authorization or tier bypass (including a way past an enabled Tier-3
+confirmation or its signature or content binding), audit evasion, secret leakage, transport
+defects and privilege gain beyond the documented posture. Intended, authenticated,
+policy-permitted shell/SSH execution, the open-by-default policy and the explicitly
+unsandboxed service-account posture are not themselves vulnerabilities. Relevant exploitable
+dependency issues remain in scope.
 
-MCP inventory/ssh-config resource reads are audited but are not subject to tool
-policy mode/deny admission. Restrict transport/client access when that metadata
-must not be exposed. Verify resource and tool paths separately after changes.
+MCP inventory/ssh-config resource reads and `operating_guide` prompt fetches are audited but
+are not subject to tool policy mode/deny admission. Restrict transport/client access when that
+metadata must not be exposed. Verify resource and tool paths separately after changes.

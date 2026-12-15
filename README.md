@@ -3,27 +3,48 @@
 v0.5.3 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
 `mcp>=2,<3` · Apache-2.0
 
-`relay-shell` is a [Model Context Protocol](https://modelcontextprotocol.io) server that gives
-an MCP client the full reach of a shell: run commands on the local host, hold interactive PTY
-sessions, run scripts, operate a fleet over SSH, move files with SFTP and open port forwards.
+`relay-shell` is a [Model Context Protocol](https://modelcontextprotocol.io) server for complete
+shell and SSH operation: local commands and scripts, interactive PTY sessions, fleet operation
+over SSH, SFTP transfers and port forwards.
 
 It is operator infrastructure for hosts you own and administer. It runs with the privileges of
-its service account, with no sandbox, and it is **open by default**: no command is refused for
-what it does. What it adds is a record and a warning:
+its service account, with no sandbox, and it is **open by default**: with the default settings
+no command is refused for what it does. What it adds is a record and a warning:
 
-- **Per-call audit:** one JSON line with the redacted arguments, the output's hash and
-  length (never its body), the exit code, the client and the assessed tier.
-- **Risk notices:** a call classified Tier 2 (changes state) or Tier 3
-  (irreversible), or an SSH call with host-key checking off, ends with a `[NOTICE ...]` line.
-  `server_info` lists the standing unsafe settings.
-- **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3 confirmation
-  step are available and all off by default.
+- **Per-call audit:** one JSON line with the redacted arguments, the output's SHA-256 and
+  length (never its body), the exit code, the client and the assessed tier. An optional hash
+  chain makes the log tamper-evident, and several relay processes can share one chained log
+  ([ADR 0019](docs/adr/0019-shared-audit-chain.md)).
+- **Risk notices:** an admitted Tier 2 (changes state) or Tier 3 (irreversible) call, or an
+  SSH call with host-key checking off, ends with a `[NOTICE ...]` line, and
+  `server_info.warnings` lists the permissive settings in effect. The tier comes from a regex
+  heuristic: a call without a notice is not thereby safe.
+- **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3
+  confirmation step are available and all off by default. The confirmation can require the
+  operator's SSH signature ([ADR 0015](docs/adr/0015-signed-operator-approval.md)), and it
+  binds the content of the local files the command runs or reads, so a file changed after
+  approval needs a new one ([ADR 0020](docs/adr/0020-confirmation-content-binding.md)).
+- **Clear failures:** a refused, timed-out or failed call is returned with the MCP `isError`
+  flag ([ADR 0016](docs/adr/0016-protocol-error-flag.md)); a failed command's output keeps its
+  last lines, where the cause usually is, and an SSH connection lost mid-command is reported as
+  an unknown outcome rather than a failure
+  ([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)).
+- **Resource bounds:** input and output caps, session and forward limits, a cap on
+  concurrently running one-shot calls (further calls wait, up to a bounded queue past which a
+  call is refused without running) and one-shot command timeouts; see [Default behaviour](#default-behaviour).
+- **Observability:** over HTTP, `/metrics` serves Prometheus counters, gauges and call-latency
+  histograms, and `/healthz` / `/readyz` answer liveness and readiness; a relay whose audit
+  sink degraded answers 503 on `/readyz` but keeps running calls
+  ([ADR 0021](docs/adr/0021-readiness-and-call-latency.md),
+  [`docs/deployment.md`](docs/deployment.md) §9).
 
-Audit records describe completed, denied and cancelled calls; a process crash can
-leave an execution without a completion record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true`
-adds a pre-execution record. Runtime sink failures mark audit health degraded while
-calls continue; monitor that health and ship evidence off-host. See the
-[audit lifecycle](docs/architecture.md#request-lifecycle).
+Audit records describe completed, denied and cancelled calls; a process crash can leave an
+execution without a completion record, and opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an
+intent record before each execution. A failing audit sink marks the relay degraded while calls
+continue. The hash chain is keyless and cannot stop a writer from recomputing it; integrity
+needs independently retained off-host evidence. See the
+[audit lifecycle](docs/architecture.md#request-lifecycle) and
+[`docs/audit-shipper.md`](docs/audit-shipper.md).
 
 ## Tools
 
@@ -50,21 +71,22 @@ calls continue; monitor that health and ship evidence off-host. See the
 | `session_send` | Send input, optionally followed by Enter. |
 | `session_recv` | Read buffered and new output, with a short wait. |
 | `session_resize` | Resize the PTY. |
-| `session_kill` | Signal or terminate a session. |
+| `session_kill` | Signal a session and, by default, close and reap it. |
 | `session_list` | List active sessions. |
 
 | Diagnostics | Purpose |
 |------|---------|
-| `server_info` | Version, effective limits, policy mode, audit path, unsafe-setting warnings. |
+| `server_info` | Version, effective limits, execution-lane occupancy, policy mode, audit state, unsafe-setting warnings. |
 | `audit_tail` | Read recent audit records, filterable by `tool`, `tier` and `denied`. |
 | `operation_confirm` | Arm a Tier-3 confirmation token when that opt-in step is enabled. |
 
 The server also exposes three read-only MCP resources (`relay-shell://inventory`,
 `relay-shell://inventory/{host}`, `relay-shell://ssh-config`) and one prompt,
 `operating_guide`, with guidance on which tool to use when; resource reads and prompt fetches
-are audited too. Full reference: [`docs/tools.md`](docs/tools.md). Over HTTP, `GET /metrics`
-serves Prometheus counters, gauges and call-latency histograms, and `GET /healthz` / `GET /readyz`
-answer liveness and readiness ([`docs/deployment.md`](docs/deployment.md) §9).
+are audited too. Full reference, with tiers, parameters and the result grammar:
+[`docs/tools.md`](docs/tools.md). Over HTTP, `GET /metrics` serves Prometheus counters, gauges
+and call-latency histograms, and `GET /healthz` / `GET /readyz` answer liveness and readiness
+([`docs/deployment.md`](docs/deployment.md) §9).
 
 ## Quickstart
 
@@ -128,15 +150,17 @@ and startup checks include:
 | Input size (command, stdin, script, env) | `RELAY_SHELL_MAX_INPUT` (2,097,152 characters) | refused, because the policy scan is synchronous |
 | One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | local process group terminated; remote termination is best effort; use `shell_spawn` / `ssh_spawn` for longer work |
 | Live sessions / forwards | `RELAY_SHELL_MAX_SESSIONS` (64), `RELAY_SHELL_MAX_FORWARDS` (64) | a new one is refused at the cap |
-| Run-to-completion calls at once (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) | `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32), `RELAY_SHELL_MAX_QUEUED_CALLS` (64) | further calls wait their turn; past 64 waiters a call is refused without running; session, listing and diagnostic tools never wait ([ADR 0017](docs/adr/0017-bounded-execution-lane.md)) |
+| Run-to-completion calls at once (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) | `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32), `RELAY_SHELL_MAX_QUEUED_CALLS` (64) | further calls wait their turn; past 64 waiters a call is refused without running; every other tool (sessions, spawns, forwards, listings, diagnostics) never waits ([ADR 0017](docs/adr/0017-bounded-execution-lane.md)) |
 | Output returned | `RELAY_SHELL_MAX_OUTPUT` (64 KiB) | truncated, not refused |
 | HTTP without OAuth on a non-loopback address | `RELAY_SHELL_ALLOW_UNAUTH_NETWORK` | refused at startup unless set |
 
 Session output buffers are also bounded, and idle sessions (`RELAY_SHELL_SESSION_IDLE_TIMEOUT`,
 1800 s) and exited, drained sessions are reaped. Persistent sessions have no
 maximum lifetime. SFTP transfers default to `timeout=0` (no per-call deadline);
-set a positive transfer timeout when needed. After a remote timeout or disconnect,
-reconcile the remote operation before retrying a mutation.
+set a positive transfer timeout when needed. An SSH timeout, or a connection lost after the
+command was sent, returns a result that says `outcome unknown`
+([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)): reconcile the remote
+state before retrying a mutation.
 
 ### Making it stricter
 
@@ -147,12 +171,18 @@ Every option below is opt-in and they combine:
 | Refuse state-changing calls unless allow-listed | `RELAY_SHELL_POLICY_MODE=guarded` + `RELAY_SHELL_POLICY_ALLOW` |
 | Observe only | `RELAY_SHELL_POLICY_MODE=readonly` |
 | Refuse specific text (checked first, in every mode) | `RELAY_SHELL_POLICY_DENY` |
-| Two-step confirmation for Tier-3 calls | `RELAY_SHELL_CONFIRM_TIER3=true` |
-| Tier-3 calls approved only by an operator's SSH signature | also `RELAY_SHELL_CONFIRM_APPROVAL=signature` + `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` |
+| Two-step confirmation for Tier-3 calls ([ADR 0009](docs/adr/0009-tier3-confirmation-broker.md)) | `RELAY_SHELL_CONFIRM_TIER3=true` |
+| Tier-3 calls approved only by an operator's SSH signature ([ADR 0015](docs/adr/0015-signed-operator-approval.md)) | also `RELAY_SHELL_CONFIRM_APPROVAL=signature` + `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` |
 | Verified SSH host keys, no per-call downgrade | `RELAY_SHELL_SSH_KNOWN_HOSTS=strict`, `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` |
 | Tamper-evident audit | `RELAY_SHELL_AUDIT_CHAIN=true`, plus the off-host sync in `deploy/evidence/` |
 | Authenticated HTTP transport | `RELAY_SHELL_AUTH_ENABLED=true` (OAuth 2.1) behind the Caddy edge |
 | Silence the `[NOTICE]` lines | `RELAY_SHELL_UNSAFE_NOTICES=false` |
+
+A Tier-3 confirmation token is single-use, expires after `RELAY_SHELL_CONFIRM_TTL` (120 s),
+and is bound to the exact call, the client it was issued to and the content of the local
+files the command runs or reads ([ADR 0020](docs/adr/0020-confirmation-content-binding.md)).
+The confirmation runs after the deny list and mode check: it adds a step, never an admission.
+See [`docs/deployment.md`](docs/deployment.md#8a-tier-3-confirmation-broker-optional) §8a.
 
 ## Security
 
@@ -164,8 +194,9 @@ for isolated administrative hosts with strict network controls and full audit sh
 
 Besides the audit record, notices and bounds above:
 
-- **Audit integrity:** the log is append-only on disk with a rotation-safe handler. The optional
-  hash chain makes edits, insertions, reorders and interior deletions detectable with
+- **Audit integrity:** the relay opens the log for append only, with a rotation-safe handler;
+  make the file append-only on disk (`chattr +a`, kept by the bundled logrotate config). The
+  optional hash chain makes edits, insertions, reorders and interior deletions detectable with
   `relay-shell --verify-audit` (fail-closed); detecting tail truncation needs the off-host copy.
 - **Redaction:** audited arguments are scrubbed of tokens, keys and `Authorization` material.
   Heuristic; tested with synthetic secrets.
@@ -175,9 +206,10 @@ Besides the audit record, notices and bounds above:
 - **OAuth 2.1 (optional, off by default):** dynamic client registration behind an operator
   approval gate, PKCE, rotating refresh tokens with reuse detection. See
   [`docs/auth.md`](docs/auth.md).
-- **Edge:** the Caddy config from `deploy/install-edge.sh` restricts the MCP endpoint to known
-  CIDRs, adds security headers, caps public OAuth request bodies, keeps authorization codes out
-  of the access log and automates TLS via ACME. The systemd unit applies resource caps.
+- **Edge:** the Caddy config from `deploy/install-edge.sh` restricts the MCP endpoint, and the
+  unauthenticated `/metrics`, `/healthz` and `/readyz` routes, to known CIDRs, adds security
+  headers, caps public OAuth request bodies, keeps authorization codes out of the access log
+  and automates TLS via ACME. The systemd unit applies resource caps.
 
 ## Compatibility
 
@@ -187,8 +219,8 @@ Besides the audit record, notices and bounds above:
 | Host OS | Ubuntu 24.04 / 26.04 LTS | 24.04 uses Python 3.12; 26.04 uses Python 3.14. Both run full tests and installer/recovery rehearsals. macOS is development-only. |
 | Windows | SSH target only | Over OpenSSH with PowerShell 7; not supported as a host (no PTY contract, no systemd). |
 | Transports | `stdio`, `streamable-http` | stdio is the default; HTTP binds loopback and needs a TLS edge. |
-| MCP SDK | `mcp>=2,<3` | Pinned in `requirements.txt`; a bump triggers a fresh validation pass. |
-| SSH library | `asyncssh>=2.23.0,<3` (tested 2.24.1) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
+| MCP SDK | `mcp>=2,<3` (pinned 2.3.0) | Pinned in `requirements.txt` and the hashed locks; a bump triggers a fresh validation pass. |
+| SSH library | `asyncssh>=2.23.0,<3` (pinned 2.24.2) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
 
 ## Development
 

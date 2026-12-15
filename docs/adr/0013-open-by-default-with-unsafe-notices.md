@@ -2,6 +2,10 @@
 
 - Status: Accepted
 - Date: 2026-10-14
+- Note (2026-12-14): with the opt-in Tier-3 confirmation on, a Tier-3 call that ran on a
+  confirmation token says "It may not be undoable and ran after its Tier-3 confirmation;
+  verify the result" instead of "ran with no confirmation step" (`notices.call_notices`,
+  `confirmed=`). The notice for an unconfirmed call is unchanged.
 
 ## Context
 
@@ -40,17 +44,18 @@ record, and the request is the scope.
    the object, so the result still parses. `ssh_check` and `ssh_fanout` resolve their targets
    inside the work, so they pass the hosts that would be dialled with host-key checking off
    (server default or inventory entry) as extra notices. Tier 0 and 1 calls get nothing unless
-   they dial a host with verification off, so a notice keeps its meaning. `RELAY_SHELL_UNSAFE_NOTICES=false`
-   turns the lines off.
+   they dial a host with verification off, so a notice keeps its meaning.
+   `RELAY_SHELL_UNSAFE_NOTICES=false` turns the lines off.
 3. **The audit record does not change.** The record is written from the same `final` text as
    before the notice is appended, so `output_sha256` and `output_len` describe the command's
    output, not the notice. The tier is already in the record. Nothing the notice says is
    evidence; it is a message to the caller.
 4. **The standing posture is reported.** `server_info` gains `warnings`, a list built by
-   `notices.config_warnings()` from the settings (running as root, open policy without a deny
-   list or confirmation, `ssh_known_hosts` of `accept-new` or `ignore`, per-call weaker host
-   keys allowed, HTTP without OAuth, audit chain off). The same list is logged at startup and
-   printed by `--check-config`. An empty list is not a security statement.
+   `notices.config_warnings()` from the settings (running as root, the `open` policy mode with
+   whether a deny list and the Tier-3 confirmation are set, `ssh_known_hosts` of `accept-new`
+   or `ignore`, per-call weaker host keys allowed, HTTP without OAuth, audit chain off). The
+   same list is logged at startup and printed by `--check-config`. An empty list is not a
+   security statement.
 5. **What still refuses a call, honestly listed.** These are resource bounds and startup
    checks, not policy, and each has a setting: `RELAY_SHELL_MAX_INPUT` (a call whose command,
    stdin, script and env exceed it is refused rather than scanned partially, because the scan
@@ -101,7 +106,7 @@ Stakeholders: the operator, the MCP client (human or model), the owners of the t
   host-key notices and the `warnings` entries report settings, not a classification, and do
   not repeat it.)
 - SC-4 (H-4) The notice is appended after the audit record is written and cannot raise: it
-  is a pure function of the decision and the already-redacted audit arguments.
+  is a pure function of the decision and the call's `known_hosts` argument.
 - SC-5 (L-2) The default posture is pinned by a test, so a change to a default is a visible
   diff.
 
@@ -136,11 +141,12 @@ asked and says what it considers unsafe".
   checklist item in `docs/runbook.md` for new settings; no automated check.
 - CS-4 (UCA-5) A model learns that "no notice" means "safe". Mitigation: the wording of the
   notice and the tool guidance both say the classifier is a heuristic.
-- CS-6 (UCA-3) A notice appended after a JSON result makes `json.loads` fail after the remote
-  command already ran, so a caller retries a mutation. Addressed by `attach_notices(...,
-  as_json=True)` for `ssh_fanout`. Test: `test_fanout_keeps_its_json_and_carries_the_notices_inside_it`.
 - CS-5 (UCA-2) A refused call was shown with a notice. Test:
   `test_a_blocked_call_is_not_a_notice_it_is_a_denial`.
+- CS-6 (UCA-3) A notice appended after a JSON result makes `json.loads` fail after the remote
+  command already ran, so a caller retries a mutation. Addressed by `attach_notices(...,
+  as_json=True)` for `ssh_fanout`. Test:
+  `test_fanout_keeps_its_json_and_carries_the_notices_inside_it`.
 
 ### Assumptions and limits
 
@@ -153,10 +159,9 @@ text produced by the server and carries no authority. This is not a safety certi
 Trust boundary: MCP caller to executor. Removing refusals by default does not add a path:
 `open` was already the default, and the controls that exist for an untrusted caller
 (authentication, the deny list, `guarded`/`readonly`, the confirmation broker, audit) are
-unchanged. The notice adds output text; the audit-argument redaction already ran on the data
-it reads (only `known_hosts` is consulted), and the notice contains no command text, so it
-cannot leak a secret. STRIDE: information disclosure is not widened; repudiation is not
-affected because the record is unchanged; no new elevation path.
+unchanged. The notice adds output text; it reads only the `known_hosts` argument and
+contains no command text, so it cannot leak a secret. STRIDE: information disclosure is not
+widened; repudiation is not affected because the record is unchanged; no new elevation path.
 
 ## Consequences
 

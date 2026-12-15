@@ -2,6 +2,13 @@
 
 - Status: Accepted (Proposed 2026-05-24)
 - Date: 2026-06-02
+- Amended by ADR 0014 (2026-10-20): an isolated fresh-process launcher replaces the
+  Python `preexec_fn` callback, monitor cleanup runs off the event loop, and filter
+  version 3 adds `creat` and `openat2`.
+- Note (2026-12-14): the `seccomp`-marked tests run under `sudo` in a privileged CI step on
+  the Python 3.14 leg (`.github/workflows/ci.yml`), not on an `ubuntu-latest` leg as the
+  Consequences planned. The event shape is documented in `docs/tools.md`, "Syscall-notify
+  audit events (ADR 0006)", not in an "Audit shape" section.
 
 ## Context
 
@@ -261,7 +268,7 @@ holds one listener (one fd) for its lifetime and runs unaudited after the call e
 
 ## Operational notes (as accepted)
 
-Operator-facing detail lives in `docs/deployment.md` §6a; the as-built
+Operator-facing detail lives in `docs/deployment.md` §6b; the as-built
 rationale is here.
 
 - **Activation prerequisites, not a kernel-floor installer check.** The

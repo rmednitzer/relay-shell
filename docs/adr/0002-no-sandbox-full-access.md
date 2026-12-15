@@ -2,6 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-05-19
+- Amended by ADR 0013 (2026-10-14): the caller is told when a call ran as Tier 2/3 or with
+  host-key verification off; see the addendum at the end.
 
 ## Context
 

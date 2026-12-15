@@ -1,4 +1,10 @@
-"""Evaluate a paginated GitHub check snapshot; 0 passed, 2 pending, 1 refused."""
+"""Evaluate a paginated GitHub check-runs snapshot for the CI gate (ci-gate.yml).
+
+Reads the pages as JSON on stdin and the policy from ``TARGET_SHA``,
+``REQUIRED_CHECKS`` and ``ALLOWED_SKIPPED_CHECKS`` (newline-separated). Only
+GitHub Actions runs for ``TARGET_SHA`` count. Exit 0: every required check
+passed; 2: some are pending or missing; 1: one failed, or the input is invalid.
+"""
 
 from __future__ import annotations
 

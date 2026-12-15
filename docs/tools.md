@@ -49,11 +49,13 @@ Conventions:
 - `host` is an inventory / `ssh_config` alias or `user@host`. A host that is not an
   operator-written alias must be a plain token: letters, digits and `. _ - : % [ ]`, no
   whitespace, quotes or leading `-`; a user may use only letters, digits and `. _ -` (a
-  per-call `user` and every `jump` hop are held to the same rules). Anything else is refused before any connection with
-  `[ERROR: RelayError: invalid ssh host|user|jump ...]`, because asyncssh substitutes these
-  values into the operator's `ProxyCommand` and the `known_hosts` file.
+  per-call `user` and every `jump` hop are held to the same rules). Anything else is refused
+  before any connection with `[ERROR: RelayError: invalid ssh host|user|jump ...]`, because
+  asyncssh substitutes these values into the operator's `ProxyCommand` and the `known_hosts`
+  file.
 - `known_hosts` is `strict` | `accept-new` | `ignore` (default: the inventory entry's mode,
-  else `RELAY_SHELL_SSH_KNOWN_HOSTS`; the audit records the effective mode). `accept-new` is trust-on-first-use: an unknown host is
+  else `RELAY_SHELL_SSH_KNOWN_HOSTS`; the audit records the effective mode). `accept-new` is
+  trust-on-first-use: an unknown host is
   accepted and recorded, a host with an existing entry is verified and a changed key is
   refused. `ignore` never verifies. With `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` a
   mode weaker than the server default is refused
@@ -139,6 +141,8 @@ waits. A call cancelled while waiting never runs and is audited as `cancelled_qu
 server can always be inspected and work stopped. `server_info.execution` and the
 `relay_shell_execution_*` metrics show occupancy.
 
+Tests: `tests/test_execution_lane.py`.
+
 ## Local shell
 
 ### `shell_exec`
@@ -157,12 +161,14 @@ Tests: `tests/test_shell.py`, `tests/test_tool_wrappers.py`.
 | `use_shell` | bool | true | false = exec argv (no shell) |
 | `env_json` | str | "" | JSON object overlaid on the environment |
 
-Tier: heuristic (Tier 0..3 from the command text). Example:
-`shell_exec(command="df -h")`.
+Tier: heuristic from the command text: Tier 3 for an irreversible-operation pattern, Tier 2
+for a state-changing or privilege-escalation pattern, otherwise Tier 1. A command is never
+Tier 0, so `readonly` mode refuses it. Example: `shell_exec(command="df -h")`.
 
 ### `shell_script`
 Run a multi-line script fed on stdin. Params: `script`, `interpreter="bash"` (`bash` | `sh` |
-`python`), `strict=true`, `timeout=120`, `cwd`, `env_json`. With `strict` and a shell
+`python`), `strict=true`, `timeout=120` (clamped to `[1, RELAY_SHELL_MAX_TIMEOUT]`), `cwd`,
+`env_json`. With `strict` and a shell
 interpreter, `set -euo pipefail` (`set -eu` for `sh`, whose dash implementation lacks
 `pipefail`) is prepended. Tier: heuristic from the script text.
 
@@ -226,9 +232,11 @@ Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 
 ### `ssh_check`
 Probe connectivity. `hosts` is a comma/space list, or empty for the whole
-inventory. Returns `host: ok | UNREACHABLE` per host. `timeout` is the per-host connect-and-probe
-bound (default 5 s); the host list is capped at 100 per call, at most 8 probes run at once, and
-each probe's output is capped at 4 KiB (the probe only looks for `ok`). Tier 0 for the inventory
+inventory. Returns `host: ok` or `host: UNREACHABLE` (with the exception class when the
+connection failed) per host, in the order given. `timeout` is the per-host connect-and-probe
+bound (default 5 s, clamped to `[1, 60]`); the host list is capped at 100 per call, at most 8
+probes run at once, and each probe's output is capped at 4 KiB (the probe only looks for
+`ok`). Tier 0 for the inventory
 (an alias or the `hostname` of an entry); Tier 1 when any requested host is not in
 the inventory, because that dials a caller-chosen address with the relay's keys, so
 `readonly` mode refuses it (as it does `ssh_keyscan`).
@@ -240,15 +248,17 @@ Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 Run `command` in parallel across `hosts` (comma/space list, or empty for the whole
 inventory). Returns one JSON object with per-host `exit_code` and (truncated) `output`.
 `concurrency` bounds how many SSH connections run at once (clamped to `[1, 32]`, default 8);
-`timeout` (default 30 s) bounds each host's command, and a host that times out reports the
-same `outcome unknown` text as `ssh_exec`. A host whose command exits non-zero keeps the end of
-its output as well as the start; a host whose connection failed after the command was requested
-reports `[ERROR: OutcomeUnknownError: ...]` rather than `[UNREACHABLE: ...]`, because it may have
-run the command ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)). The host list is capped at 100 per call to bound
-the outbound burst. Tier classification reads `command` like a regular `ssh_exec`:
-`ssh_fanout rm -rf /` is still Tier 3, `ssh_fanout systemctl restart nginx` is Tier 2, and
-the deny list and `guarded`/`readonly` modes see the same probe text as a single-host call
-would.
+`timeout` (default 30 s, clamped to `[1, RELAY_SHELL_MAX_TIMEOUT]`) bounds each host's
+connect and command, and a host that times out reports the same `outcome unknown` text as
+`ssh_exec`. The whole object fits `RELAY_SHELL_MAX_OUTPUT`: each host's output is cut to an
+equal share of it. A host whose command exits non-zero keeps the end of its output as well as
+the start; a host whose connection failed after the command was requested reports
+`[ERROR: OutcomeUnknownError: ...]` rather than `[UNREACHABLE: ...]`, because it may have run
+the command ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)). The host list is
+capped at 100 per call to bound the outbound burst. Tier classification reads `command`
+like a regular `ssh_exec`: `ssh_fanout rm -rf /` is still Tier 3, `ssh_fanout systemctl
+restart nginx` is Tier 2, and the deny list and `guarded`/`readonly` modes see the same probe
+text as a single-host call would.
 
 When the call is risky (Tier 2/3, or a target dialled with `known_hosts=ignore`) the notices
 are in a `"notices"` array inside the JSON object, not in trailing `[NOTICE ...]` lines, so
@@ -285,7 +295,7 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 |------|--------|-------|
 | `session_send` | `session_id`, `data`, `enter=true` | `enter` appends `\n`. The audit record omits `data` (keeping its length) when the session is at a secret prompt such as `sudo`'s; see `RELAY_SHELL_AUDIT_SESSION_INPUT` |
 | `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]`; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
-| `session_resize` | `session_id`, `cols`, `rows` | resize the PTY |
+| `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
 | `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; closing a local PTY escalates SIGTERM, SIGHUP after 0.5 s, SIGKILL at 5 s (including whatever is left of its process group; ADR 0012); `signal_name` is a real signal name with or without the `SIG` prefix (`TERM`, `SIGKILL`, `usr1`); anything else returns `[ERROR: RelayError: unknown signal ...]` and touches nothing |
 | `session_list` | - | active sessions with size/age/idle/byte counters |
 
@@ -307,14 +317,17 @@ Version, transport, policy mode, `warnings` (the permissive settings in effect, 
 `runtime` (`uid`, `euid`, `user`, `is_root`, `sudo_binary`), effective `limits` (including
 `max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls`), `execution`
 (execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`,
-`refused_total`, `queue_wait_max_s`; ADR 0017), audit path / `session_input` mode / degraded flag / format /
-chain (the tamper-evident hash chain state, ADR 0007) / `chain_lock` (whether chained writers in
-other relay processes are serialized through `.<log name>.lock`, ADR 0019) / `intent` (write-ahead records),
-seccomp-notify state (`notify` enabled, `supported` + `reason`, the per-call
-`cap`, the `filter_version`; ADR 0006), the Tier-3 confirmation-broker state
-(`confirm.tier3` enabled, `confirm.ttl`, live `confirm.pending` token count;
-ADR 0009), SSH defaults (known-hosts mode and whether a weaker per-call mode is allowed, the
-active `ssh_config` path, connect/keepalive/idle timeouts), inventory size. Tier 0.
+`refused_total`, `queue_wait_max_s`; ADR 0017), `audit` (path,
+`session_input` mode, `degraded` flag, format, `chain` (the tamper-evident hash chain state,
+ADR 0007), `chain_lock` (whether chained writers in other relay processes are serialized
+through `.<log name>.lock`, ADR 0019), `intent` (write-ahead records)), `confirm` (the Tier-3
+confirmation broker: `tier3` enabled, `ttl`, live `pending` token count, `approval` mode
+(`client` or `signature`; empty when the broker is off) and the allowed `signers` (principal
+and key fingerprint); ADR 0009,
+ADR 0015), `seccomp` (`notify` enabled, `supported` + `reason`, the per-call `cap`, the
+`filter_version`; ADR 0006), `ssh` (known-hosts mode and whether a weaker per-call mode is
+allowed, inventory size, the active `ssh_config` path, connect/keepalive/idle timeouts).
+Tier 0.
 
 Tests: `tests/test_tool_wrappers.py`, `tests/test_stdio_e2e.py`.
 
@@ -333,7 +346,8 @@ Tests: `tests/test_audit_tail_tool.py`.
 
 ### `operation_confirm`
 Second step of the **opt-in Tier-3 confirmation flow** (ADR 0009; off unless
-`RELAY_SHELL_CONFIRM_TIER3=true`). Takes a single `token`. When the broker is
+`RELAY_SHELL_CONFIRM_TIER3=true`). Params: `token`, and `signature=""` (used only with
+signature approval, below). When the broker is
 enabled, an irreversible (Tier 3) call does not run on first request; it
 returns `[CONFIRM REQUIRED tier 3 (IRREVERSIBLE): … token="…" …]` and is audited with
 `action=confirm_plan` (no side effect). Pass that token to `operation_confirm`
@@ -366,13 +380,17 @@ operator signs it on their own machine with
 only a signature over that token's own challenge arm it; the reply names the approving
 principal, and the audit record adds `approver` and `signature_sha256`.
 
-Tests: `tests/test_broker.py`, `tests/test_tool_wrappers.py`, `tests/test_confirm_signature.py`.
+Tests: `tests/test_broker.py`, `tests/test_broker_client_binding.py`,
+`tests/test_confirm_signature.py`, `tests/test_confirm_content_binding.py`,
+`tests/test_tool_wrappers.py`.
 
 ## Resources
 
 Resources are read-only context the client can list and pull on its own initiative (the
 protocol-native counterpart to tools). Each read is audited as tier 0, although resource reads
-do not go through `Relay.run`, so the operator sees what context the model pulls in.
+do not go through `Relay.run`, so the operator sees what context the model pulls in. Because
+they bypass `Relay.run`, the policy mode and `RELAY_SHELL_POLICY_DENY` do not apply to them
+(`SECURITY.md`, "Scope and resource admission").
 
 | URI                                     | mime               | audit `tool`              | meaning                                                       |
 |-----------------------------------------|--------------------|---------------------------|---------------------------------------------------------------|
@@ -487,4 +505,8 @@ failing hosts inside it. `session_recv` returns a program's output verbatim: out
 happens to start with `[ERROR: ` is data, so only a failed `session_recv` call (an unknown
 session, say) is flagged. `isError` means the call did not do what was asked, **not** that
 it had no effect: a timeout or a contained error can follow partial changes, so verify
-state before retrying a mutation.
+state before retrying a mutation. On `/metrics` the same split holds: a timed-out or failed
+call counts as `outcome="error"`, a refused one as `denied`, and a non-zero exit as `ok`
+([ADR 0021](adr/0021-readiness-and-call-latency.md)).
+
+Tests: `tests/test_tool_error_flag.py`, `tests/test_failure_output.py`, `tests/test_errors.py`.

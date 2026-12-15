@@ -27,10 +27,11 @@ The scope is narrower than "any script". The classifier rates a call by what its
 running a script on its own (`bash ./deploy.sh`, `./deploy.sh`) is Tier 1, so the broker never
 gates it. Binding matters where a referenced file rides along with something irreversible.
 
-A comparison with a sibling MCP control plane found that it hashes the files an approved
-command refers to (interpreter scripts and paths in writable locations), puts the hashes
-into the payload the approval digest covers, lists the references it cannot hash so the
-approver sees them, and re-checks the hashes just before launch.
+Binding referenced content is a common pattern in MCP control planes that gate operations on
+approval: hash the files an approved command refers to (interpreter scripts and paths in
+writable locations), put the hashes into the payload the approval digest covers, list the
+references that cannot be hashed so the approver sees them, and re-check the hashes just
+before launch.
 
 ## Decision
 
@@ -63,17 +64,18 @@ approver sees them, and re-checks the hashes just before launch.
    unbound references with their reasons. The signed challenge (ADR 0015) gains a `files`
    field with the same content, added only when non-empty, so a call without file references
    signs the same line as before.
-4. **It is checked again before the call runs.** A confirmed call is re-bound after it
-   acquires its execution slot, just before `work()`. If a bound file changed, the call is
-   refused: `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; plan the
-   call again ...]`, audited `denied: true` with `action: "confirm_stale"`, flagged `isError`.
-   The consumed token stays consumed.
+4. **It is checked again before the call runs.** A confirmed call is re-bound just before
+   `work()`, after any wait for an execution slot (ADR 0017) and before the opt-in `intent`
+   record. If a bound file changed, the call is refused: `[DENIED tier 3 (IRREVERSIBLE):
+   <path> changed after the confirmation; plan the call again ...]`, audited `denied: true`
+   with `action: "confirm_stale"`, flagged `isError`. The consumed token stays consumed.
 5. **The audit trail records it.** `confirm_plan`, `confirm_execute` and `confirm_stale`
    records carry an additive `content` field (`bound`: path to SHA-256, `unbound`: reference
-   to reason) when the binding is not empty. No file content is logged, and the paths,
-   references and reasons pass through the same redaction as the audited arguments, in the
-   records and in the signed challenge alike: a secret-shaped file name is scrubbed there as
-   it is in `args`. The raw names stay in the operation key, which is only hashed.
+   to reason, and `parsed: false` when the command could not be fully parsed) when the
+   binding is not empty. No file content is logged, and the paths, references and reasons
+   pass through the same redaction as the audited arguments, in the records and in the signed
+   challenge alike: a secret-shaped file name is scrubbed there as it is in `args`. The raw
+   names stay in the operation key, which is only hashed.
 
 Nothing changes with the broker off (the default): no binding is computed and records are
 byte-identical. Classification, the deny list and the modes are unchanged.
@@ -103,19 +105,19 @@ Feedback: the plan text, the challenge, the audit records.
   the approval (→ L-1). H-3: the record of an approved call does not identify the files it
   ran (→ L-2).
 - **Unsafe control actions.**
-  - UCA-1: the runner consumes an armed token although a referenced file changed after the
-    plan (H-1).
-  - UCA-2: a confirmed call runs after waiting in the execution lane, during which a bound file
-    changed (H-1).
-  - UCA-3: the operator signs a challenge that does not show which files are, and which are
-    not, covered (H-2).
-  - UCA-4: the binding breaks a call or the event loop (a parse error, a huge file read
-    synchronously, a FIFO that blocks the read, a path that cannot be resolved, a file that
-    keeps growing while it is read).
-  - UCA-5: the binding writes a secret-shaped file name to the audit trail or the signed
-    challenge, where the same name is redacted from `args` (→ L-2).
-  - UCA-6: a `shell_script` interpreter written `BASH` or ` bash ` runs as bash but is not
-    bound, so an armed token runs changed content (H-1).
+  - UCA-1 (provided unsafely): the runner consumes an armed token although a referenced file
+    changed after the plan (H-1).
+  - UCA-2 (too late): a confirmed call runs after waiting in the execution lane, during which
+    a bound file changed (H-1).
+  - UCA-3 (provided unsafely): the operator signs a challenge that does not show which files
+    are, and which are not, covered (H-2).
+  - UCA-4 (provided unsafely): the binding breaks a call or the event loop (a parse error, a
+    huge file read synchronously, a FIFO that blocks the read, a path that cannot be
+    resolved, a file that keeps growing while it is read).
+  - UCA-5 (provided unsafely): the binding writes a secret-shaped file name to the audit
+    trail or the signed challenge, where the same name is redacted from `args` (→ L-2).
+  - UCA-6 (not provided): a `shell_script` interpreter written `BASH` or ` bash ` runs as
+    bash but is not bound, so an armed token runs changed content (H-1).
 - **Constraints.**
   - SC-1 (UCA-1): bound content is part of the operation hash. Verified by
     `tests/test_confirm_content_binding.py::test_a_file_changed_after_arming_needs_a_new_confirmation`.
