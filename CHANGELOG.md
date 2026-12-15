@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Release-trust evidence for v0.6.0: tag object, target commit and signer, the
+  first release run under the SC-2 job order, PyPI digest checks, package and SBOM
+  attestations, and a byte-identical local rebuild of both distributions
+  ([release trust](docs/release-trust.md)). A test checks that every versioned
+  verification update records the evidence its policy names.
+
 ## [0.6.0] - 2026-12-15
 
 A pre-1.0 minor release with behaviour changes (see Changed and Security): `guarded` refuses
