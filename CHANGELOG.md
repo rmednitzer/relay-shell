@@ -171,6 +171,31 @@ All notable changes to this project are documented here. The format follows
 - `audit_tail` over large records is no longer quadratic: 32 records of 1 MB took about
   26 s (AU-4). One call now reads at most the last 8 MiB of the log; when the requested
   records do not fit, it returns the newest whole records that do.
+- With `RELAY_SHELL_CONFIRM_APPROVAL=signature`, a crafted signature can no longer stall
+  the server (ADR 0015). `operation_confirm` verified every signature twice on the event
+  loop, trying each accepted encoding for each listed principal, and did the public-key
+  work with whatever key the signature carried before checking it against the allowed
+  signers; a key chosen to be slow held every other call for most of a second. A signature
+  whose key is not in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` is now refused before any
+  cryptography, an allowed key's signature is verified at most once per accepted encoding,
+  and `operation_confirm` verifies once, in a worker thread. A signature that carries an
+  SSH certificate is now refused even when the certificate's key is listed: sign with the
+  listed key itself.
+- With `RELAY_SHELL_CONFIRM_TIER3` on, one client can no longer fill the store of pending
+  confirmation tokens (ADR 0009). A client that armed 256 tokens left every later Tier-3
+  call, from any client, with a `[CONFIRM REQUIRED ...]` token that had already been
+  dropped, until the armed tokens expired. One client (one OAuth identity; without OAuth
+  all callers share one) now holds at most 64 pending tokens, and its further plans replace
+  its own oldest un-armed token. A token that cannot be kept is never handed out: the call
+  is refused with `[REFUSED tier 3 (IRREVERSIBLE): too many pending confirmations, all
+  already confirmed; ...]`, the `isError` flag, and an audit record with `denied: true` and
+  `action: "confirm_full"`.
+- A confirmed Tier-3 call refused because the execution queue was full, or cancelled
+  while it waited, now says that its confirmation was used (ADR 0017). The refusal text
+  ends `its Tier-3 confirmation was used; re-issue it later and confirm again` instead of
+  `retry later`, and the `queue_full` or `cancelled_queued` record adds
+  `confirm_consumed: true` and the call's file binding (`content`). Records and text of
+  calls that used no confirmation are unchanged.
 - With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
   "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
 - With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log

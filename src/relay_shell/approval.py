@@ -113,11 +113,10 @@ def token_fingerprint(token: str) -> str:
     return sha256_hex(token)[:12]
 
 
-def signature_namespace(signature: str) -> str | None:
-    """The namespace inside an armored SSHSIG, or ``None`` if it is malformed.
+def _sshsig_header(signature: str) -> tuple[bytes, bytes, str] | None:
+    """``(raw blob, public key blob, namespace)`` of an armored SSHSIG, else ``None``.
 
-    ``asyncssh.validate_sshsig`` checks a namespace only when the allowed-signers
-    entry restricts one, so the namespace is checked here as well.
+    Parsing only: no key is decoded and nothing is verified.
     """
     lines = [ln.strip() for ln in signature.strip().splitlines()]
     if (
@@ -133,20 +132,31 @@ def signature_namespace(signature: str) -> str | None:
     if blob[:6] != _SSHSIG_MAGIC or len(blob) < 10:
         return None
     pos = 10  # magic (6) + version (uint32)
-    for field in range(2):  # public key, then namespace
+    fields: list[bytes] = []
+    for _ in range(2):  # public key, then namespace
         if pos + 4 > len(blob):
             return None
         (length,) = struct.unpack(">I", blob[pos : pos + 4])
         pos += 4
         if pos + length > len(blob):
             return None
-        if field == 1:
-            try:
-                return blob[pos : pos + length].decode("utf-8")
-            except UnicodeDecodeError:
-                return None
+        fields.append(blob[pos : pos + length])
         pos += length
-    return None  # pragma: no cover - the loop always returns
+    try:
+        namespace = fields[1].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return blob, fields[0], namespace
+
+
+def signature_namespace(signature: str) -> str | None:
+    """The namespace inside an armored SSHSIG, or ``None`` if it is malformed.
+
+    ``asyncssh.validate_sshsig`` checks a namespace only when the allowed-signers
+    entry restricts one, so the namespace is checked here as well.
+    """
+    header = _sshsig_header(signature)
+    return header[2] if header is not None else None
 
 
 @dataclass(frozen=True)
@@ -184,6 +194,8 @@ class SignatureVerifier:
         text = file.read_text(encoding="utf-8")
         principals: list[str] = []
         signers: list[Signer] = []
+        # Public key blob -> (key, principals listed with it), for the pre-crypto check.
+        by_key: dict[bytes, tuple[asyncssh.SSHKey, list[str]]] = {}
         for number, raw in enumerate(text.splitlines(), start=1):
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -204,9 +216,12 @@ class SignatureVerifier:
                     "names (no wildcards or negation)"
                 )
             fingerprint = entry.key.get_fingerprint("sha256")
+            listed = by_key.setdefault(entry.key.public_data, (entry.key, []))[1]
             for name in names:
                 if name not in principals:
                     principals.append(name)
+                if name not in listed:
+                    listed.append(name)
                 signers.append(Signer(principal=name, fingerprint=fingerprint))
         if not principals:
             raise ValueError(f"confirm allowed signers {file}: no entries")
@@ -217,6 +232,11 @@ class SignatureVerifier:
         self.path = str(file)
         self._allowed = import_allowed_signers(text)
         self._principals = tuple(principals)
+        # Each allowed key with its principals, in the order `verify` used to try them.
+        self._by_key = {
+            blob: (key, tuple(p for p in self._principals if p in names))
+            for blob, (key, names) in by_key.items()
+        }
         self.signers = tuple(signers)
 
     def describe(self) -> list[dict[str, str]]:
@@ -229,20 +249,38 @@ class SignatureVerifier:
         The signed file may or may not end in a newline (LF or CRLF) depending
         on how it was saved; all three encodings of the same server-issued line
         are accepted, nothing else.
+
+        The public key carried in the signature must be an allowed key before
+        any cryptography runs: a signature made with any other key (one chosen
+        to be slow to verify, or a certificate, whose decoding verifies its CA
+        signature) is refused after parsing alone. The signature is then
+        verified at most once per accepted encoding, for the first principal
+        listed with that key whose entry admits the namespace and the current
+        time (the principal the earlier try-every-principal loop returned).
         """
         if not signature or len(signature) > MAX_SIGNATURE_CHARS:
             return None
-        if signature_namespace(signature) != NAMESPACE:
+        header = _sshsig_header(signature)
+        if header is None:
             return None
-        sig = signature.strip().encode("ascii", "replace") + b"\n"
+        blob, key_blob, namespace = header
+        if namespace != NAMESPACE:
+            return None
+        known = self._by_key.get(key_blob)
+        if known is None:
+            return None
+        key, names = known
+        # Option checks only (namespaces=, valid-after/before): no cryptography.
+        principal = next((p for p in names if self._allowed.validate(key, p, NAMESPACE)), None)
+        if principal is None:
+            return None
+        # The raw blob, so asyncssh verifies exactly the bytes checked above.
         for data in (challenge, challenge + "\n", challenge + "\r\n"):
-            payload = data.encode("utf-8")
-            for principal in self._principals:
-                try:
-                    if asyncssh.validate_sshsig(payload, sig, principal, self._allowed):
-                        return principal
-                except Exception:  # noqa: BLE001 - caller-supplied bytes must never raise
-                    return None
+            try:
+                if asyncssh.validate_sshsig(data.encode("utf-8"), blob, principal, self._allowed):
+                    return principal
+            except Exception:  # noqa: BLE001 - caller-supplied bytes must never raise
+                return None
         return None
 
 

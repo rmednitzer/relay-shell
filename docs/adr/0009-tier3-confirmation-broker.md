@@ -10,6 +10,8 @@
 - See also ADR 0016 (a `[CONFIRM REQUIRED ...]` result sets the MCP `isError` flag) and
   ADR 0017 (`operation_confirm` is outside the execution lane, and a confirmed call waits
   for a slot only after this gate).
+- 2026-12-15 follow-up (below): one client holds at most 64 pending tokens, and a token
+  that cannot be kept is refused (`confirm_full`) instead of handed out evicted.
 
 ## Context
 
@@ -92,8 +94,10 @@ uniformly.
   lock-guarded, size-bounded, TTL-swept store. A restart drops all pending
   tokens (fail-safe: a dropped token simply re-plans), so nothing persists and
   there is no cross-restart replay. The lock guards against a second writer
-  (e.g. the ADR 0006 supervisor thread), as in the audit logger; today every
-  caller runs on the event loop.
+  (e.g. the ADR 0006 supervisor thread), as in the audit logger; every caller
+  runs on the event loop except ADR 0015 signature verification, which runs in a
+  worker thread. The store holds at most 256 tokens and one client at most 64 of
+  them (2026-12-15 follow-up below).
 
 - **A tool, not a CLI verb (contrast ADR 0007).** Audit verification is an
   operator/forensic action kept *off* the tool surface; the confirm step is part
@@ -252,3 +256,37 @@ opt-in mode in which only an SSH signature over the server-issued challenge line
 made with an allowed operator key, arms a token. The binding, TTL, single use and
 client binding above are unchanged; the default (`client`) keeps this ADR's
 behaviour and record shape.
+
+### 2026-12-15 follow-up: one client cannot fill the store
+
+Review found that the store bound (256 tokens, un-armed ones evicted first, soonest to
+expire first) let one client hold every slot: a client that planned and armed 256
+tokens left every later plan, from any client, evicted the moment it was minted, while
+the plan still answered `[CONFIRM REQUIRED ...]` with that dead token and was audited
+`confirm_plan`. That lasted until the armed tokens expired (up to the TTL).
+
+- H-6 A client cannot confirm an operation because another client holds the whole
+  store. UCA-9 (provided unsafely) `plan` hands out a token it has already evicted.
+- SC-6 One client (one verified identity; unauthenticated callers share the empty one)
+  holds at most 64 live tokens. Its plan past that replaces its own oldest un-armed
+  token; another client's tokens are not touched for it. The store-wide rule is
+  unchanged: un-armed tokens are evicted before armed ones, across clients.
+- SC-7 A token that cannot be kept (the client's share, or the whole store, is all
+  armed) is never handed out: the call is refused with `[REFUSED tier 3
+  (IRREVERSIBLE): too many pending confirmations, all already confirmed; ...]`, the
+  `isError` flag, an audit record with `denied: true` and `action: "confirm_full"`,
+  and `outcome="denied"`. Nothing ran and nothing was stored. Completing the armed
+  calls, or letting them expire, frees the share.
+- CS-8 (UCA-9) A misbehaving or compromised OAuth client plans and arms tokens in a
+  loop to lock the other clients out of Tier-3 work. With SC-6 it locks out only
+  itself; SC-7 tells it why.
+- Tests: `tests/test_confirm_bounds.py::test_one_client_cannot_fill_the_store`,
+  `test_a_client_flood_evicts_its_own_oldest_unarmed_first`,
+  `test_plan_refused_when_the_clients_share_is_all_armed`,
+  `test_plan_refused_when_the_store_is_all_armed`,
+  `test_unarmed_tokens_are_still_evicted_across_clients_before_armed_ones` and
+  `test_server_refuses_a_plan_it_cannot_keep`.
+- Limits: four clients that each arm 64 tokens still fill the store; a fifth is
+  refused (not handed a dead token) until those calls complete or expire. An
+  unauthenticated deployment has one identity, so its share is 64 tokens (from 256),
+  still far above interactive use.

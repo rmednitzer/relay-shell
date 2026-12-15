@@ -47,7 +47,7 @@ from .approval import SignatureVerifier, build_challenge, default_server_name
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
 from .binding import ContentBinding, bind_content, read_scripts
-from .broker import ConfirmationBroker
+from .broker import ConfirmationBroker, TooManyPending
 from .config import Settings, get_settings
 from .errors import OutcomeUnknownError, RelayError, fmt_exc
 from .inventory import Inventory
@@ -584,11 +584,20 @@ def _policy_text_ssh_keyscan(hosts: str) -> str:
 _CANCELLED_QUEUED = "[CANCELLED - not started: queued for an execution slot]"
 
 
-def _queue_full_text(max_queued: int) -> str:
-    """Result of a call refused because the execution lane's queue is full (ADR 0017)."""
+def _queue_full_text(max_queued: int, *, confirm_consumed: bool = False) -> str:
+    """Result of a call refused because the execution lane's queue is full (ADR 0017).
+
+    A confirmed Tier-3 call has already used its single-use token, so a plain retry
+    would only be challenged again: the text says to confirm again instead.
+    """
+    retry = (
+        "its Tier-3 confirmation was used; re-issue it later and confirm again"
+        if confirm_consumed
+        else "retry later"
+    )
     return (
         f"[REFUSED - not started: every execution slot is busy and {max_queued} calls "
-        "already wait (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]"
+        f"already wait (RELAY_SHELL_MAX_QUEUED_CALLS); {retry}]"
     )
 
 
@@ -819,7 +828,38 @@ class Relay:
                         files=binding.audit_view(),
                     )
 
-                challenge = self.broker.plan(tool, op_key, client_id, describe=_describe)
+                try:
+                    challenge = self.broker.plan(tool, op_key, client_id, describe=_describe)
+                except TooManyPending:
+                    # Every token this client (or the whole store) holds is armed, so a
+                    # new one would be evicted at once: refuse instead of handing out a
+                    # token that cannot be confirmed. Nothing ran and nothing was stored.
+                    body = (
+                        f"[REFUSED tier {int(decision.tier)} ({decision.tier.name}): too many "
+                        "pending confirmations, all already confirmed; complete those calls "
+                        f"or wait up to {ttl}s for them to expire, then re-issue this call]"
+                    )
+                    self.audit.record(
+                        tool=tool,
+                        args=red,
+                        output=body,
+                        exit_code=None,
+                        tier=int(decision.tier),
+                        request_id=request_id,
+                        client_id=client_id,
+                        denied=True,
+                        action="confirm_full",
+                        content=binding.audit_view(),
+                    )
+                    self.metrics.inc_tool_call(
+                        duration=time.monotonic() - started,
+                        tool=tool,
+                        tier=int(decision.tier),
+                        mode=mode,
+                        outcome="denied",
+                    )
+                    mark_failed()
+                    return body
                 if challenge.text:
                     body = (
                         f"[CONFIRM REQUIRED tier {int(decision.tier)} "
@@ -872,8 +912,9 @@ class Relay:
                 waited = await lane.acquire(on_wait=self.metrics.inc_execution_queued)
             except LaneFull:
                 # Nothing ran. A confirmation token consumed above stays consumed
-                # (fails closed), as for a call cancelled while it waited.
-                body = _queue_full_text(lane.max_queued)
+                # (fails closed), as for a call cancelled while it waited: the record
+                # says so and the text asks for a new confirmation, not a plain retry.
+                body = _queue_full_text(lane.max_queued, confirm_consumed=bool(confirm_action))
                 self.audit.record(
                     tool=tool,
                     args=red,
@@ -883,6 +924,8 @@ class Relay:
                     request_id=request_id,
                     client_id=client_id,
                     action="queue_full",
+                    content=binding.audit_view() if confirm_action else None,
+                    confirm_consumed=bool(confirm_action),
                 )
                 self.metrics.inc_tool_call(
                     duration=time.monotonic() - started,
@@ -905,6 +948,8 @@ class Relay:
                     request_id=request_id,
                     client_id=client_id,
                     action="cancelled_queued",
+                    content=binding.audit_view() if confirm_action else None,
+                    confirm_consumed=bool(confirm_action),
                 )
                 self.metrics.inc_tool_call(
                     duration=time.monotonic() - started,
@@ -2254,9 +2299,12 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         _, arming_client = _ctx_ids(ctx)
         signed = app.broker is not None and app.broker.requires_signature
         # Verify before the runner so the audit record names the approving principal.
-        # Read-only (nothing is armed here); _work re-verifies and arms.
+        # Read-only (nothing is armed here). Verification is CPU work on caller-supplied
+        # bytes, so it runs in a worker thread, never on the event loop (ADR 0015).
+        # _work arms only what this check verified: the broker re-checks under its
+        # lock that the token is still live and the client's, without verifying again.
         signer = (
-            app.broker.check_signature(token, arming_client, signature)
+            await asyncio.to_thread(app.broker.check_signature, token, arming_client, signature)
             if signed and app.broker is not None
             else None
         )
@@ -2275,7 +2323,12 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                         "operator can create it]",
                         None,
                     )
-                principal = app.broker.arm_signed(token, arming_client, signature)
+                # A signature that did not verify above is not verified again.
+                principal = (
+                    app.broker.arm_signed(token, arming_client, signature)
+                    if signer is not None
+                    else None
+                )
                 if principal is not None:
                     return (
                         f"[armed by {principal}: re-issue the exact Tier-3 call now to execute it]",
