@@ -24,3 +24,19 @@ def test_release_entry_points_match_package_version() -> None:
     assert release.group(1) == release.group(2) == version
     changelog = (ROOT / "CHANGELOG.md").read_text()
     assert f"## [{version}] - {release.group(3)}" in changelog
+
+
+def test_versioned_trust_updates_record_the_policy_evidence() -> None:
+    """Each release entry on the trust page records what its Policy section requires."""
+    text = (ROOT / "docs/release-trust.md").read_text()
+    sections = re.split(r"^## ", text, flags=re.MULTILINE)
+    heading = r"Verification update: \d{4}-\d{2}-\d{2} — v\d+\.\d+\.\d+\n"
+    versioned = [s for s in sections if re.match(heading, s)]
+    assert versioned, "no versioned verification update"
+    for section in versioned:
+        title = section.splitlines()[0]
+        object_ids = set(re.findall(r"`([0-9a-f]{40})`", section))
+        assert len(object_ids) >= 2, f"{title}: tag object and commit"
+        assert re.search(r"SHA256:[A-Za-z0-9+/]{43}", section), f"{title}: signer fingerprint"
+        assert re.search(r"`[0-9a-f]{64}`", section), f"{title}: artifact digest"
+        assert "attestation" in section, f"{title}: attestation check"

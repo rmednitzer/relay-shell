@@ -90,6 +90,48 @@ workflow, and the exact release commit. The wheel
 These checks establish the recorded source/artifact provenance; they do not
 claim a separate reproducible rebuild or exhaustive runtime assurance.
 
+## Verification update: 2026-12-15 — v0.6.0
+
+The annotated tag `v0.6.0` has object ID
+`d4239ba528fe5ed153d06fb871297627255d89af` and targets release commit
+`7fac628a74d4c2d91710ab4e3269c4e399a57e83`, merged through
+[PR #321](https://github.com/rmednitzer/relay-shell/pull/321).
+Verification against the independently fetched main-branch allowlist accepted
+signer `SHA256:toiPb4c4HuVxGNLbPkfHOnRDO5k7ZvzownZfvmVQ7Lk`;
+GitHub also reported `verified: true`, reason `valid`.
+The release commit was verified as an ancestor of protected main.
+Tag creation used the owner's configured exception to restricted creation;
+no trust anchors or repository rules were changed.
+
+v0.6.0 is the first release published under the SC-2 job order
+([runbook §6.6](runbook.md#66-cut-a-release-pypi-via-oidc-trusted-publishing)).
+One [release workflow run](https://github.com/rmednitzer/relay-shell/actions/runs/49564828815)
+verified the tag, ran the full test suite before building the wheel and source
+distribution, attested the build and generated and attested the SBOM through the
+reusable `sbom.yml`; there is no separate SBOM run. The configured `pypi`
+environment approval preceded OIDC publication. The publish job finished at
+15:29:22 UTC and the immutable GitHub release, with both SBOM files attached in
+its creation request, was published at 15:29:30 UTC.
+
+The downloaded wheel and source distribution matched PyPI's SHA-256 digests.
+Both package attestations were verified against `release.yml`, and both JSON/XML
+SBOM attestations against `sbom.yml`, each for this repository, the exact release
+commit and `refs/tags/v0.6.0`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `relay_shell-0.6.0-py3-none-any.whl` | `4f404bf29a2e62530e088793dd91cb1a59fe283e41e4f5e2238516e2c56b7f3d` |
+| `relay_shell-0.6.0.tar.gz` | `f72cebc90b24a6024509c2832bbd410bbbd929170604b93aea0b77b7796b7819` |
+| `relay-shell-v0.6.0.cdx.json` | `8027b1948f831fe0044687bc74a70c954d9c5d424df059c0e64870e80a29126b` |
+| `relay-shell-v0.6.0.cdx.xml` | `559a16caf692ef4e9f2dfc0975a69e031dcf5eafb0381cf01fec2021819893b9` |
+
+Before tagging, the non-publishing release rehearsal (`scripts/rehearse_release.py`)
+ran outside CI on the PR #321 head `98492cb08648a9c86af5253d304950159593b32e`,
+whose tree is identical to the release commit's. Its wheel and source distribution
+have the same SHA-256 digests as the published files above. That is one rebuild in
+one other environment with the same locked tooling, not a general reproducibility
+claim. SBOM files contain generation-specific fields and were not compared.
+
 ## Policy
 
 - Do not add historical signing keys to the production release allowlist.
