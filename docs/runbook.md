@@ -993,7 +993,8 @@ Closed:
 Evidence: the PR descriptions of #189-#197 (no `audit/` pack was archived for this
 pass; H = high, M = medium, L = low). Every finding was reproduced by running code
 before it was fixed; each fix landed with paired tests that fail against the old
-code. The 2026-10-14 pass is recorded in `BACKLOG.md` and `audit/2026-10-14-engagement.md`.
+code. The 2026-10-14 pass is recorded in `BACKLOG.md` and `audit/2026-10-14-engagement.md`;
+the 2026-12-15 pre-release pass for 0.6.0 in `BACKLOG.md` and `audit/2026-12-15-engagement.md`.
 
 | ID | Finding | Status |
 |----|---------|--------|
