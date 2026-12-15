@@ -7,7 +7,8 @@
 
 The run-to-completion tools (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`,
 `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) each buffer up to
-`RELAY_SHELL_MAX_OUTPUT_HARD` bytes (1 MiB by default) and hold a child process or an SSH
+`RELAY_SHELL_MAX_OUTPUT_HARD` bytes (1 MiB by default; 1.25 times that since ADR 0018 keeps a
+bounded tail for failed commands) and hold a child process or an SSH
 channel while they run. PERF-4 bounded each call's buffer; CONN-1 bounded the SSH
 connection cache; sessions and forwards have their own caps. Nothing bounded how many
 run-to-completion calls ran at once, so a burst of parallel calls (a client fanning out,

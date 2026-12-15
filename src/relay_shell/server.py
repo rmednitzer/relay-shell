@@ -5,8 +5,10 @@ Every tool runs through one path:
 1. resolve request/client id from the MCP context (best-effort);
 2. classify + admit via the policy layer (deny list first, always);
 3. execute the work, never letting an exception reach the transport;
-4. truncate to the output budget, prefix ``[exit N]`` when meaningful;
-5. append one audit record (hash of the output, never the body).
+4. truncate to the output budget (a failed call keeps its end too, ADR 0018),
+   prefix ``[exit N]`` when meaningful;
+5. append one audit record (hash of the output, never the body);
+6. flag a refused or failed call ``isError`` on the protocol result (ADR 0016).
 
 This mirrors a production gateway: a tool can fail, time out, or be denied,
 but it always returns a single bounded, audited string.
@@ -40,7 +42,7 @@ from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
 from .broker import ConfirmationBroker
 from .config import Settings, get_settings
-from .errors import RelayError, fmt_exc
+from .errors import OutcomeUnknownError, RelayError, fmt_exc
 from .inventory import Inventory
 from .lanes import EXECUTION_LANE_TOOLS, ExecutionLane, LaneFull
 from .metrics import (
@@ -63,7 +65,7 @@ from .redaction import redact_args
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import SshPool
-from .util import clamp, sha256_hex, truncate
+from .util import clamp, sha256_hex, truncate, truncate_keep_tail
 
 __all__ = ["Relay", "build_server"]
 
@@ -816,9 +818,15 @@ class Relay:
         # the untruncated body, whose prefix is the contract; a verbatim result (a
         # session's output) is the program's text, never read as the relay's.
         tool_text = exit_code is None and tool not in _VERBATIM_RESULT_TOOLS
-        if errored or (tool_text and body.startswith(FAILED_PREFIXES)):
+        failed_call = errored or (tool_text and body.startswith(FAILED_PREFIXES))
+        if failed_call:
             mark_failed()
-        body = truncate(body, self.clamp_output(max_output))
+        # A failed call or a non-zero exit keeps the end of its output as well as the
+        # start: that is usually where the cause is (ADR 0018). A non-zero exit is the
+        # command's result, so it keeps its tail without being flagged isError.
+        keep_tail = failed_call or exit_code not in (None, 0)
+        trim = truncate_keep_tail if keep_tail else truncate
+        body = trim(body, self.clamp_output(max_output))
         final = f"[exit {exit_code}]\n{body}" if exit_code is not None else body
         self.audit.record(
             tool=tool,
@@ -1672,10 +1680,11 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             command_budget = min(2048, agg_budget // 4)
             command_echo = truncate(command, command_budget)
             # Per-record reserve: record framing `{"host":"X","exit_code":N,
-            # "output":"..."}` is ~50 bytes, the `truncate` marker `\n\n[TRUNCATED -
-            # X bytes total, Y shown]` ~50 more, plus ~100 for JSON escape
-            # expansion (quotes, newlines).
-            per_record_overhead = 200
+            # "output":"..."}` is ~50 bytes, the truncation marker ~80 more (a failed
+            # host's `\n\n[TRUNCATED - X bytes total, H head + T tail shown]\n\n`,
+            # ADR 0018, escaped), plus ~100 for JSON escape expansion (quotes,
+            # newlines).
+            per_record_overhead = 230
             # Top-level envelope: command echo, integer fields, array brackets, slack.
             envelope_overhead = 1024 + len(command_echo) + len(names) * per_record_overhead
             remaining = max(agg_budget - envelope_overhead, 0)
@@ -1693,10 +1702,21 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                             connect_kwargs=ck,
                             max_output_bytes=per_host_budget,
                         )
+                        # A host whose command failed keeps the end of its output
+                        # (ADR 0018); the executor kept a bounded tail for it.
+                        trim = truncate if code == 0 else truncate_keep_tail
                         return {
                             "host": name,
                             "exit_code": code,
-                            "output": truncate(out, per_host_budget),
+                            "output": trim(out, per_host_budget),
+                        }
+                    except OutcomeUnknownError as exc:
+                        # The connection failed after the command was sent: the host
+                        # was reached and may have run it, so it is not UNREACHABLE.
+                        return {
+                            "host": name,
+                            "exit_code": None,
+                            "output": truncate(fmt_exc(exc), per_host_budget),
                         }
                     except Exception as exc:  # noqa: BLE001
                         # codex P2 on #31: bound the exception message too, or long
@@ -2378,9 +2398,16 @@ What a result can look like
                                           thereby safe.
 - [TIMEOUT after Ns]                      exceeded the clamped timeout. For SSH
                                           the text adds "outcome unknown": verify
-                                          the remote state before retrying.
+                                          the remote state before retrying. What
+                                          the command printed follows.
+- [ERROR: OutcomeUnknownError: ...]       the SSH connection failed after the
+                                          command was requested: it may have run.
+                                          Verify the remote state before retrying.
 - [ERROR: ExcType: message]               any other failure, contained.
-- [TRUNCATED - N bytes total, M shown]    output exceeded the budget.
+- [TRUNCATED - N bytes total, M shown]    output exceeded the budget. A failed
+                                          call or non-zero exit shows the start
+                                          and the end instead ("H head + T tail
+                                          shown"); the cause is usually last.
 
 A DENIED, CONFIRM REQUIRED, REFUSED, TIMEOUT or ERROR result is also flagged isError.
 session_recv output is the program's own text and is never read as one.

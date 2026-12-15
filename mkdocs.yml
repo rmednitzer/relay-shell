@@ -105,3 +105,4 @@ nav:
       - 0015 · Signed operator approval: adr/0015-signed-operator-approval.md
       - 0016 · Protocol error flag: adr/0016-protocol-error-flag.md
       - 0017 · Bounded execution lane: adr/0017-bounded-execution-lane.md
+      - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md

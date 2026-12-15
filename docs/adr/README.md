@@ -37,6 +37,7 @@ top. Status values:
 | [0014](0014-seccomp-launch-and-install-recovery.md) | Fresh-process syscall auditing and installer recovery qualification | Accepted | 2026-10-20 | No threaded-parent Python preexec callback; async monitor cleanup; filter v3; actual disposable installer interruption and full service-state restoration. |
 | [0016](0016-protocol-error-flag.md) | Failed calls carry the MCP `isError` flag | Accepted | 2026-12-14 | A refused, confirmation-pending, failed or timed-out call sets `isError: true` on its result; the text, structured content, audit record and metrics are unchanged. A completed call never does, whatever its exit status. The flag does not mean "no effect" (STPA trace in the ADR). |
 | [0017](0017-bounded-execution-lane.md) | Bounded execution lane, with control tools that never wait | Accepted | 2026-12-14 | At most `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32) run-to-completion calls run at once; more wait in FIFO order after every policy and confirmation gate, up to `RELAY_SHELL_MAX_QUEUED_CALLS` (64) waiters, past which a call is refused `queue_full` without running. Session, listing, diagnostic and confirmation tools are outside the lane, so the operator can always inspect and stop work. A call cancelled while waiting is audited `cancelled_queued` (never started). Carries the STPA trace. |
+| [0018](0018-failure-output-and-unknown-outcomes.md) | Failed calls keep the end of their output; lost SSH outcomes are named | Accepted | 2026-12-14 | A failed call or non-zero exit keeps a bounded tail of its output (head + tail marker), a timeout returns what was printed, the executors keep a rolling tail while capturing, and an SSH connection lost after the command was requested is reported as `OutcomeUnknownError` instead of a plain error or `UNREACHABLE`. Success output is unchanged. |
 
 ## When to write an ADR
 
@@ -54,7 +55,7 @@ recipes per case.
 
 ## How to write one
 
-1. Number sequentially. Next free number is **0018**.
+1. Number sequentially. Next free number is **0019**.
 2. Filename pattern: `NNNN-short-slug.md`.
 3. Required header:
 

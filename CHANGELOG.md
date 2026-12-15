@@ -30,6 +30,19 @@ All notable changes to this project are documented here. The format follows
   `execution`; `/metrics` adds `relay_shell_execution_in_flight`,
   `relay_shell_execution_queued` and `relay_shell_execution_queued_total` (counted as a call
   joins the queue).
+- A failed call or a command that exits non-zero keeps the end of its output as well as
+  the start (ADR 0018): the truncation marker becomes `[TRUNCATED - N bytes total, H head +
+  T tail shown]`, three quarters head and one quarter tail. Successful output is unchanged.
+  The executors keep a rolling tail per stream while capturing, so output past
+  `RELAY_SHELL_MAX_OUTPUT_HARD` no longer loses its end on failure (a `[... K bytes not kept
+  ...]` line marks the gap); peak capture memory per call is 1.25 times that cap.
+  `ssh_fanout` applies the same rule per host.
+- A timeout returns the output printed before the deadline after its `[TIMEOUT after Ns]`
+  line (and the SSH `outcome unknown` text), instead of dropping it.
+- An SSH connection that fails after the command was requested is reported as
+  `[ERROR: OutcomeUnknownError: ...]` with the same `outcome unknown` guidance as an SSH
+  timeout, and `ssh_fanout` no longer labels that host `UNREACHABLE`. A refused channel
+  (`ChannelOpenError`: the command did not start) stays an ordinary error.
 
 ### Added
 

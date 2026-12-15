@@ -18,7 +18,7 @@ MCP client (Claude / Inspector / SDK)
         |        ── redaction ───> audit args
         |        ── lane ────────> wait for an execution slot (run-to-completion tools only)
         |        ── work() ──────> the actual operation
-        |        ── truncate ────> output budget
+        |        ── truncate ────> output budget (a failed call keeps its tail)
         |        ── audit.record > one JSONL line (hash of output, never body)
         v        ── outcome ─────> isError on a refused/failed/timed-out result
    +-----------------------------+-----------------------------+
@@ -73,7 +73,11 @@ Every tool body is identical in shape (`Relay.run`):
    written before the work starts, so a relay crash mid-command still leaves a trace
    (`deployment.md` §6a).
 4. **Bound** - the body is truncated to the effective output budget (byte
-   safe). An `[exit N]` prefix is added when an exit code is meaningful.
+   safe). A successful call keeps the start of its output. A call marked failed in
+   step 7, or a command that exited non-zero, keeps the start and the end with one
+   marker between them, since the cause of a failure is usually last
+   ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)). An `[exit N]` prefix is
+   added when an exit code is meaningful.
 5. **Audit** - one JSON line: timestamp, tool, tier, denied flag, redacted and
    length-bounded args, SHA-256 of the final output, output byte length, exit
    code, plus `request_id`, `client_id` and an `action` marker (`intent`, `confirm_plan`,
@@ -125,7 +129,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | Module | Responsibility |
 |--------|----------------|
 | `config` | Typed `RELAY_SHELL_*` settings; invalid values fail fast at startup. |
-| `util` | Time, hashing, byte-safe truncation, id generation. |
+| `util` | Time, hashing, byte-safe truncation (head-only, or head and tail for a failed call), the bounded output capture the executors share, id generation. |
 | `patterns` | Version-pinned compiled regex tables for redaction and tier classification. |
 | `redaction` | Scrub secrets from audited arguments (consumes `patterns`). |
 | `audit` | Rotation-safe append-only JSONL; hash, never body. Optional tamper-evident per-record hash chain + `verify_chain` (ADR 0007). |
@@ -166,7 +170,7 @@ The main `Relay.run` steps above correspond to specific call sites in
 | 2 Classify + admit | the `max_input` length check, then `self.policy.check(tool, policy_text, min_tier)` from `policy.Policy.check`. |
 | 2b Queue | `await lane.acquire()` (from `lanes.ExecutionLane`) when `tool in EXECUTION_LANE_TOOLS`; `lane.release()` in the `finally` around step 3. |
 | 3 Execute | `await work()` - the per-tool coroutine captured by the wrapper. |
-| 4 Bound | `truncate(body, self.clamp_output(max_output))` from `util.truncate`. |
+| 4 Bound | `truncate` or, for a failed call or non-zero exit, `truncate_keep_tail` (both from `util`), to `self.clamp_output(max_output)`. |
 | 5 Audit | `self.audit.record(...)` from `audit.AuditLogger.record`. |
 | 7 Flag | `mark_failed()` (from `outcome`) at each refusal, confirmation request and failure in `Relay.run`; `RelayMCPServer.call_tool` copies the result with `is_error=True`. |
 

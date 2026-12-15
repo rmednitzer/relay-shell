@@ -18,6 +18,7 @@ import sys
 
 from . import seccomp
 from .errors import fmt_exc
+from .util import CaptureBudget, StreamCapture
 
 __all__ = ["build_env", "run_command", "run_script", "spawn_argv"]
 
@@ -76,29 +77,19 @@ async def _feed_stdin(proc: asyncio.subprocess.Process, data: bytes | None) -> N
             stdin.close()
 
 
-async def _drain_capped(
-    stream: asyncio.StreamReader, parts: list[bytes], kept: list[int], cap: int | None
-) -> int:
-    """Read ``stream`` to EOF, keeping at most ``cap`` bytes across all streams
-    sharing ``kept`` and discarding the rest. Returns the true bytes seen.
+async def _drain_capped(stream: asyncio.StreamReader, capture: StreamCapture) -> int:
+    """Read ``stream`` to EOF into ``capture`` and return the true bytes seen.
 
+    ``capture`` keeps a head within the budget it shares with the other stream
+    and a bounded rolling tail (:class:`relay_shell.util.CaptureBudget`).
     Draining to EOF rather than stopping at the cap lets the child run to
     completion, so its exit code and the true output length survive while relay
-    memory stays bounded (as in ``SshPool.run``). ``cap is None`` keeps everything."""
-    seen = 0
+    memory stays bounded (as in ``SshPool.run``)."""
     while True:
         chunk = await stream.read(65536)
         if not chunk:
-            return seen
-        seen += len(chunk)
-        if cap is None:
-            parts.append(chunk)
-        else:
-            budget = cap - kept[0]
-            if budget > 0:
-                piece = chunk[:budget]
-                parts.append(piece)
-                kept[0] += len(piece)
+            return capture.seen
+        capture.feed(chunk)
 
 
 async def _drive(
@@ -112,19 +103,24 @@ async def _drive(
     # instead of accumulating everything via ``communicate()``. A high-volume
     # producer (`cat /dev/zero`, a runaway build log) could otherwise grow the
     # long-lived relay process without limit: a memory DoS reachable by a Tier-1
-    # command that even ``guarded`` mode permits. The returned bytes are unchanged
-    # (the server truncates to ``clamp_output(max_output) <= output_cap`` anyway).
+    # command that even ``guarded`` mode permits. A successful call returns the
+    # kept head unchanged (the server truncates to ``clamp_output(max_output) <=
+    # output_cap`` anyway); a failed one also gets the kept tail (ADR 0018).
     # ``output_cap is None`` keeps the unbounded path.
-    cap = output_cap if (output_cap is not None and output_cap > 0) else None
-    out_parts: list[bytes] = []
-    err_parts: list[bytes] = []
-    # One budget shared by stdout and stderr (as in SshPool.run).
-    kept = [0]
+    budget = CaptureBudget(output_cap)
+    out = budget.stream()
+    err = budget.stream()
+
+    def _text(*, keep_tail: bool) -> str:
+        text = out.text(keep_tail=keep_tail)
+        if not merge_stderr:
+            text += err.text(keep_tail=keep_tail)
+        return text
 
     async def _collect() -> int:
-        readers = [_drain_capped(proc.stdout, out_parts, kept, cap)]  # type: ignore[arg-type]
+        readers = [_drain_capped(proc.stdout, out)]  # type: ignore[arg-type]
         if not merge_stderr and proc.stderr is not None:
-            readers.append(_drain_capped(proc.stderr, err_parts, kept, cap))
+            readers.append(_drain_capped(proc.stderr, err))
         # One gather so a wait_for timeout cancels the stdin writer too.
         results = await asyncio.gather(_feed_stdin(proc, stdin_data), *readers)
         await proc.wait()
@@ -136,17 +132,18 @@ async def _drive(
         _kill_tree(proc)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), 3)
-        return (f"[TIMEOUT after {timeout}s]", None)
+        # What the command printed before the deadline shows where it stalled
+        # (ADR 0018); the marker stays first, it is the documented prefix.
+        partial = _text(keep_tail=True)
+        return (f"[TIMEOUT after {timeout}s]" + (f"\n{partial}" if partial else ""), None)
     except asyncio.CancelledError:
         # Caller went away (client disconnect / MCP cancel): kill the process
         # group rather than leave the command unsupervised, then propagate so
         # the runner can audit the cancellation.
         _kill_tree(proc)
         raise
-    text = b"".join(out_parts).decode("utf-8", "replace")
-    if not merge_stderr and err_parts:
-        text += b"".join(err_parts).decode("utf-8", "replace")
-    return (text, proc.returncode)
+    # A failed command keeps the end of its output, where the cause usually is.
+    return (_text(keep_tail=proc.returncode != 0), proc.returncode)
 
 
 async def run_command(

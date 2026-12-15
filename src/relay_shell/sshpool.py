@@ -20,9 +20,9 @@ from typing import Any
 
 import asyncssh
 
-from .errors import ForwardError, RelayError, SessionError
+from .errors import ForwardError, OutcomeUnknownError, RelayError, SessionError
 from .inventory import HostSpec, Inventory
-from .util import gen_id, truncate
+from .util import CaptureBudget, StreamCapture, gen_id, truncate
 
 __all__ = ["ForwardHandle", "SshPool", "SshProcessTransport"]
 
@@ -41,7 +41,7 @@ _MAX_PENDING_WRITE = 1 << 20
 # have finished, be finishing, or have done part of the work, so a mutation must be
 # reconciled against remote state before a retry. It comes BEFORE any caller-controlled
 # text (paths): the tool response is truncated, and long paths must not push it out.
-_TIMEOUT_OUTCOME_UNKNOWN = (
+_OUTCOME_UNKNOWN = (
     "outcome unknown: the remote side may still be running, may have completed, or may "
     "have applied part of the change; verify the remote state before retrying a mutation"
 )
@@ -542,35 +542,24 @@ class SshPool:
         # Bounded and unbounded paths share the explicit-create_process and
         # terminate-on-timeout cleanup, so a TimeoutError never leaves a remote
         # process parked on the connection. Only the bounded path caps kept bytes.
-        cap = max_output_bytes if (max_output_bytes is not None and max_output_bytes > 0) else None
+        budget = CaptureBudget(max_output_bytes)
 
         async with self._pinned(conn):
-            out_parts: list[bytes] = []
-            err_parts: list[bytes] = []
-            out_seen = 0
-            err_seen = 0
-            # One kept-budget shared by stdout and stderr so the *combined* buffer
-            # stays within `cap`. Per-stream budgets let peak memory reach 2x cap,
-            # but fanout's sizing math assumes `cap`. Reading `cap - kept[0]` and
-            # updating `kept[0]` have no `await` between them, so the two
-            # concurrent drains cannot interleave there.
-            kept = [0]
+            # One head budget shared by stdout and stderr so the *combined* head
+            # stays within the cap; fanout's sizing math assumes it. Each stream
+            # also keeps a bounded tail for a failed call (ADR 0018).
+            out = budget.stream()
+            err = budget.stream()
 
-            async def _drain(stream: Any, parts: list[bytes], seen: int, kept: list[int]) -> int:
+            def _text(*, keep_tail: bool) -> str:
+                return out.text(keep_tail=keep_tail) + err.text(keep_tail=keep_tail)
+
+            async def _drain(stream: Any, capture: StreamCapture) -> int:
                 while True:
                     chunk = await stream.read(65536)
                     if not chunk:
-                        return seen
-                    seen += len(chunk)
-                    if cap is None:
-                        parts.append(chunk)
-                        kept[0] += len(chunk)
-                    else:
-                        budget = cap - kept[0]
-                        if budget > 0:
-                            piece = chunk[:budget]
-                            parts.append(piece)
-                            kept[0] += len(piece)
+                        return capture.seen
+                    capture.feed(chunk)
 
             proc: Any | None = None
 
@@ -580,10 +569,7 @@ class SshPool:
                 # still bounded by ``timeout``.
                 nonlocal proc
                 proc = await conn.create_process(command, encoding=None)
-                return await asyncio.gather(
-                    _drain(proc.stdout, out_parts, out_seen, kept),
-                    _drain(proc.stderr, err_parts, err_seen, kept),
-                )
+                return await asyncio.gather(_drain(proc.stdout, out), _drain(proc.stderr, err))
 
             try:
                 out_seen, err_seen = await asyncio.wait_for(_open_and_drain(), timeout)
@@ -606,7 +592,13 @@ class SshPool:
                         proc.close()
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait_closed(), 2)
-                return (f"[TIMEOUT after {timeout}s] {_TIMEOUT_OUTCOME_UNKNOWN}", None)
+                # Output received before the deadline shows where the command stalled.
+                partial = _text(keep_tail=True)
+                return (
+                    f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}"
+                    + (f"\n{partial}" if partial else ""),
+                    None,
+                )
             except asyncio.CancelledError:
                 # Caller went away: best-effort terminate rather than leave the
                 # command on the shared connection, then propagate for audit.
@@ -614,13 +606,28 @@ class SshPool:
                     with contextlib.suppress(Exception):
                         proc.terminate()
                 raise
-            out = b"".join(out_parts).decode("utf-8", "replace") + b"".join(err_parts).decode(
-                "utf-8", "replace"
-            )
-            if cap is not None and out_seen + err_seen > cap:
-                out = truncate(out, cap)
+            except asyncssh.ChannelOpenError:
+                # The server refused the session or the exec request: the command
+                # was not started, so this is an ordinary failure.
+                raise
+            except (asyncssh.Error, OSError, EOFError) as exc:
+                # The connection failed once the command could have been sent. Only
+                # a refusal before dispatch proves it did not run (ADR 0018).
+                raise OutcomeUnknownError(
+                    f"the SSH connection failed after the command was requested "
+                    f"({exc.__class__.__name__}: {str(exc).strip() or 'no detail'}); "
+                    f"{_OUTCOME_UNKNOWN}"
+                ) from exc
             code = proc.exit_status
-            return (str(out), int(code) if isinstance(code, int) else None)
+            exit_code = int(code) if isinstance(code, int) else None
+            # A failed or unknown exit keeps the end of its output (ADR 0018). A
+            # successful one returns the kept head, as before.
+            failed = exit_code != 0
+            text = _text(keep_tail=failed)
+            cap = budget.cap
+            if not failed and cap is not None and out_seen + err_seen > cap:
+                text = truncate(text, cap)
+            return (text, exit_code)
 
     async def open_process(
         self,
@@ -680,8 +687,7 @@ class SshPool:
                     except TimeoutError:
                         kind = "upload" if upload else "download"
                         return (
-                            f"[TIMEOUT after {timeout}s] {_TIMEOUT_OUTCOME_UNKNOWN}; "
-                            f"partial {kind} {route}"
+                            f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}; partial {kind} {route}"
                         )
                 else:
                     await transfer
