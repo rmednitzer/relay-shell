@@ -546,21 +546,37 @@ def test_overlay_path_of_installed_directories_is_not_opaque() -> None:
     assert env_overlay_reasons("not json") == ()
 
 
-# Nested past the decoder's recursion limit (RecursionError, not a JSON error).
 _DEEP_ENV = '{"A": ' + "[" * 100_000 + "]" * 100_000 + "}"
 
 
-def test_an_overlay_that_cannot_be_decoded_does_not_raise() -> None:
+def _force_overlay_recursion(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_loads = json.loads
+
+    def loads(raw: str, *args: Any, **kwargs: Any) -> Any:
+        if raw == _DEEP_ENV:
+            raise RecursionError("maximum recursion depth exceeded")
+        return original_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
+
+
+def test_an_overlay_that_cannot_be_decoded_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from relay_shell.binding import OVERLAY_REASON, env_overlay_lines, env_overlay_reasons
 
+    _force_overlay_recursion(monkeypatch)
     assert env_overlay_lines(_DEEP_ENV) == []
     assert env_overlay_reasons(_DEEP_ENV) == (OVERLAY_REASON,)
     assert _policy_text_shell_spawn("true", _DEEP_ENV).startswith("true\n{")
 
 
 @pytest.mark.parametrize("tool", ["shell_exec", "shell_script", "shell_spawn"])
-async def test_an_overlay_that_cannot_be_decoded_is_audited(tmp_path: Path, tool: str) -> None:
+async def test_an_overlay_that_cannot_be_decoded_is_audited(
+    tmp_path: Path, tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """B3: the call reaches Relay.run, is audited and fails there with the runner's error."""
+    _force_overlay_recursion(monkeypatch)
     mcp = build_server(_settings(tmp_path, confirm_tier3=False))
     field = "script" if tool == "shell_script" else "command"
     result = await mcp.call_tool(tool, {field: "true", "env_json": _DEEP_ENV})
