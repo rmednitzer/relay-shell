@@ -236,6 +236,53 @@ All notable changes to this project are documented here. The format follows
     transfer in the same command); a `gh api graphql` query (not a mutation). Text
     that only names an HTTP write or `rm -rf` (`grep -rn 'curl -X DELETE' docs/`) is
     still escalated: those rules match anywhere, so a write run by any wrapper is seen.
+- Tier-3 confirmations bind the file the shell actually runs (ADR 0020). A relative or `~`
+  reference after a directory change (`cd ../x && ./deploy.sh`, `pushd`, `sudo -i`,
+  `systemd-run`) was bound against the call's working directory although a different file
+  ran; it is now listed as not bound (`after a directory change`). A plain absolute `cd`
+  is followed only where what runs next depends on it succeeding (`cd /srv && ./deploy.sh`,
+  `cd /srv || exit`, or `cd /srv;` after `set -e`): a failed `cd` leaves the shell where it
+  was, so `cd /srv; ./deploy.sh` alone is not bound. `~` uses the `HOME` set in `env_json`,
+  and the file of `. deploy.sh` is looked up on the effective `PATH` before the working
+  directory, as the shell does. A file loaded before inline code (`node --require
+  ./hook.js -e ...`) and the startup file of `bash --rcfile`/`--init-file` are bound as
+  well. Review plans that list new unbound references before approving them.
+- The hidden-code check and the confirmation binding find more of the scripts a command runs
+  (patterns version 19, ADR 0022): after `if`/`then`/`do`/`{`/`!`, inside `bash -c`,
+  `sh -c`, `env -S` and `su -c` strings, behind `xargs`, `find -exec`, `busybox`,
+  `taskset`, `flock`, `watch`, `strace`, `runuser`, `run0`, `systemd-run` and
+  `builtin source`, with `sudo -iu`/`--user`, `pwsh -File` and `awk -f`; through a local
+  link to an installed shell or interpreter (`./b evil.sh`); through a `/usr/../` path; in
+  the file of `bash --rcfile`/`--init-file` (read and classified: `bash --rcfile ./rc -i -c
+  true` was Tier 1 whatever `rc` held); in what `node --require`/`--import`, `ruby -r`,
+  `bun --preload` and `php -z` load, also before inline code; and in `fish -C` text.
+  Option values such as `python -W ignore` or `bash -o errexit` are no longer taken for the
+  script, and `a#b` is not a comment. In `guarded` mode such commands are now refused as
+  hidden code unless allowed, as other hidden code already was; `open` only adds the notice.
+- New hidden-code reasons (ADR 0022): programs a read script runs (named, not read), an
+  interpreter that reads its program from standard input (`python3`, `python3 -`,
+  `shell_spawn node`), and a variable that makes a program load code, set inline or in
+  `env_json` (`BASH_ENV`, `LD_PRELOAD`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_CONFIG_*`, a
+  `PATH` with a directory outside the system directories, and others), and the matching
+  interpreter options (`ruby -I`, `perl -I`/`-Mlib=`, `php -c`, `php -d
+  auto_prepend_file=`) when a path is outside the system directories. A command held in
+  `PROMPT_COMMAND`, `GIT_SSH_COMMAND`, `PAGER` or `EDITOR` is classified as a command.
+- `env_json` is classified decoded as well as raw, so a JSON escape (`"\u0072m -rf /srv"`)
+  no longer hides a command from the tier tables or `RELAY_SHELL_POLICY_DENY`. Deny patterns
+  now also see `NAME=value` lines for the overlay. An overlay too deeply nested to decode is
+  hidden code (`an env_json overlay that could not be decoded`); the call is audited and
+  fails in the runner as before.
+- `session_send` is classified as the line editor submits it: Backspace/DEL, Ctrl-W,
+  Ctrl-U and Ctrl-C are applied first, so `rX<DEL>m -rf /srv` is Tier 3 and matches a deny
+  pattern for `rm -rf /srv`. Other control or escape bytes (Tab, arrow keys) and history
+  expansion (`!!`, `!-2`, `^old^new`) are hidden code. With the Tier-3 broker on, the plan
+  lists files named in session input as not bound (`session: cwd unknown`).
+- A NUL byte or a lone surrogate in a file reference no longer makes a Tier-3 plan fail; the
+  reference is listed as `invalid path`, and any unexpected error while binding plans the
+  call with `parsed: false` instead of failing it.
+- Binding a long command is bounded: a 1 MB command took several seconds to scan and now
+  takes milliseconds (the scan stops at 256 KiB with `parsed: false`). Names in the plan
+  and in the audit `content` field are capped at 512 characters with a `(+N)` count.
 - With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
   "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
 - With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log

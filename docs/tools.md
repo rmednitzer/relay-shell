@@ -59,14 +59,14 @@ text differs per tool and often carries lines after the command:
 
 | Tool | Policy text (newline-joined unless noted) |
 |------|------------------------------|
-| `shell_exec` | command, stdin, `env_json` |
-| `shell_script` / `shell_spawn` | script or command, `env_json` |
+| `shell_exec` | command, stdin, `env_json`, then the decoded overlay as `NAME=value` lines (and the value of a variable that holds a command, such as `PROMPT_COMMAND` or `GIT_SSH_COMMAND`, on its own line) |
+| `shell_script` / `shell_spawn` | script or command, `env_json`, then the decoded overlay lines |
 | `ssh_exec` / `ssh_spawn` | command, destination host, jump chain, then the canonical IP spellings of the host and hops when they differ |
 | `ssh_fanout` | command, the host list, canonical IP spellings |
 | `ssh_check` / `ssh_keyscan` | the host list, canonical IP spellings |
 | `ssh_upload` / `ssh_download` | `upload <local> <host>:<remote>` / `download <host>:<remote> <local>`, jump chain, canonical IPs |
 | `ssh_forward` | `forward <spec>`, jump chain, host, canonical IPs |
-| `session_send` | the partial line already typed with the new input appended (concatenated, no newline between) |
+| `session_send` | each line the input submits and the line left pending, as the line editor sees them: Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. A pending line cut at 4096 characters keeps a NUL marker in front |
 
 Anchor the start only (`(?s)^shell_exec systemctl restart nginx\b`) and never end-anchor an
 SSH or transfer pattern with `$`: the host, jump and IP lines follow the command, so the
@@ -347,7 +347,11 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 
 `session_recv` and `session_list` are Tier 0; `session_resize` and `session_kill` are Tier 1;
 `session_send` is classified from its policy text (Tier 1 when nothing matches), so typing
-`rm -rf /` into a session is Tier 3.
+`rm -rf /` into a session is Tier 3, also when it is typed with corrections such as
+`rX<DEL>m -rf /`. Input the model cannot follow (another control or escape sequence, such
+as Tab completion or the arrow keys, or a history expansion such as `!!`, `!-2` or
+`^old^new`) puts the call at the opaque floor (ADR 0022). Under the Tier-3 broker the plan
+lists the files the input names as not bound (`session: cwd unknown`).
 
 Sessions are not owned by the client that opened them: under multi-client OAuth every
 approved client sees every session in `session_list` and can drive or close it by id. All
@@ -420,8 +424,21 @@ calls or let them expire, then re-issue.
 The plan lists the local files the token is bound to (the script of an interpreter, the
 file of `source`, a program run by path, the `if=` input of `dd`) with a short SHA-256, and
 the references it could not bind with the reason (not found, an expansion such as `$VAR`, on
-the remote host, over a size bound). A bound file that changes before the re-issue needs a new
-confirmation; one that changes while the confirmed call waits for an execution slot refuses
+the remote host, over a size bound, `after a directory change`, `after HOME changes`,
+`resolved through PATH`, `invalid path`, `session: cwd unknown`). A reference resolves
+where the shell resolves it: after a plain absolute `cd` it resolves in that directory
+only while what follows depends on that `cd` succeeding (`cd /srv && ./x.sh`,
+`cd /srv || exit; ./x.sh`, or `cd /srv; ./x.sh` after `set -e`), because a failed `cd`
+leaves the shell where it was; after any other directory change it is not bound. A file
+an interpreter loads before its code (`bash --rcfile`, `node --require ./x.js -e ...`) is
+bound too. `~` uses the `HOME` of `env_json` when
+it sets one; the slash-less file of `source`/`.` is searched on the effective `PATH` and
+then in the working directory. A command past the 256 KiB parse limit, or one where the
+script an interpreter runs is uncertain, is planned with a note that part of it could not be
+parsed (`parsed: false` in `content`). Names in the plan and the `content` field are capped
+at 512 characters with a `(+N)` count of what was cut; the token key keeps the full name.
+Binding never fails a call: an unexpected error is planned as `parsed: false`. A bound file
+that changes before the re-issue needs a new confirmation; one that changes while the confirmed call waits for an execution slot refuses
 it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; ...]`
 (`action=confirm_stale`). These records carry a `content` field with the binding
 ([ADR 0020](adr/0020-confirmation-content-binding.md)).

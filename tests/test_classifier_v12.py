@@ -192,7 +192,7 @@ def test_new_alternatives_stay_linear_on_adversarial_input() -> None:
         ("rm -rf /", "\x03", ""),  # Ctrl-C discards the line
         ("rm -rf /", "\x15", ""),  # Ctrl-U kills the line
         ("abc", "def\nghi", "ghi"),
-        ("", "x" * 10_000, "x" * 4096),
+        ("", "x" * 10_000, "\x00" + "x" * 4096),  # cut: the start is unknown
     ],
 )
 def test_advance_line(pending: str, typed: str, after: str) -> None:

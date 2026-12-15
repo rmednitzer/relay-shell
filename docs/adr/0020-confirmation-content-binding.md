@@ -149,6 +149,76 @@ Feedback: the plan text, the challenge, the audit records.
   unbound when the scan sees them. A command that only runs a script stays Tier 1 and is not
   confirmed at all (ADR 0003).
 
+## Amendment (2026-12-15): resolve where the shell resolves
+
+An audit found references bound to a different file than the shell runs, and references the
+scan missed. The binding and the opaque floor (ADR 0022) share one parser, so each fix below
+applies to both.
+
+- **Resolution context.** A relative or `~` reference after a directory change (`cd`,
+  `pushd`, `popd`, `env -C`, `sudo -i`, `su -`, `systemd-run`, `find -execdir`) is not bound
+  (`after a directory change`), except after a plain absolute top-level `cd` or `pushd`
+  whose success what follows depends on: for the rest of a `cd /dir && ...` list, after
+  `cd /dir || exit`, or after `cd /dir;` (or a line end) once an unconditional `set -e` /
+  `set -o errexit` ran. A failed `cd` leaves the shell where it was and it goes on, so
+  `cd /dir; ./x.sh` without `set -e`, anything past the `&&` list, a `cd` run through a
+  runner (`env cd`, `sudo cd`) and a `cd` inside a `bash -c` string after an outer `set -e`
+  are not followed. `~` uses the `HOME` of `env_json` when it sets one, and is
+  not bound after the command assigns `HOME` (`after HOME changes`). The slash-less file of
+  `source` / `.` is searched on the effective `PATH` (from `env_json` when set) and then in
+  the working directory; a relative `PATH` entry or a `PATH` the command assigns leaves it
+  unbound (`resolved through PATH`).
+- **Coverage.** The scan now follows shell keywords (`if`, `then`, `do`, `{`, `!`, ...), the
+  command strings of `bash -c`, `sh -c`, `env -S`, `su -c` and `flock -c` (rescanned, at
+  most four levels deep), and the runners `xargs`, `find -exec`, `busybox`, `taskset`,
+  `flock`, `watch`, `strace`, `ltrace`, `runuser`, `su`, `run0`, `systemd-run`, `pkexec`,
+  `chroot` and `builtin`, with their value-taking options (`sudo -u`, `--user`, `-iu`).
+  Unknown options of a runner are followed by a path-like program. `pwsh -File`,
+  `awk -f`/`--file=` and interpreter options that take a value (`python -W`, `-X`,
+  `bash -o`, `-O`, `perl -M`) are parsed. A `#` inside a word is not a comment.
+- **Code loaded first.** A file an interpreter runs before its program is bound, also when
+  the program is inline code: `bash --rcfile`/`--init-file` (read and classified as shell),
+  a path given to `node --require`/`-r`/`--import`/`--loader`, `ruby -r`,
+  `bun`/`deno --preload` and `php -z`; the text of `fish -C`/`--init-command` is scanned
+  like a `-c` string.
+- **A linked interpreter.** A local program whose real path is an installed shell or
+  interpreter (`./b evil.sh` where `b` links to `bash`) has its script bound as well.
+- **Uncertain script choice.** When the script an interpreter runs is uncertain because an
+  unknown option may take a value, and a later argument exists, the binding reports
+  `parsed: false`.
+- **Robustness.** A NUL or a lone surrogate in a reference, the working directory or the
+  overlay is listed as `invalid path`; any unexpected error in the binding yields an empty
+  binding with `parsed: false`, never a failed call. The tokenizer is linear (the shlex
+  parser it replaces was quadratic on a long token); the scan stops at 256 KiB with
+  `parsed: false`.
+- **Bounded names.** `audit_view` caps each name and reason at 512 characters with a `(+N)`
+  count, like other audited strings; the operation key keeps the full names.
+- **Sessions.** `session_send` references are listed as not bound (`session: cwd unknown`):
+  the relay does not know the session's working directory. This adds a listing and no
+  binding, so the token is unchanged for input without references.
+
+Constraints added: SC-8 (a reference resolves in the shell's context or is unbound),
+verified by `tests/test_binding_v19.py::test_a_relative_reference_after_a_directory_change_is_unresolved`,
+`test_home_comes_from_the_overlay`, `test_source_without_a_slash_resolves_through_path`,
+`test_the_file_that_runs_is_the_one_bound`,
+`test_a_cd_the_shell_may_survive_failing_is_not_followed`,
+`test_a_cd_to_a_missing_directory_does_not_bind_a_guessed_file`,
+`test_a_cd_that_must_succeed_is_followed`, `test_code_loaded_before_inline_code_is_bound`
+and `test_a_bash_startup_file_is_read_and_bound`; SC-9 (binding never raises and stays bounded),
+verified by `test_invalid_paths_are_unbound_not_raised`,
+`test_an_unexpected_failure_is_a_binding_that_did_not_parse`,
+`test_audit_view_names_are_capped` and `test_binding_a_long_command_is_bounded`; the
+`env_json` inspection that runs before `Relay.run` never raises either (an overlay nested
+past the decoder's recursion limit is still audited and fails in the runner), verified by
+`test_an_overlay_that_cannot_be_decoded_is_audited`.
+
+Residuals: a directory change the scan cannot follow (a function, an alias, `CDPATH`) still
+resolves against the call's directory; files a bound script refers to are named as opaque
+(ADR 0022) but not bound; a module named without a path (`python -m x`, `node -r pkg`,
+`ruby -r lib`, `lua -l x`) is not bound, though the interpreter may find it in the working
+directory; `strict` in `shell_script` (its `set -e` prefix) is not taken into account, so a
+strict script's plain `cd /dir` is followed only when the script itself runs `set -e`.
+
 ## Alternatives considered
 
 - **Bind references inside bound scripts too (two levels).** More coverage, but a second

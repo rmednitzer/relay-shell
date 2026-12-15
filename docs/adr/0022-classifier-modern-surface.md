@@ -312,3 +312,83 @@ heuristic over text.
   would hide the verb after it. An `ssh host` more than eight words into a command led by
   an unlisted wrapper is not followed. With `--next` in a curl command, a `-G` transfer's
   data is Tier 2 too (accepted over-classification).
+
+## Amendment (2026-12-15): patterns version 19, what the floor sees
+
+An audit found hidden code the floor missed. This amendment leaves the tier tables to the
+note above; the reference parser, the policy text and the opaque reasons changed (also
+`PATTERNS_VERSION` 19). Each
+change only adds an opaque reason or an unbound listing: `open` refuses nothing new, and
+`guarded` refusing hidden code is the behaviour this ADR describes.
+
+- **More references found.** After shell keywords (`if`, `then`, `do`, `{`, `!`), inside
+  the command strings of `bash -c`, `sh -c`, `env -S`, `su -c` and `flock -c`, and behind
+  `xargs`, `find -exec`, `busybox`, `taskset`, `flock`, `watch`, `strace`, `ltrace`,
+  `runuser`, `su`, `run0`, `systemd-run`, `pkexec`, `chroot` and `builtin` (ADR 0020
+  amendment). Option values (`python -W`, `-X`, `bash -o`, `sudo -u`) are no longer taken
+  for the script, and a `#` inside a word is not a comment. A relative reference after a
+  `cd` the shell may survive failing (`cd /dir; ./x.sh` without `set -e`) is named as
+  `./x.sh (cwd unknown)`, not read from `/dir`.
+- **Code loaded first.** The file of `bash --rcfile`/`--init-file` is read and classified
+  like a script (`bash --rcfile ./rc -i -c true` was Tier 1 whatever `rc` held); a path
+  given to `node --require`/`--import`/`--loader`, `ruby -r`, `bun`/`deno --preload` or
+  `php -z` is named, with inline code as well; `fish -C` text is scanned. An option naming
+  where code is loaded from gives `an option that loads code (...)`: `ruby -I`, `perl -I`,
+  `perl -Mlib=`, `php -c`, and `php -d` with `auto_prepend_file`, `auto_append_file` or
+  `include_path`, unless every path is under a system directory. `sh`/`dash`/`ksh` take
+  no startup-file option (they read `ENV`, already a variable that loads code), nor does
+  `zsh` (`ZDOTDIR`).
+- **A system prefix is checked after normalisation.** `/usr/../tmp/evil` is not installed
+  software.
+- **A linked interpreter.** A local program whose real path is an installed shell or
+  interpreter is read through it: the script it is given is read (a shell script) or named
+  (another language).
+- **Programs a read script runs.** References inside a script the relay read are named as
+  `a script or program its scripts run (...)` without being read in turn, so reading stays
+  within its bounds. A read script too long to check gives
+  `a script too long to check for the programs it runs`.
+- **A program from standard input.** A non-shell interpreter started with no script, inline
+  code or option that ends it (`python3`, `python3 -`, `node`, `shell_spawn perl`) gives
+  `a program read from standard input`: the program arrives on stdin or as typed input.
+- **Variables that load code.** An assignment in the command (`BASH_ENV=x bash`,
+  `export LD_PRELOAD=...`, `env PYTHONPATH=... python3`) or an `env_json` key that makes a
+  program load code (`BASH_ENV`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
+  `PYTHONSTARTUP`, `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `GIT_CONFIG_*`, `BASH_FUNC_*`
+  and others) gives `a variable that loads code (NAME)`. `PATH` counts only when an entry
+  is outside the system directories. The value of a variable that holds a command
+  (`PROMPT_COMMAND`, `GIT_SSH_COMMAND`, `PAGER`, `EDITOR`, ...) is scanned as a command.
+- **The overlay is classified decoded.** The policy text of the local shell tools adds the
+  decoded `env_json` as `NAME=value` lines, so a JSON escape (`\u0072m`) no longer hides a
+  word from the tables or from `RELAY_SHELL_POLICY_DENY`. Decoding runs while the tool
+  builds its arguments, before `Relay.run`, and never raises: an overlay it cannot decode
+  (nested past the recursion limit) adds no lines and gives
+  `an env_json overlay that could not be decoded`, so the call is still audited and the
+  runner reports its own error.
+- **Session input as the line editor sees it.** `session_send` applies Backspace, DEL,
+  Ctrl-W, Ctrl-U and Ctrl-C before classifying, and classifies each submitted line. Other
+  control or escape bytes (`a line-editing key the classifier does not model`) and a
+  history expansion (`!!`, `!-2`, `!str`, `^old^new`; `a shell history expansion`) put the
+  call at the floor. A pending line cut at 4096 characters keeps a marker, so later erase
+  keys cannot pull hidden text back into view.
+
+Constraints added: SC-11 (UCA-2) each form above is named or found. Verified by
+`tests/test_binding_v19.py::test_hidden_references_are_found`,
+`test_dot_dot_leaves_the_system_prefix`, `test_a_link_to_a_shell_names_its_script`,
+`test_programs_a_read_script_runs_are_named`,
+`test_an_interpreter_reading_stdin_is_opaque`, `test_inline_variables_that_load_code`,
+`test_a_code_loading_overlay_variable_is_opaque`, `test_the_overlay_is_classified_decoded`,
+`test_an_overlay_that_cannot_be_decoded_does_not_raise`,
+`test_a_bash_startup_file_is_read_and_bound`, `test_options_that_load_code_are_opaque`,
+`test_fish_init_command_is_scanned`,
+`test_session_input_applies_erase_keys` and
+`test_session_input_the_model_cannot_see_is_opaque`. SC-12 (UCA-3) near-misses stay
+visible: `test_visible_commands_stay_visible`,
+`test_no_stdin_reason_when_nothing_is_read_from_it`, `test_literal_bangs_are_not_history`
+`test_overlay_path_of_installed_directories_is_not_opaque` and
+`test_installed_load_paths_stay_visible`. SC-13 (UCA-5) the
+tokenizer is linear (it replaces shlex, which was quadratic on a long token):
+`test_binding_a_long_command_is_bounded`.
+
+Residuals: a key the classifier models differently from the client's line editor (`readline`
+bindings, `vi` mode) can still change the submitted line; files that a read script runs are
+named, not read.

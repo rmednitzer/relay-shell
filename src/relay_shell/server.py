@@ -55,7 +55,13 @@ from .approval import (
 )
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
-from .binding import ContentBinding, bind_content, read_scripts
+from .binding import (
+    ContentBinding,
+    bind_content,
+    env_overlay_lines,
+    env_overlay_reasons,
+    read_scripts,
+)
 from .broker import ConfirmationBroker, TooManyPending
 from .config import Settings, get_settings
 from .errors import OutcomeUnknownError, RelayError, fmt_exc
@@ -79,7 +85,14 @@ from .outcome import FAILED_PREFIXES, mark_failed, track
 from .patterns import PATTERNS_VERSION
 from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
 from .redaction import SHELL_FIELDS, redact_args, redact_args_counted
-from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
+from .sessions import (
+    LocalPtyTransport,
+    Session,
+    SessionRegistry,
+    Transport,
+    typed_lines,
+    typed_reasons,
+)
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import EXIT_UNKNOWN, SshPool
 from .util import CapturedText, clamp, sha256_hex, truncate, truncate_keep_tail
@@ -392,19 +405,29 @@ def _challenge_args(
 # never assembles policy text inline.
 
 
+def _env_text(env_json: str) -> str:
+    """The env overlay as written and as the executor decodes it (CL-9).
+
+    The raw JSON stays (a deny pattern written for it still matches); the decoded
+    ``NAME=value`` lines follow, then each command variable's value on its own line, so a
+    JSON escape (``\\u0072m``) cannot hide a word from the tier tables or the deny list.
+    """
+    return "\n".join((env_json, *env_overlay_lines(env_json))) if env_json else ""
+
+
 def _policy_text_shell_exec(command: str, stdin: str, env_json: str) -> str:
     """The command line, its stdin, and the env overlay (LD_PRELOAD, PATH...)."""
-    return "\n".join(part for part in (command, stdin, env_json) if part)
+    return "\n".join(part for part in (command, stdin, _env_text(env_json)) if part)
 
 
 def _policy_text_shell_script(script: str, env_json: str) -> str:
     """The script body (it becomes the interpreter's stdin) and the env overlay."""
-    return "\n".join(part for part in (script, env_json) if part)
+    return "\n".join(part for part in (script, _env_text(env_json)) if part)
 
 
 def _policy_text_shell_spawn(command: str, env_json: str) -> str:
     """The spawned command and the env overlay shaping the PTY's environment."""
-    return "\n".join(part for part in (command, env_json) if part)
+    return "\n".join(part for part in (command, _env_text(env_json)) if part)
 
 
 # The SSH command tools fold the *destination host* into the deny probe (F2),
@@ -468,13 +491,35 @@ def _policy_text_ssh_check(hosts: str) -> str:
 
 
 def _policy_text_session_send(data: str, pending: str = "") -> str:
-    """What the PTY will have on its line once ``data`` is written.
+    """The lines the PTY's line editor submits, and leaves pending, once ``data`` is written.
 
     ``pending`` is the partial line already typed (nothing since the last Enter), so
     a command split across several sends (``r`` then ``m -rf /x``) is classified as
-    the whole line the shell will run, not as innocuous fragments.
+    the whole line the shell will run, not as innocuous fragments. Erase keys are
+    applied as the terminal applies them (CL-10): ``rX<DEL>m -rf /srv`` is ``rm -rf /srv``.
     """
-    return pending + data
+    lines, rest = typed_lines(pending, data)
+    return "\n".join((*lines, rest))
+
+
+def _session_send_opaque(data: str, pending: str = "") -> tuple[str, ...]:
+    """Why the submitted line may differ from :func:`_policy_text_session_send`: a key the
+    model does not apply (Tab, an escape sequence) or a history expansion (``!!``)."""
+    return typed_reasons(pending, data)
+
+
+def _binding_args(tool: str, audit_args: dict[str, Any], policy_text: str) -> dict[str, Any]:
+    """The arguments the content binding reads (ADR 0020).
+
+    ``session_send`` input is listed (never hashed: the session's cwd is unknown) from the
+    line it submits, and only when the audit record holds the input itself: a hashed or
+    secret-prompt input must not reach the plan or the record through the listing (CF-4).
+    """
+    if tool != "session_send":
+        return audit_args
+    if "data" in audit_args and "data_len" not in audit_args:
+        return {"data": policy_text}
+    return {}
 
 
 def _policy_text_ssh_upload(host: str, local_path: str, remote_path: str, jump: str = "") -> str:
@@ -844,11 +889,13 @@ class Relay:
         # safeguard, never a bypass: deny list and mode policy ran above.
         confirm_action = ""
         binding = ContentBinding()
+        bind_args: dict[str, Any] = {}
         if self.broker is not None and decision.tier == Tier.IRREVERSIBLE:
             # The local files the command runs or reads are part of what is confirmed
             # (ADR 0020): their hashes join the operation key, so a file changed after
             # the plan needs a new confirmation. Hashing reads files: off the loop.
-            binding = await asyncio.to_thread(bind_content, tool, audit_args)
+            bind_args = _binding_args(tool, audit_args, policy_text)
+            binding = await asyncio.to_thread(bind_content, tool, bind_args)
             op_key = _confirm_op_key(policy_text, audit_args)
             if binding:
                 op_key = f"{op_key}\x00{binding.key()}"
@@ -1052,7 +1099,7 @@ class Relay:
                 # A confirmed call can wait in the lane: check the bound files again
                 # just before it runs (ADR 0020). A change refuses this call; the
                 # consumed token stays consumed, so the operator confirms afresh.
-                current = await asyncio.to_thread(bind_content, tool, audit_args)
+                current = await asyncio.to_thread(bind_content, tool, bind_args)
                 changed = binding.changed(current)
                 if changed:
                     body = (
@@ -1430,6 +1477,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 env_json=env_json,
                 output_cap=app.settings.max_output_hard,
             ),
+            # A variable that loads code (BASH_ENV, LD_PRELOAD, PATH...) (CL-9).
+            opaque=env_overlay_reasons(env_json),
         )
 
     @mcp.tool(annotations=_tool_annotations("shell_script"))
@@ -1478,12 +1527,14 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 env_json=env_json,
                 output_cap=app.settings.max_output_hard,
             ),
-            # A python script is code the shell-language tables cannot read (ADR 0022).
+            # A python script is code the shell-language tables cannot read (ADR 0022),
+            # and a variable may load code (CL-9).
             opaque=(
                 ()
                 if interpreter.strip().lower() in _SHELL_SCRIPT_INTERPRETERS
                 else (f"a {interpreter.strip().lower() or 'non-shell'} script",)
-            ),
+            )
+            + env_overlay_reasons(env_json),
         )
 
     @mcp.tool(annotations=_tool_annotations("shell_spawn"))
@@ -1537,6 +1588,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             policy_text=policy_text,
             max_output=4096,
             work=_work,
+            opaque=env_overlay_reasons(env_json),
         )
 
     # ---- ssh ---------------------------------------------------------------
@@ -1673,15 +1725,15 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         else:
             audit_args["data"] = data
 
+        pending = await app.sessions.pending_input(session_id)
         return await app.run(
             tool="session_send",
             ctx=ctx,
             audit_args=audit_args,
-            policy_text=_policy_text_session_send(
-                data, await app.sessions.pending_input(session_id)
-            ),
+            policy_text=_policy_text_session_send(data, pending),
             max_output=2048,
             work=_work,
+            opaque=_session_send_opaque(data, pending),
         )
 
     @mcp.tool(annotations=_tool_annotations("session_recv"))
