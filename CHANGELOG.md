@@ -121,6 +121,21 @@ All notable changes to this project are documented here. The format follows
   characters) instead of 48. Defence in depth: every approved client can already list
   them, so this is not a fix for a reachable guessing attack. Clients that parsed the old
   12-character form need no change beyond accepting the longer id.
+- Release workflow order (SC-2): the GitHub release is now created by the last job of
+  `release.yml`, only after the signed tag verified, the full test suite passed, the `pypi`
+  environment was approved and the PyPI upload succeeded; the SBOM files are attached in
+  the same request. Before, `sbom.yml` ran on its own on every tag push and created a
+  permanent (immutable) release even when verification or tests failed or the approval was
+  refused. `sbom.yml` is now called by `release.yml` and never creates a release; a manual
+  run from `main` produces an attested SBOM workflow artifact only (runbook §6.6).
+- The release and SBOM tooling installs are binary-only as well as hash-locked
+  (`--only-binary=:all:`, SC-6), and the cross-version rehearsal provisions its Python 3.14
+  build interpreter from the 3.14 development profile (SC-5).
+- `relay-audit-evidence.service` has the same sandboxing as the metrics unit (SC-9):
+  `PrivateDevices`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`,
+  `MemoryDenyWriteExecute`, `SystemCallArchitectures=native` and an empty
+  `AmbientCapabilities`. Reinstall the unit and run `systemctl daemon-reload`. A
+  hardware-backed ssh key (`sk-*`) for the sync no longer reaches its device; use a key file.
 
 ### Fixed
 
@@ -143,6 +158,23 @@ All notable changes to this project are documented here. The format follows
   exactly the last record of every retained rotated segment, plus the checkpoint that
   anchored a pruned head. A host that already lost its boundary needs one reviewed
   `approved_heads` entry (deploy/evidence/README.md).
+- `deploy/install.sh` keeps its copies of locally edited unit, drop-in and logrotate files
+  in `/var/backups/relay-shell-installer/preinstall/` (root-owned, 0700), one new file per
+  copy (SC-1). They were written as root into `/var/lib/relay-shell/preinstall-backups/`,
+  in the service account's home, where a planted symlink could redirect the write onto any
+  file. The installer refuses a symlinked or foreign-owned backup directory. Review, then
+  remove the old directory by hand.
+- `deploy/install-edge.sh` installs the Caddy apt key without a terminal (cloud-init, CI,
+  `ssh` without `-t`) (SC-3). `gpg --dearmor` asked on the terminal whether to overwrite its
+  temporary file and, with none, failed without a message. It now runs with `--batch --yes`;
+  a failed download or an empty or unreadable key stops the installer with a `FATAL` message,
+  and the temporary key is removed on every exit.
+- `relay-health-metrics` no longer crashes when the OAuth metadata, the audit anchor or
+  `/readyz` is valid JSON but not an object (SC-7); it records a collection error and writes
+  `relay_monitor_collection_success 0` as for any other failed check.
+- `scripts/healthcheck.sh` brackets an IPv6 `RELAY_SHELL_HTTP_HOST` such as `::1` in the
+  probe URL (SC-8); it reported a running service as unhealthy because curl rejected the
+  URL.
 
 ## [0.5.3] - 2026-11-12
 

@@ -1,5 +1,7 @@
 # Build dependency for the MkDocs Material documentation site, installed by
 # .github/workflows/docs.yml. The direct dependency is pinned; transitive
-# dependencies are resolved at install time. Renovate manages the pin. `mkdocs-material` pulls in mkdocs, pymdown-extensions,
-# and the rest of the toolchain transitively.
+# dependencies are resolved at install time, unhashed: a recorded, time-bounded
+# exception (docs/runbook.md, backlog row L8, SC-4) until a hash-locked docs lock
+# exists. Renovate manages the pin. `mkdocs-material` pulls in mkdocs,
+# pymdown-extensions, and the rest of the toolchain transitively.
 mkdocs-material==9.8.2

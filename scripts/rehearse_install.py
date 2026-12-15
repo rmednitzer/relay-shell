@@ -334,7 +334,7 @@ def rehearse(output: Path) -> None:
                 )
                 if inventory(path) != expected:
                     raise RuntimeError("repeat installer changed retained state")
-            if not list((PREFIX / "preinstall-backups").iterdir()):
+            if not list(Path("/var/backups/relay-shell-installer/preinstall").iterdir()):
                 raise RuntimeError("edited unit was not backed up")
             # Ordinary failure and handled TERM restore state automatically. Late
             # managed-file failure also repairs units modified before the failure.

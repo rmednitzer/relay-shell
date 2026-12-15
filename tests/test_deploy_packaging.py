@@ -31,23 +31,30 @@ def test_wheel_ships_exactly_the_verifier_templates() -> None:
         assert (ROOT / source).is_file(), source
 
 
+def _managed_install_script(tmp_path: Path, src: Path, dst: Path) -> str:
+    """The installer's backup helpers, with its recovery root and home moved under tmp_path."""
+    text = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+    start = text.index("# Install a managed file.")
+    end = text.index("# Refuse an unsupported/missing profile", start)
+    return (
+        'log() { echo "$*"; }\n'
+        'die() { echo "FATAL: $*" >&2; exit 1; }\n'
+        f'RECOVERY_ROOT="{tmp_path / "recovery"}"\n'
+        f'PREFIX="{tmp_path / "prefix"}"\n'
+        f"{text[start:end]}\n"
+        f'install_managed 0644 "{src}" "{dst}"\n'
+    )
+
+
 @pytest.mark.skipif(BASH is None, reason="bash is required")
 def test_install_managed_keeps_a_copy_of_a_locally_modified_file(tmp_path: Path) -> None:
-    text = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
-    start = text.index("install_managed() {")
-    end = text.index("\n}\n", start) + 3
-    func = text[start:end]
     src = tmp_path / "template"
     dst = tmp_path / "etc" / "unit.conf"
     dst.parent.mkdir()
     src.write_text("shipped\n")
-    backups = tmp_path / "backups"
-    script = (
-        'log() { echo "$*"; }\n'
-        f'BACKUP_DIR="{backups}"\n'
-        f"{func}\n"
-        f'install_managed 0644 "{src}" "{dst}"\n'
-    )
+    (tmp_path / "recovery").mkdir(mode=0o700)
+    backups = tmp_path / "recovery" / "preinstall"
+    script = _managed_install_script(tmp_path, src, dst)
     assert BASH is not None
 
     def run() -> subprocess.CompletedProcess[str]:
@@ -72,6 +79,84 @@ def test_install_managed_keeps_a_copy_of_a_locally_modified_file(tmp_path: Path)
     assert saved[0].read_text() == "locally edited\n"
     assert "previous copy saved" in out.stdout
     assert oct(backups.stat().st_mode & 0o777) == "0o700"
+    # A second edit in the same second gets its own file; nothing is overwritten.
+    dst.write_text("edited again\n")
+    run()
+    assert sorted(p.read_text() for p in backups.iterdir()) == [
+        "edited again\n",
+        "locally edited\n",
+    ]
+    assert not (tmp_path / "prefix").exists(), "nothing is written under the service home"
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is required")
+def test_install_managed_refuses_a_planted_backup_symlink(tmp_path: Path) -> None:
+    """SC-1: a backup location the service account could plant must never be followed."""
+    src = tmp_path / "template"
+    dst = tmp_path / "etc" / "unit.conf"
+    dst.parent.mkdir()
+    src.write_text("shipped\n")
+    dst.write_text("locally edited\n")
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir(mode=0o755)
+    victim = victim_dir / "victim"
+    victim.write_text("original\n")
+    # The service account owns its home and could plant either name; on main the
+    # backups went to $PREFIX/preinstall-backups.
+    (tmp_path / "prefix").mkdir()
+    (tmp_path / "prefix" / "preinstall-backups").symlink_to(victim_dir)
+    (tmp_path / "recovery").mkdir(mode=0o700)
+    (tmp_path / "recovery" / "preinstall").symlink_to(victim_dir)
+    assert BASH is not None
+    result = subprocess.run(
+        [BASH, "-c", _managed_install_script(tmp_path, src, dst)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+    assert sorted(p.name for p in victim_dir.iterdir()) == ["victim"]
+    assert victim.read_text() == "original\n"
+    assert oct(victim_dir.stat().st_mode & 0o777) == "0o755"
+    assert dst.read_text() == "locally edited\n", "refused before replacing the file"
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is required")
+def test_install_managed_refuses_a_backup_dir_owned_by_another_user(tmp_path: Path) -> None:
+    src = tmp_path / "template"
+    dst = tmp_path / "etc" / "unit.conf"
+    dst.parent.mkdir()
+    src.write_text("shipped\n")
+    dst.write_text("locally edited\n")
+    (tmp_path / "recovery" / "preinstall").mkdir(parents=True)
+    fixture_bin = tmp_path / "bin"
+    fixture_bin.mkdir()
+    # The directory belongs to the test user; pretend the installer runs as another uid.
+    fake_id = fixture_bin / "id"
+    fake_id.write_text(f"#!/bin/sh\necho {os.getuid() + 1}\n")
+    fake_id.chmod(0o755)
+    assert BASH is not None
+    result = subprocess.run(
+        [BASH, "-c", _managed_install_script(tmp_path, src, dst)],
+        env={**os.environ, "PATH": f"{fixture_bin}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "not owned by the installing user" in result.stderr
+    assert list((tmp_path / "recovery" / "preinstall").iterdir()) == []
+    assert dst.read_text() == "locally edited\n"
+
+
+def test_installer_backups_stay_out_of_the_service_home() -> None:
+    text = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+    assert 'BACKUP_DIR="$RECOVERY_ROOT/preinstall"' in text
+    assert "preinstall-backups" not in text
+    assert text.index("RECOVERY_ROOT=/var/backups/relay-shell-installer") < text.index(
+        "BACKUP_DIR="
+    )
 
 
 def _load_metrics() -> ModuleType:
@@ -111,6 +196,39 @@ def test_metrics_temp_file_is_not_collectable_and_is_cleaned_up(
     assert [p.name for p in tmp_path.iterdir() if p.suffix == ".prom"] == ["relay.prom"]
     assert not [p for p in tmp_path.iterdir() if p.suffix == ".tmp"], "temp file removed"
     assert os.stat(out).st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("document", ["[]", '["issuer"]', "1", '"text"', "null"])
+@pytest.mark.parametrize("where", ["metadata", "anchor", "readyz"])
+def test_metrics_survive_json_that_is_not_an_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, document: str, where: str
+) -> None:
+    """SC-7: a JSON array or scalar is a collection error, never a crash."""
+    module = _load_metrics()
+    monkeypatch.setattr(module, "service_active", lambda _name: 1.0)
+
+    def fake(url: str) -> tuple[int, object, bytes]:
+        if where == "metadata" and url.endswith("/.well-known/oauth-authorization-server"):
+            return 200, {}, document.encode()
+        if where == "readyz" and url.endswith("/readyz"):
+            return 200, {}, document.encode()
+        raise OSError("offline")
+
+    monkeypatch.setattr(module, "request", fake)
+    anchor = tmp_path / "anchor.json"
+    if where == "anchor":
+        anchor.write_text(document, encoding="utf-8")
+    out = tmp_path / "relay.prom"
+    monkeypatch.setenv("RELAY_MONITOR_DOMAIN", "relay.example.org")
+    monkeypatch.setenv("RELAY_MONITOR_TEXTFILE", str(out))
+    monkeypatch.setenv("RELAY_MONITOR_AUDIT_ANCHOR", str(anchor))
+    monkeypatch.delenv("RELAY_MONITOR_READY_URL", raising=False)
+    assert module.main() == 0
+    text = out.read_text(encoding="utf-8")
+    assert "relay_monitor_collection_success 0.000000" in text
+    assert "relay_oauth_metadata_ok 0.000000" in text
+    assert "relay_audit_chain_valid 0.000000" in text
+    assert "relay_app_ready 0.000000" in text
 
 
 def _run_probe(

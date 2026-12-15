@@ -247,6 +247,46 @@ if [ "${RELAY_SHELL_EDGE_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
+# DEP-1: the Caddy repo key is fetched over TLS but is otherwise trust-on-first-use.
+# Dearmor to a temp file and print the fingerprint; if the operator pinned one via
+# RELAY_SHELL_EDGE_CADDY_GPG_FPR, refuse to install unless it matches, so a swapped
+# key (compromised mirror, MITM past TLS) is caught before apt trusts it. No default
+# fingerprint is shipped because Caddy/cloudsmith publish no canonical one; pin the
+# value you confirm at https://caddyserver.com/docs/install.
+# SC-3: gpg runs with --batch --yes. Without them it asks on /dev/tty whether to
+# overwrite the mktemp file and, with no terminal (cloud-init, CI, ssh without -t),
+# fails silently. The temp key is removed on every exit path.
+CADDY_KEY_URL="https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
+CADDY_TMP_KEY=
+remove_caddy_tmp_key() { [ -z "$CADDY_TMP_KEY" ] || rm -f -- "$CADDY_TMP_KEY"; }
+install_caddy_key() {
+    local keyring="$1" observed_fpr expected_fpr
+    CADDY_TMP_KEY="$(mktemp)" || die "cannot create a temporary file for the Caddy repo key"
+    trap remove_caddy_tmp_key EXIT
+    curl -fsSL "$CADDY_KEY_URL" | gpg --batch --yes --dearmor -o "$CADDY_TMP_KEY" ||
+        die "could not fetch or dearmor the Caddy repo key from $CADDY_KEY_URL"
+    [ -s "$CADDY_TMP_KEY" ] || die "the Caddy repo key from $CADDY_KEY_URL is empty"
+    observed_fpr="$(gpg --batch --show-keys --with-colons --with-fingerprint "$CADDY_TMP_KEY" \
+        2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')" || observed_fpr=
+    [ -n "$observed_fpr" ] ||
+        die "the Caddy repo key from $CADDY_KEY_URL is not a readable OpenPGP key"
+    log "Caddy repo key fingerprint: $observed_fpr"
+    expected_fpr="$(printf '%s' "${RELAY_SHELL_EDGE_CADDY_GPG_FPR:-}" | tr -dc 'A-Fa-f0-9')"
+    if [ -n "$expected_fpr" ]; then
+        if [ "$(printf '%s' "$expected_fpr" | tr 'a-f' 'A-F')" != \
+             "$(printf '%s' "$observed_fpr" | tr 'a-f' 'A-F')" ]; then
+            die "Caddy repo key fingerprint mismatch: expected $expected_fpr, got $observed_fpr - refusing to trust the key"
+        fi
+        log "Caddy repo key fingerprint matches the pinned value"
+    else
+        warn "Caddy repo key is unpinned (trust-on-first-use). After verifying it at https://caddyserver.com/docs/install, set RELAY_SHELL_EDGE_CADDY_GPG_FPR=$observed_fpr to pin it."
+    fi
+    install -m 0644 "$CADDY_TMP_KEY" "$keyring"
+    remove_caddy_tmp_key
+    CADDY_TMP_KEY=
+    trap - EXIT
+}
+
 if ! command -v caddy >/dev/null 2>&1; then
     log "Installing Caddy from the official apt repository"
     if ! command -v apt-get >/dev/null 2>&1; then
@@ -256,32 +296,7 @@ if ! command -v caddy >/dev/null 2>&1; then
     apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg
     install -d -m 0755 /etc/apt/keyrings
     if [ ! -f /etc/apt/keyrings/caddy-stable-archive-keyring.gpg ]; then
-        # DEP-1: the Caddy repo key is fetched over TLS but is otherwise
-        # trust-on-first-use. Dearmor to a temp file and print the fingerprint;
-        # if the operator pinned one via RELAY_SHELL_EDGE_CADDY_GPG_FPR, refuse
-        # to install unless it matches, so a swapped key (compromised mirror,
-        # MITM past TLS) is caught before apt trusts it. No default fingerprint
-        # is shipped because Caddy/cloudsmith publish no canonical one; pin the
-        # value you confirm at https://caddyserver.com/docs/install.
-        tmp_key="$(mktemp)"
-        curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
-            | gpg --dearmor -o "$tmp_key"
-        observed_fpr="$(gpg --show-keys --with-colons --with-fingerprint "$tmp_key" \
-            | awk -F: '$1 == "fpr" { print $10; exit }')"
-        log "Caddy repo key fingerprint: ${observed_fpr:-<unreadable>}"
-        expected_fpr="$(printf '%s' "${RELAY_SHELL_EDGE_CADDY_GPG_FPR:-}" | tr -dc 'A-Fa-f0-9')"
-        if [ -n "$expected_fpr" ]; then
-            if [ "$(printf '%s' "$expected_fpr" | tr 'a-f' 'A-F')" != \
-                 "$(printf '%s' "$observed_fpr" | tr 'a-f' 'A-F')" ]; then
-                rm -f "$tmp_key"
-                die "Caddy repo key fingerprint mismatch: expected $expected_fpr, got ${observed_fpr:-<unreadable>} - refusing to trust the key"
-            fi
-            log "Caddy repo key fingerprint matches the pinned value"
-        else
-            warn "Caddy repo key is unpinned (trust-on-first-use). After verifying it at https://caddyserver.com/docs/install, set RELAY_SHELL_EDGE_CADDY_GPG_FPR=${observed_fpr:-<fpr>} to pin it."
-        fi
-        install -m 0644 "$tmp_key" /etc/apt/keyrings/caddy-stable-archive-keyring.gpg
-        rm -f "$tmp_key"
+        install_caddy_key /etc/apt/keyrings/caddy-stable-archive-keyring.gpg
     fi
     if [ ! -f /etc/apt/sources.list.d/caddy-stable.list ]; then
         cat >/etc/apt/sources.list.d/caddy-stable.list <<'REPO'

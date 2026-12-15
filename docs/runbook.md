@@ -513,6 +513,9 @@ latest check ID for each required name. Missing/in-progress work remains pending
 failures, cancellations and unexpected skips refuse the merge. API/parse failures
 fail closed. The gate does not replace source review of workflows that define
 those names. Roll back through a reviewed PR, preserving the ci-success name.
+Which checks the `main` ruleset requires directly, and how that differs from the
+aggregate's own list, is recorded under
+[Release CodeQL disposition and merge enforcement](#release-codeql-disposition-and-merge-enforcement).
 
 ### 4.2 Targeted runs
 
@@ -645,11 +648,13 @@ Before tagging a release:
       `deploy/release-signing.pub`; see §6.6) and `git push origin vX.Y.Z`.
 
 When the tag lands, `.github/workflows/release.yml` builds and publishes to
-PyPI via OIDC trusted publishing (verify → build → attest → publish; procedure
-and one-time PyPI / `pypi`-environment setup in §6.6), and
-`.github/workflows/sbom.yml` generates a CycloneDX SBOM (JSON + XML, CDX
-spec 1.5, pinned) for the package's runtime environment, attaches both files to the
-GitHub release, and attests their build provenance. Both workflows install their
+PyPI via OIDC trusted publishing (verify → build → attest/sbom → publish →
+github-release; procedure and one-time PyPI / `pypi`-environment setup in §6.6).
+Its sbom job calls `.github/workflows/sbom.yml`, which generates a CycloneDX SBOM
+(JSON + XML, CDX spec 1.5, pinned) for the package's runtime environment and
+attests its build provenance; the final github-release job attaches both files
+when it creates the GitHub release, only after the PyPI publication succeeded.
+Both workflows install their
 tooling from the hash-locked `requirements-build.txt` / `requirements-sbom.txt`
 (regeneration in §6.6). B-005 (PyPI publish automation) closed in 0.1.0 with
 `release.yml`.
@@ -821,7 +826,7 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
 
 `.github/workflows/release.yml` runs on any `v*` tag push (and on
 `workflow_dispatch` with an existing tag as input; a dispatch run is only
-trusted from `main`). It has four gated jobs:
+trusted from `main`). It has six gated jobs, in this order:
 
   1. **verify** - the tag matches `vX.Y.Z` and the `[project] version` in
      `pyproject.toml` at the tagged commit, is annotated, its commit is an ancestor of
@@ -841,10 +846,25 @@ trusted from `main`). It has four gated jobs:
   3. **attest** - downloads the dist artifact and signs the SLSA build-provenance
      attestation. It installs nothing, so the `id-token` / `attestations` permissions
      never share a job with package installs.
-  4. **publish** - runs in the `pypi` GitHub environment; uses OIDC
+  4. **sbom** - after verify *and* build passed, calls `sbom.yml` as a reusable
+     workflow: a read-only job generates the runtime CycloneDX SBOM and a job that
+     installs nothing attests it (see below).
+  5. **publish** - runs in the `pypi` GitHub environment; uses OIDC
      (`pypa/gh-action-pypi-publish`) to upload to PyPI. No long-lived
      token. The environment has a required reviewer, so a human approves
      between tag push and PyPI publish.
+  6. **github-release** - `contents: write`, installs nothing. Needs verify, sbom
+     and publish, and creates the immutable GitHub release with the SBOM assets in
+     its single creation request.
+
+Ordering guarantee (SC-2): no GitHub release exists before the tag verified, the
+full test suite passed, the `pypi` environment was approved and the PyPI upload
+succeeded. With immutable releases a release cannot be withdrawn or given late
+assets, so a tag that fails verification or tests, or whose approval is refused,
+must never get one; earlier, `sbom.yml` ran on its own tag trigger and created
+the release regardless. `sbom.yml` no longer has a tag trigger and never creates
+or edits a release; `tests/test_release_workflows.py` pins that only
+`release.yml`'s `github-release` job does.
 
 Preconditions (verify external settings before publishing):
 
@@ -883,8 +903,11 @@ spec version is pinned with `--sv 1.5` because `cyclonedx-bom` 7.x defaults to 1
 tagged `requirements/runtime-py3.14.txt` and that wheel into `.sbom-venv`.
 The hash-locked `cyclonedx-bom` runs in a separate tool venv so it cannot pollute
 that runtime inventory. Historical tags without a runtime profile retain the
-documented direct-constraint fallback. A separate `publish` job (contents: write +
-OIDC, no installs) attests the SBOM and creates the release.
+documented direct-constraint fallback. A separate `attest` job (OIDC +
+attestations, no installs) attests the SBOM. Called from `release.yml`, the
+calling job's permissions are the ceiling and the installing job still drops to
+`contents: read`. A manual `workflow_dispatch` of `sbom.yml` from `main` (backfill
+for an existing tag) yields the attested SBOM as a workflow artifact only.
 
 After publication, append the verified tag/artifact evidence to
 `docs/release-trust.md` and merge it through the normal review path. Verify the
@@ -905,7 +928,9 @@ git tag -s v0.4.1 -m "Release v0.4.1"
 git push origin v0.4.1
 # 5. The release workflow starts. Approve the `pypi` environment when
 #    GitHub asks. Watch the run; when publish turns green the wheel
-#    + sdist appear at https://pypi.org/project/relay-shell/.
+#    + sdist appear at https://pypi.org/project/relay-shell/, and then
+#    github-release creates the GitHub release with the SBOM assets.
+#    Refusing the approval (or any failed job) leaves no GitHub release.
 ```
 
 If the workflow fails mid-flight (e.g. PyPI is briefly down), re-run it from
@@ -914,7 +939,8 @@ release only; see above for historical tags). The verify + build
 jobs are idempotent; the publish step passes `skip-existing: true` to
 `pypa/gh-action-pypi-publish`, so a file that already landed on PyPI is skipped
 instead of failing with "file already exists" (PyPI enforces version
-immutability).
+immutability). The same re-run creates the GitHub release if it is still missing;
+an existing release is left untouched.
 
 Yank a release from the PyPI project page; there is no yank automation because
 yanks are rare and the manual click is the appropriate friction.
@@ -979,7 +1005,7 @@ code. The 2026-10-14 pass is recorded in `BACKLOG.md` and `audit/2026-10-14-enga
 | M8 | OAuth tokens stored raw, files unbounded, per-request read on the event loop | **Closed** (#193): hashed at rest, purged on write, read off the loop. No in-memory cache (it would need cross-process invalidation) |
 | L1, L2, L3, L5, L6, L7, L9 | Unretrieved future, lingering channel reported as timeout, raw traceback on a bad deny regex, audit docstring, UTF-8 split in `session_recv`, `.env` from the working directory, `ProxyJump none` | **Closed** (#196) |
 | L4 | Seccomp launch, syscall coverage and async cleanup | **Closed in current source**: fresh-process launcher, filter v3 creat/openat2 coverage and off-loop cleanup; ADR 0014 records tests and residual listener availability limits |
-| L8 | No transitive dependency lock with hashes; Renovate extends an external preset | **Partly addressed** in 0.4.0: release and SBOM tooling are hash-locked (`requirements-build.txt`, `requirements-sbom.txt`; A14-D7/D8). Closed in the current source: runtime/development closures are hash-locked for both qualified Ubuntu/Python profiles, audit tools are isolated and locked, and Renovate policy is repository-owned. Historical signed tags without profile files retain the explicit legacy recovery branch |
+| L8 | No transitive dependency lock with hashes; Renovate extends an external preset | **Partly addressed** in 0.4.0: release and SBOM tooling are hash-locked (`requirements-build.txt`, `requirements-sbom.txt`; A14-D7/D8). Closed in the current source: runtime/development closures are hash-locked for both qualified Ubuntu/Python profiles, audit tools are isolated and locked, and Renovate policy is repository-owned. Historical signed tags without profile files retain the explicit legacy recovery branch. **Open exception (SC-4, recorded 2026-12-15):** the published documentation site is still built from `requirements-docs.txt`, which pins only `mkdocs-material`; its transitive closure is resolved unhashed at build time in `docs.yml`. Reason: no docs lock exists yet and Renovate's pip-compile manager only refreshes an existing generated output, so it cannot create one; the audit fix was prepared without network access and no lock was committed that could not be generated and reviewed. Blast radius: the Pages site (no package, release or runtime artifact is built from it). Follow-up (owner: maintainer, before the next release after 0.6.0): generate `requirements-docs.lock` with `uv pip compile requirements-docs.txt --generate-hashes --python-version=3.12 --output-file=requirements-docs.lock`, add it to the `pip-compile` `managerFilePatterns` and the generated-output rule in `renovate.json5`, install it in `docs.yml` with `--only-binary=:all: --require-hashes`, add it to `pip-audit.yml`, then close this exception |
 
 Residual by design: classification and redaction stay heuristic (ADR 0003); the
 OAuth CLI and the server share no lock (a lost update is fail-safe); a secret typed
@@ -1064,7 +1090,7 @@ Closed:
 | SEC-1 (P3) | `ssh_keyscan` targets reach `RELAY_SHELL_POLICY_DENY` (PR #89), closing the one gap in the R-002 policy-text contract. Accepted tradeoff: the same text feeds the classifier, so a host name with a destructive word can over-classify (bites only `guarded`; `RELAY_SHELL_POLICY_ALLOW` is the escape hatch) | `BACKLOG.md` (2026-06-12) |
 | TOOL-1 + TOOL-3 (P3) | gitleaks scan (`.gitleaks.toml` allowlists five rules, each scoped to the synthetic fixtures in `tests/*.py`, A14-D12; `.github/workflows/gitleaks.yml` on push, PR and daily), PRs #89/#90; also closes the P1-2 gate from `audit/2026-06-01-engagement.md` §7.2 | `BACKLOG.md` (2026-06-12) |
 | SEC-2 (P3) | `dependency-review` runs with no checkout and no persisted token (PR #91) | `BACKLOG.md` (2026-06-12) |
-| F-G2 | Branch protection on `main` resolved 2026-06-12 via the `main-protection` ruleset, including `required_signatures` (closing P2-3) and the four required checks. Whether the later `ci-success` aggregate is itself required is repository state not visible in-tree: verify with `GET /repos/rmednitzer/relay-shell/rules/branches/main` | `BACKLOG.md` |
+| F-G2 | Branch protection on `main` resolved 2026-06-12 via the `main-protection` ruleset, including `required_signatures` (closing P2-3) and the four checks required at that time. *Historical row*: the current required-check set (ci-success plus the checks it names) is the 2026-10-20 ruleset observation in [Release CodeQL disposition and merge enforcement](#release-codeql-disposition-and-merge-enforcement); re-verify it with `GET /repos/rmednitzer/relay-shell/rules/branches/main` | `BACKLOG.md` |
 | 2026-06-21 full pass | SEC-3, TOOL-4, SEC-4, SEC-6, SEC-7, SEC-8, CI-1, CI-2 closed. **SEC-5** (`/metrics` auth) accepted as designed by operator decision (default `127.0.0.1` plus the Caddy firewall). Info-only CI-3 / DOC-5 remain | `BACKLOG.md` (2026-06-21); `audit/2026-06-21-engagement.md` |
 | 2026-06-21 adversarial pass | RED-1 and AUTH-1 (HIGH), POL-1 and RED-2 (MED), DOC-1, DOC-2 closed in the engagement PR (`PATTERNS_VERSION` 5 → 6); the MEDIUM/LOW deferrals (AUTH-2, SSH-1/2/3, SSRF-1, RED-3/4/5, CFG-1, OBS-1, DEP-1/2, EDGE-1/2) closed in follow-ups. No P0/critical, no remote unauthenticated RCE, no auth bypass without a secret | `BACKLOG.md` (2026-06-21 adversarial); `audit/2026-06-21-adversarial-engagement.md` |
 
@@ -1285,7 +1311,12 @@ The main ruleset directly requires the two qualified Python checks, gitleaks, pi
 dependency review, both CodeQL jobs and release-rehearsal alongside ci-success. Checks are bound to
 the GitHub Actions app with strict freshness; no bypass actor is configured.
 The aggregate remains a convenience, not the authority for which dependencies are
-required. This prevents an aggregate-only edit from removing required coverage;
+required. Its `REQUIRED_CHECKS` list in `.github/workflows/ci-gate.yml` differs from
+the ruleset's direct list in two deliberate ways (pinned by `tests/test_ci_gate.py`):
+it also names `Build (MkDocs Material)`, which the ruleset requires only through
+ci-success; and it omits `release-rehearsal`, which the ruleset requires directly,
+so the aggregate's 25-minute polling deadline does not depend on the slowest
+installer rehearsal. Change either list only together with this paragraph. This prevents an aggregate-only edit from removing required coverage;
 it does not make PR-edited workflows immutable or establish independent human
 review. Zero required approvals and CODEOWNERS enforcement remain separate policy
 choices. Restore settings only from a reviewed prior ruleset, preserving required

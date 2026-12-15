@@ -11,8 +11,9 @@
 *                                       @rmednitzer
 
 # Trust boundary (runbook §3.3): policy admission, audit pipeline,
-# secret redaction, syscall-notify channel, the Tier-3 confirmation broker,
-# the central Relay.run() body, and the auth provider.
+# secret redaction, syscall-notify channel, the Tier-3 confirmation broker and
+# its content binding, signed operator approval, SSH host verification, the
+# central Relay.run() body, and the auth provider.
 /src/relay_shell/audit.py               @rmednitzer
 /src/relay_shell/redaction.py           @rmednitzer
 /src/relay_shell/policy.py              @rmednitzer
@@ -21,6 +22,9 @@
 /src/relay_shell/metrics.py             @rmednitzer
 /src/relay_shell/seccomp.py             @rmednitzer
 /src/relay_shell/broker.py              @rmednitzer
+/src/relay_shell/binding.py             @rmednitzer
+/src/relay_shell/approval.py            @rmednitzer
+/src/relay_shell/sshpool.py             @rmednitzer
 /src/relay_shell/verifier.py            @rmednitzer
 /src/relay_shell/auth/                  @rmednitzer
 
@@ -32,12 +36,16 @@
 /deploy/Caddyfile                       @rmednitzer
 /deploy/systemd/                        @rmednitzer
 /deploy/logrotate/                      @rmednitzer
+# Audit-evidence verifier and off-host sync (anti-tail-truncation control).
+/deploy/evidence/                       @rmednitzer
 
 # CI / supply chain: workflow definitions, Renovate config, release
 # automation, SBOM generation.
 /.github/                               @rmednitzer
 /.github/workflows/                     @rmednitzer
 /renovate.json5                         @rmednitzer
+/requirements-build.txt                 @rmednitzer
+/requirements-sbom.txt                  @rmednitzer
 /.github/CODEOWNERS                     @rmednitzer
 
 # Project + governance manifests.

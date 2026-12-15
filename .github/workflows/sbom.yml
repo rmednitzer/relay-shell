@@ -1,15 +1,24 @@
 name: sbom
 
 # Generates a CycloneDX SBOM (JSON + XML) of the package's RUNTIME environment
-# for each release tag and attaches it to the GitHub release. Two jobs keep the
-# privileges away from the package installs (A14-D7):
+# for a release tag. Two jobs keep the privileges away from the package installs
+# (A14-D7):
 #
 #   sbom     - read-only token. Verifies the signed tag, builds a clean venv with
 #              only the runtime dependencies (complete hashed profile for current
 #              tags, legacy direct constraints for historical tags), runs hash-locked
 #              cyclonedx-bom from a separate venv against it, and uploads the files as an artifact.
-#   publish  - contents: write + OIDC. Installs nothing: downloads the artifact,
-#              attests it and creates the immutable release.
+#   attest   - OIDC + attestations. Installs nothing: downloads the artifact and
+#              attests it.
+#
+# This workflow never creates a GitHub release (SC-2). release.yml calls it after
+# its verify and build (full test suite) jobs pass, and its own github-release job
+# creates the immutable release with these SBOM assets only after the `pypi`
+# environment was approved and the PyPI upload succeeded. A tag whose verification
+# or tests fail, or whose approval is refused, therefore never gets a permanent
+# release. A manual dispatch from main (backfill for an existing tag) produces the
+# attested SBOM as a workflow artifact and nothing else; an immutable release
+# cannot take late assets.
 #
 # The SBOM lists name, version and PURL per component. Transitive dependencies are
 # installed from a complete runtime profile for new tags. Historical signed tags
@@ -17,26 +26,30 @@ name: sbom
 # records actual installed distributions in either case.
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Verified release tag (passed by release.yml)"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach an SBOM to (e.g. v0.2.0)"
+        description: "Existing release tag to generate an attested SBOM artifact for (e.g. v0.2.0)"
         required: true
         type: string
 
-# Default the workflow token to read-only; only the publish job escalates to
-# contents: write for release publication, per the GitHub Actions
-# hardening guide (least privilege). (CI-2)
+# Default the workflow token to read-only; only the attest job adds OIDC and
+# attestation rights, per the GitHub Actions hardening guide (least privilege).
+# (CI-2) Called from release.yml, the caller's job permissions are the ceiling.
 permissions:
   contents: read
 
 jobs:
   sbom:
     # A workflow_dispatch run executes the workflow file of the ref it was started
-    # from; only trust it from the protected default branch. Tag pushes are unaffected.
+    # from; only trust it from the protected default branch. Tag pushes (through
+    # release.yml, whose event this call inherits) are unaffected.
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -63,12 +76,12 @@ jobs:
         # interpolating them into the shell, so a crafted tag/input cannot
         # inject into the script (CI-2; GitHub Actions hardening guide).
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          # Both triggers pass the tag as an input; the ref name is only a fallback.
+          if [ -n "$INPUT_TAG" ]; then
             echo "name=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           else
             echo "name=$REF_NAME" >> "$GITHUB_OUTPUT"
@@ -133,7 +146,7 @@ jobs:
           # The SBOM tool lives in its own venv, from the hash-locked file, so it
           # is not itself listed as a component of the environment it describes.
           python -m venv .sbom-tool
-          .sbom-tool/bin/python -m pip install --require-hashes -r "$RUNNER_TEMP/requirements-sbom.txt"
+          .sbom-tool/bin/python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-sbom.txt"
 
       - name: Generate CycloneDX SBOM
         env:
@@ -185,13 +198,13 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  publish:
-    name: Attest and publish the SBOM
+  attest:
+    name: Attest the SBOM
     needs: sbom
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write   # creates the release with the SBOM assets
+      contents: read
       actions: read     # downloads the artifact produced by the sbom job
       id-token: write   # CI-3: OIDC token for Sigstore build-provenance signing
       attestations: write   # CI-3: write the provenance attestation
@@ -214,27 +227,3 @@ jobs:
           subject-path: |
             sbom/relay-shell-${{ needs.sbom.outputs.tag }}.cdx.json
             sbom/relay-shell-${{ needs.sbom.outputs.tag }}.cdx.xml
-
-      - name: Publish immutable release with SBOM assets atomically
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.sbom.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          TAG="$TAG_NAME"
-          # Published releases cannot accept late or replaced assets when
-          # immutability is enabled. Publish the SBOM assets in the initial
-          # creation request; attested workflow artifacts remain available
-          # even when this job is re-run for an existing release.
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::notice::Release $TAG already exists; not mutating release assets"
-            exit 0
-          fi
-          gh release create "$TAG" \
-            "sbom/relay-shell-${TAG}.cdx.json" \
-            "sbom/relay-shell-${TAG}.cdx.xml" \
-            --repo "$REPO" \
-            --verify-tag \
-            --title "$TAG" \
-            --generate-notes

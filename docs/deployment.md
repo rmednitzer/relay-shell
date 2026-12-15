@@ -310,7 +310,7 @@ sudo deploy/install-edge.sh
 | `RELAY_SHELL_EDGE_VALIDATE_ONLY` | Set to `1` to check every value above against a strict shape (fully qualified domain, `user@host` email, `https://` ACME URL, `host:port` upstream with a valid port, IPv4/IPv6 addresses or CIDRs) and exit without needing root. The installer always runs this check first: a `}`, quote or space in a value would otherwise change the Caddyfile or the systemd environment file. A `0.0.0.0/0` or `::/0` CIDR is accepted but warned about, because it removes the source gate. |
 | `RELAY_SHELL_EDGE_DRY_RUN` | Set to `1` to log the resolved values and print the parameterized Caddyfile template, then exit without installing. Caddy substitutes the `{$RELAY_SHELL_EDGE_*}` placeholders at service start. |
 | `RELAY_SHELL_EDGE_FORCE` | Set to `1` to overwrite an existing `/etc/caddy/Caddyfile` that this installer did not write. Without it, the installer refuses to clobber a Caddyfile that may serve other sites on the host. |
-| `RELAY_SHELL_EDGE_CADDY_GPG_FPR` | Pin the Caddy apt repo signing key: the installer fails closed if the fetched key's fingerprint does not match (DEP-1). The key is fetched over TLS but otherwise trust-on-first-use; the installer always logs the observed fingerprint, so set this to that value (after confirming it at <https://caddyserver.com/docs/install>) to enforce it. Unset = unpinned, with a warning. Only used when the installer provisions Caddy via apt. |
+| `RELAY_SHELL_EDGE_CADDY_GPG_FPR` | Pin the Caddy apt repo signing key: the installer fails closed if the fetched key's fingerprint does not match (DEP-1). The key is fetched over TLS but otherwise trust-on-first-use; the installer always logs the observed fingerprint, so set this to that value (after confirming it at <https://caddyserver.com/docs/install>) to enforce it. Unset = unpinned, with a warning. Only used when the installer provisions Caddy via apt. The key is dearmored non-interactively, so the installer also works without a terminal (cloud-init, CI, `ssh` without `-t`); a failed download, an empty or unreadable key stops it with a `FATAL` message and no temporary key is left behind. |
 
 Explicitly exported `RELAY_SHELL_EDGE_*` variables override the operator file,
 including an explicitly empty value (which fails validation when invalid).
@@ -902,8 +902,9 @@ To check the effective bounds against the deployment posture, see [`runbook.md`]
 
 ## 9. Health
 
-`scripts/healthcheck.sh` checks the local HTTP port: any HTTP answer means the
-listener is up (liveness). `scripts/healthcheck.sh --ready` instead requires
+`scripts/healthcheck.sh` checks the local HTTP port (`RELAY_SHELL_HTTP_HOST` and
+`RELAY_SHELL_HTTP_PORT`; an IPv6 bind host such as `::1` is bracketed in the URL):
+any HTTP answer means the listener is up (liveness). `scripts/healthcheck.sh --ready` instead requires
 `GET /readyz` to return 200. For stdio, liveness is the supervising client's
 concern. `server_info` reports effective limits and whether the audit sink is
 degraded (a degraded audit sink is an alert).
@@ -1132,6 +1133,18 @@ the prior runtime, configuration and audit continuity before starting the servic
 remove the retained snapshot only after recovery is verified. Snapshots may contain
 configuration secrets and require root-only access and operator-managed retention.
 Successful installation deletes only its own transaction snapshot.
+
+Separately, when a managed unit, drop-in or logrotate file differs from the shipped
+template (a local edit or an older release), the installer keeps a copy of the
+previous file before replacing it, in
+`/var/backups/relay-shell-installer/preinstall/` (root-owned, 0700; one new file
+per copy, never overwritten). Earlier releases wrote these copies to
+`/var/lib/relay-shell/preinstall-backups/`, inside the service account's home:
+because the installer runs as root, a symlink planted there by the service account
+could redirect that write onto any file (SC-1). The installer now refuses a
+symlinked or foreign-owned backup directory. Review and then remove an old
+`/var/lib/relay-shell/preinstall-backups/` directory by hand; do not follow links
+in it as root.
 
 This is failure recovery, not an atomic installation or power-loss guarantee.
 SIGKILL does not execute rollback handlers. After SIGKILL, power loss or an

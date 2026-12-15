@@ -1,7 +1,7 @@
 name: release
 
 # Build + publish on a signed `v*` tag using PyPI trusted publishing
-# (OIDC, no long-lived token). The flow has four gated jobs:
+# (OIDC, no long-lived token). The flow has six gated jobs:
 #
 #   1. verify     - the tag is annotated, SSH-signed against the trusted key
 #                   in deploy/release-signing.pub, and matches the version
@@ -17,9 +17,17 @@ name: release
 #                   provenance attestation. It installs nothing, so the
 #                   id-token / attestations permissions never share a job
 #                   with third-party package installs (A14-D7).
-#   4. publish    - downloads the dist artifact and uploads to PyPI via
+#   4. sbom       - calls sbom.yml after verify and build passed: a read-only
+#                   job generates the runtime CycloneDX SBOM, a separate job
+#                   that installs nothing attests it
+#   5. publish    - downloads the dist artifact and uploads to PyPI via
 #                   OIDC, gated on the `pypi` environment so a human can
 #                   require an approval click before the release goes live
+#   6. github-release - contents: write, installs nothing. Creates the immutable
+#                   GitHub release with the SBOM assets in one request, and only
+#                   after publish succeeded (SC-2): a tag whose verification or
+#                   tests fail, or whose `pypi` approval is refused, never gets a
+#                   permanent GitHub release.
 #
 # The PyPI side is wired through the trusted-publishing form at
 # https://pypi.org/manage/account/publishing/ with:
@@ -189,7 +197,7 @@ jobs:
           # Build tooling first, from the hash-locked file, so the later
           # --no-build-isolation installs and `python -m build` use these exact
           # (not freshly resolved) hatchling/build/twine.
-          python -m pip install --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
+          python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
           if [ -r requirements/development-py3.14.txt ]; then
             # Refuse disagreement with the workflow's independently selected build tools.
             python -m pip install --only-binary=:all: --require-hashes -r requirements/development-py3.14.txt -c "$RUNNER_TEMP/requirements-build.txt"
@@ -281,3 +289,60 @@ jobs:
           # documents `workflow_dispatch` as the recovery path when PyPI
           # was flaky mid-publish.
           skip-existing: true
+
+  sbom:
+    name: SBOM
+    # After the tests passed, so nothing is attested for a tag that failed them.
+    needs: [verify, build]
+    # The ceiling for the called workflow: its sbom job (package installs) drops to
+    # contents: read; only its attest job, which installs nothing, uses OIDC.
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/sbom.yml
+    with:
+      tag: ${{ needs.verify.outputs.tag }}
+
+  github-release:
+    name: Create the immutable GitHub release
+    # SC-2: never before verification, tests, the SBOM, the `pypi` approval and the
+    # PyPI upload all succeeded. With immutable releases a release, once created,
+    # cannot be withdrawn or given late assets.
+    needs: [verify, sbom, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # creates the release with the SBOM assets
+      actions: read     # downloads the SBOM artifact produced by the sbom job
+    steps:
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: sbom-${{ needs.verify.outputs.tag }}
+          path: sbom/
+
+      - name: Publish immutable release with SBOM assets atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.verify.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="$TAG_NAME"
+          # Published releases cannot accept late or replaced assets when
+          # immutability is enabled. Publish the SBOM assets in the initial
+          # creation request; attested workflow artifacts remain available
+          # even when this job is re-run for an existing release.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists; not mutating release assets"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            "sbom/relay-shell-${TAG}.cdx.json" \
+            "sbom/relay-shell-${TAG}.cdx.xml" \
+            --repo "$REPO" \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes

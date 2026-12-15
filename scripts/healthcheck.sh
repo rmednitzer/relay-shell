@@ -11,6 +11,12 @@ set -euo pipefail
 
 HOST="${RELAY_SHELL_HTTP_HOST:-127.0.0.1}"
 PORT="${RELAY_SHELL_HTTP_PORT:-8080}"
+# An IPv6 literal (e.g. ::1, which the server accepts as its bind host) must be
+# bracketed in a URL; unbracketed, curl rejects the URL and the probe reports the
+# service down while it is up.
+if [[ "$HOST" == *:* && "$HOST" != \[* ]]; then
+    HOST="[$HOST]"
+fi
 MODE=live
 case "${1:-}" in
     "") ;;
@@ -30,7 +36,7 @@ fi
 # curl's exit status is checked separately: on connection failure --write-out
 # already emits 000, so a `|| echo 000` fallback would produce 000000 and could
 # report the failure as healthy.
-if ! code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL")" ||
+if ! code="$(curl --globoff -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL")" ||
     [[ ! "$code" =~ ^[1-5][0-9]{2}$ ]]; then
     echo "relay-shell: UNHEALTHY (no response from $URL)"
     exit 1
