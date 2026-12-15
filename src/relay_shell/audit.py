@@ -921,6 +921,7 @@ class AuditLogger:
         denied: bool = False,
         action: str = "",
         content: Mapping[str, Any] | None = None,
+        confirm_consumed: bool = False,
     ) -> None:
         """Append one audit line. Best-effort; swallows its own errors.
 
@@ -932,6 +933,9 @@ class AuditLogger:
         produces a byte-identical record. ``content`` is the file binding of a
         confirmed Tier-3 call (bound paths with their SHA-256, unbound references
         with the reason; ADR 0020), written only when non-empty.
+        ``confirm_consumed`` marks a call that used its Tier-3 confirmation token
+        but never started (``queue_full``, ``cancelled_queued``; ADR 0017), so it
+        needs a new confirmation; written only when true.
         """
         entry: dict[str, Any] = {
             "ts": now_iso(),
@@ -951,6 +955,8 @@ class AuditLogger:
             entry["action"] = action
         if content:
             entry["content"] = dict(content)
+        if confirm_consumed:
+            entry["confirm_consumed"] = True
         self._emit(entry)
 
     def mark_degraded(self, reason: str) -> None:

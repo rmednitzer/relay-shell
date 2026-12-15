@@ -4,6 +4,8 @@
 - Date: 2026-11-23
 - Amended by ADR 0020 (2026-12-14): when the call refers to local files, `op` also covers
   their content and the challenge line gains a `files` field.
+- 2026-12-15 note (below): the signature's key is checked against the allowed signers
+  before any cryptography, and `operation_confirm` verifies once, off the event loop.
 
 ## Context
 
@@ -57,13 +59,17 @@ confirmation token can be armed only with an SSH signature (SSHSIG, as made by
   file all refuse startup (asyncssh on its own skips unparsable lines silently).
   `server_info.confirm.signers` lists principals and key fingerprints.
 - **Verification is asyncssh's.** `asyncssh.validate_sshsig` (already a runtime
-  dependency, ADR 0001) does the cryptography. relay-shell only reads the
-  namespace field from the armored header and bounds the input (16 KiB).
+  dependency, ADR 0001) does the cryptography. relay-shell parses the armored header
+  (public key and namespace), bounds the input (16 KiB), and refuses a signature whose
+  public key is not an allowed signer's before any cryptography runs (2026-12-15 note).
 - **Audit.** The `operation_confirm` record keeps `token_sha256` and, in signature
   mode only, adds `signature_sha256` and `approver` (the verified principal, empty
-  when nothing verified). The tool verifies before the runner, read-only, so the
-  record can name the approver; the arm step re-verifies under the broker lock.
-  The raw token and the signature body are never logged.
+  when nothing verified). The tool verifies before the runner, read-only and in a
+  worker thread, so the record can name the approver. The arm step then arms only a
+  signature that check verified: under the broker lock it re-checks that the token is
+  still live and the client's and that the signature is the one verified, without
+  verifying it again (2026-12-15 note). The raw token and the signature body are never
+  logged.
 - **Interface.** `operation_confirm` gains an optional `signature` argument. No
   new tool, no new transport, no CLI verb.
 
@@ -112,11 +118,54 @@ response (challenge line), the arm response, the audit records.
 - Model limits: a signature proves possession of the key, not attention. A
   hardware-backed key (`ed25519-sk`) adds touch, not comprehension.
 
+- UCA-8 (provided too long) verification of a caller-supplied signature holds the
+  event loop, so every other client's call, including the operator's way to inspect
+  and stop work, waits behind it (H-5 the relay stops answering control calls).
+  CS-7: until 2026-12-15 the server verified twice per `operation_confirm`, on the
+  event loop, and each verification called `validate_sshsig` for every accepted
+  encoding and every principal (3 x up to 32), each call doing the public-key
+  operation with the key embedded in the signature before matching it against the
+  allowed signers. A caller-chosen RSA key with a public exponent nearly as large as
+  its modulus made one call stall the loop for most of a second. SC-5: a signature
+  whose embedded key is not an allowed signer's is refused after parsing, before any
+  cryptography or certificate decoding; an allowed key's signature is verified at most
+  once per accepted encoding; `operation_confirm` verifies once, in a worker thread.
+  Tests: `tests/test_confirm_bounds.py::test_unlisted_key_is_refused_before_any_cryptography`,
+  `test_certificate_signature_is_refused_before_any_cryptography`,
+  `test_signature_is_verified_at_most_once_per_encoding`,
+  `test_arm_after_check_does_not_verify_again` and
+  `test_operation_confirm_verifies_once_off_the_event_loop`.
+
 STRIDE notes: spoofing of the approver is addressed by the off-host key;
 tampering with the challenge breaks the signature; repudiation is reduced by the
 `approver` field; information disclosure is limited by showing redacted arguments
-only; denial of service is bounded by the signature size cap and the existing
-pending-token cap.
+only. Denial of service: the signature size cap bounds the input, the pending-token
+cap and its per-client share (ADR 0009, 2026-12-15) bound the store, and the
+pre-crypto key check bounds the verification cost to at most three operations with
+an allowed signer's own key, run off the event loop (UCA-8). The size cap alone does
+not bound that cost: a 16 KiB signature can carry a public key chosen to be slow to
+verify, which is why the key is checked first.
+
+### 2026-12-15 note: verification cost and the arm step
+
+The earlier text said the arm step "re-verifies under the broker lock" and that the
+size and pending-token caps bounded denial of service. Neither held: the arm step
+verified again *outside* the lock and then re-checked the entry under it, and the
+work was done on the event loop with a key the caller chose (UCA-8, CS-7). Now:
+
+- The public key inside the signature is compared with the allowed signers' keys
+  before anything else; a different key, or a certificate, is refused without any
+  cryptography. A signature carrying a certificate was accepted before only when the
+  certificate's key was itself listed; list the key and sign without the
+  certificate (`cert-authority` entries were never supported).
+- The signature is verified once per accepted encoding (at most three), for the first
+  principal listed with that key whose entry admits the namespace and the current
+  time, the same principal the earlier loop returned.
+- `operation_confirm` verifies once, in a worker thread. The broker remembers the
+  verified signature's SHA-256 and principal on the token's entry; the arm step arms
+  only when the same signature was verified for that entry, re-checking under the lock
+  that the token is live and the client's. A signature that did not verify is not
+  verified again.
 
 ## Consequences
 

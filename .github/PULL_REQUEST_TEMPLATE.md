@@ -62,8 +62,8 @@ If ticked, also confirm:
       in runbook §3.3 was walked).
 - [ ] Audit-record fields unchanged (`ts, tool, tier, denied, args,
       output_sha256, output_len, exit_code`, plus the optional `request_id`,
-      `client_id`, `action`, `content`, `escaped` and chain fields); output body still
-      hashed only.
+      `client_id`, `action`, `content`, `confirm_consumed`, `escaped` and chain
+      fields); output body still hashed only.
 - [ ] `policy_text` passed to `Relay.run()` covers every byte the
       executor will see (command + stdin + env_json + script body).
 - [ ] Redaction patterns have paired over-scrub and under-scrub tests.

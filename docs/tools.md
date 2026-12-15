@@ -144,7 +144,11 @@ admitted it. At most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) calls wait; a c
 that returns `[REFUSED - not started: every execution slot is busy and N calls already wait
 (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]` with the `isError` flag, never runs, and is
 audited as `queue_full`. The command's `timeout` starts when the call starts, not while it
-waits. A call cancelled while waiting never runs and is audited as `cancelled_queued`. Every other tool (session I/O and `session_kill`, listings,
+waits. A call cancelled while waiting never runs and is audited as `cancelled_queued`. A
+confirmed Tier-3 call (`operation_confirm`) that is refused or cancelled this way has used
+its token: the refusal ends `its Tier-3 confirmation was used; re-issue it later and confirm
+again` instead of `retry later`, and either record adds `confirm_consumed: true` and the
+call's file binding (`content`). Every other tool (session I/O and `session_kill`, listings,
 `server_info`, `audit_tail`, `operation_confirm`, spawns and forwards) never waits, so the
 server can always be inspected and work stopped. `server_info.execution` and the
 `relay_shell_execution_*` metrics show occupancy.
@@ -383,6 +387,14 @@ log (only a short fingerprint). When the broker is disabled, this reports so
 and changes nothing. Tier 0 (it arms ephemeral state and authorizes nothing on
 its own; the retried call is re-classified and re-admitted from scratch).
 
+One client (one OAuth identity; without OAuth, all callers share one) holds at most 64
+pending tokens; a further plan replaces that client's own oldest un-armed token. When every
+token the client holds (or every token on the server, at most 256) is already armed, the
+Tier-3 call is refused with `[REFUSED tier 3 (IRREVERSIBLE): too many pending confirmations,
+all already confirmed; ...]` and the `isError` flag, audited `action=confirm_full` with
+`denied: true`, instead of returning a token that could not be kept. Complete the confirmed
+calls or let them expire, then re-issue.
+
 The plan lists the local files the token is bound to (the script of an interpreter, the
 file of `source`, a program run by path, the `if=` input of `dd`) with a short SHA-256, and
 the references it could not bind with the reason (not found, an expansion such as `$VAR`, on
@@ -400,10 +412,14 @@ operator signs it on their own machine with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and the client passes the
 `.sig` contents as `signature`. Only a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` and
 only a signature over that token's own challenge arm it; the reply names the approving
-principal, and the audit record adds `approver` and `signature_sha256`.
+principal, and the audit record adds `approver` and `signature_sha256`. A signature whose
+key is not in the allowed-signers file, or that carries a certificate, is refused before any
+cryptography; sign with the listed key itself. The signature is verified once, in a worker
+thread.
 
 Tests: `tests/test_broker.py`, `tests/test_broker_client_binding.py`,
 `tests/test_confirm_signature.py`, `tests/test_confirm_content_binding.py`,
+`tests/test_confirm_bounds.py`,
 `tests/test_tool_wrappers.py`.
 
 ## Resources

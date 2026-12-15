@@ -55,14 +55,18 @@ ones.
    `action: "cancelled_queued"` and the output `[CANCELLED - not started: queued for an
    execution slot]`, and counted with `outcome="cancelled_queued"`. It has no `intent`
    record and no effects. A Tier-3 token it consumed stays consumed: the operation must be
-   confirmed again (fails closed).
+   confirmed again (fails closed). Such a record adds `confirm_consumed: true` and the
+   call's file binding (`content`, ADR 0020) (2026-12-15).
 5. **The queue is bounded.** At most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64, range
    0..4096) calls wait. A call that would join a full queue is refused before anything of
    it is retained: one audit record with `action: "queue_full"` and the output
    `[REFUSED - not started: every execution slot is busy and N calls already wait
    (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]`, the `isError` flag, and
    `outcome="queue_full"`. Like a cancelled waiter it never started and has no `intent`
-   record, and a Tier-3 token it consumed stays consumed. `0` means a call never waits.
+   record, and a Tier-3 token it consumed stays consumed. For such a confirmed call the
+   text ends `its Tier-3 confirmation was used; re-issue it later and confirm again`
+   instead of `retry later`, and the record adds `confirm_consumed: true` and `content`
+   (2026-12-15); other records are unchanged. `0` means a call never waits.
    The default is far above what an attended session queues: it bounds what waiting calls
    can hold (64 × 2 MiB of arguments with the default input limit), not ordinary use.
 6. **Occupancy is reported, not judged.** `server_info.limits.max_concurrent_calls` and
@@ -159,7 +163,16 @@ occupancy gauges and the audit records.
   the lane. CS-2: a limit set too low makes ordinary attended use queue; the occupancy
   gauges and `server_info.execution` show it. CS-3: a client that retries a `queue_full`
   refusal at once adds to the burst; the text says to retry later, and the refusal costs no
-  slot and no stored arguments.
+  slot and no stored arguments. CS-4 (stale feedback, 2026-12-15): a confirmed Tier-3 call
+  refused `queue_full` or cancelled while queued has used its single-use token, but the
+  text said only "retry later" and the record carried no confirmation marker, so the
+  client's retry met a fresh challenge (a new operator signature in signature mode) it was
+  not told to expect, and the trail did not show that a confirmation was spent. SC-8: the
+  text says to confirm again and the record carries `confirm_consumed: true` and the file
+  binding; records of calls that used no token are byte-identical. Verified by
+  `tests/test_confirm_bounds.py::test_confirmed_call_refused_by_a_full_queue_asks_for_a_new_confirmation`,
+  `test_confirmed_call_cancelled_while_queued_is_marked` and
+  `test_unconfirmed_lane_refusal_records_are_unchanged`.
 - **Residuals.** The lane bounds the number of calls, not their cost. A single call can
   still use its full timeout and output budget, and transfers with `timeout=0` can hold a
   slot for as long as they run.

@@ -103,11 +103,13 @@ jq -c 'keys' "$AUDIT" | sort -u
 Every record must contain `ts, tool, tier, denied, args, output_sha256,
 output_len, exit_code` at minimum; a missing required field is an audit
 regression. `request_id`, `client_id`, and `action` are context-dependent and
-may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` only under
+may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` /
+`confirm_full` only under
 the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
 adds `content` (the file binding) to those records when the command names local files;
 `cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while
-the call waited for an execution slot (ADR 0017); `intent` appears only under the
+the call waited for an execution slot (ADR 0017); a `queue_full` or `cancelled_queued`
+record of a confirmed call adds `confirm_consumed: true` (and `content`); `intent` appears only under the
 opt-in write-ahead record `RELAY_SHELL_AUDIT_INTENT`. The default-off broker
 keeps the record byte-identical (no `action` field). `escaped: true` marks a record
 that held a lone surrogate (an undecodable file name): its backslashes are written as

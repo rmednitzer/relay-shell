@@ -708,6 +708,9 @@ any other (§8c); the bound files are hashed again just before the work starts, 
 refuses the call (audited `action=confirm_stale`; the token stays consumed). This is
 an added safeguard, never a bypass (the deny list and mode policy still run first), so it
 composes with any mode. Default off keeps the audit record byte-identical.
+One client holds at most 64 pending tokens (the server at most 256); when its share is all
+armed, a further Tier-3 call is refused (`action=confirm_full`) until those calls run or
+expire.
 `server_info.confirm` reports the live posture (`tier3`, `ttl`, `pending` token count,
 `approval`, `signers`).
 
@@ -739,7 +742,9 @@ arguments and the expiry), signs it with
 off the relay (a hardware `-sk` key adds touch). The file is read once at startup; any
 unparsable line, wildcard principal, `cert-authority` entry or group/other-writable file
 refuses startup (`relay-shell --check-config` reports it), and so does `signature` without
-`RELAY_SHELL_CONFIRM_TIER3=true` or without a signers file. A service account with root can
+`RELAY_SHELL_CONFIRM_TIER3=true` or without a signers file. Sign with a key listed in the
+file itself, not with a certificate for it: a signature whose embedded key is not listed is
+refused before any cryptography. A service account with root can
 still replace the file and restart the service, so cover the file with AIDE or the drift
 check and compare `server_info.confirm.signers` fingerprints after restarts.
 
@@ -952,8 +957,8 @@ metrics are for dashboards only and reset on restart.
 | `relay_shell_execution_queued`               | gauge   | Run-to-completion calls waiting for a slot. Sustained non-zero means the limit is too low for the load. |
 
 `outcome` is one of `ok` (work returned, a non-zero exit included), `denied`
-(refused without running: the policy, `RELAY_SHELL_MAX_INPUT`, or a stale Tier-3
-confirmation), `error` (the call ran but did not complete: its work raised, it timed out, or an SSH
+(refused without running: the policy, `RELAY_SHELL_MAX_INPUT`, a stale Tier-3
+confirmation, or too many pending confirmations), `error` (the call ran but did not complete: its work raised, it timed out, or an SSH
 connection was lost after the command was sent, an "outcome unknown" result; such a call also
 carries the `isError` flag; ADR 0016, ADR 0018, ADR 0021),
 `cancelled` (the call was cancelled or the client disconnected),
