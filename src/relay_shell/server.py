@@ -617,11 +617,13 @@ class Relay:
         ``audit``: the sink is open and has not degraded (ADR 0006), so calls are
         being recorded. ``auth_state`` (only with OAuth on): the token-store
         directory is a private directory the relay can use, the same condition
-        the store itself fails closed on. Readiness reports; it never refuses a call.
+        the store itself fails closed on, checked on the path the store opens: ``~`` is
+        expanded as the store expands it. Readiness reports; it never refuses a call.
         """
         checks: dict[str, bool] = {"audit": not self.audit.degraded}
         if self.settings.transport == "http" and self.settings.auth_enabled:
-            checks["auth_state"] = _private_dir_usable(self.settings.auth_state_dir)
+            state_dir = str(Path(self.settings.auth_state_dir).expanduser())
+            checks["auth_state"] = _private_dir_usable(state_dir)
         return {"ready": all(checks.values()), "checks": checks}
 
     def clamp_timeout(self, timeout: int) -> int:

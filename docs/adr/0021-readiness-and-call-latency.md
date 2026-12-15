@@ -37,7 +37,8 @@ metrics that never record arguments or bodies.
    - `audit`: the audit sink is open and not degraded;
    - `auth_state` (only with OAuth on): the token-store directory is a real directory, not
      group- or world-accessible, that the relay can read, write and search. This is the
-     condition the store itself fails closed on.
+     condition the store itself fails closed on, checked on the path the store opens (`~`
+     expanded as the store expands it).
 
    Checks are computed on each request; they are a few attribute reads and one `lstat`.
 3. Both routes are mounted like `/metrics`: outside OAuth, behind the edge's client-CIDR gate
@@ -93,8 +94,9 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
 - **Constraints.**
   - SC-1 (UCA-1): `audit` is false when the sink is degraded; status 503. Verified by
     `tests/test_readiness_latency.py::test_degraded_audit_is_not_ready`.
-  - SC-2 (UCA-2): `auth_state` follows the directory's existence, mode and access. Verified by
-    `test_auth_state_check_follows_the_store_directory`.
+  - SC-2 (UCA-2): `auth_state` follows the directory's existence, mode and access, at the
+    path the store opens. Verified by `test_auth_state_check_follows_the_store_directory` and
+    `test_auth_state_check_expands_the_home_directory`.
   - SC-3 (UCA-3): calls run while not ready. Verified by `test_degraded_audit_is_not_ready`.
   - SC-4 (UCA-4): bodies carry booleans only. Verified by
     `test_readiness_body_carries_no_paths`.

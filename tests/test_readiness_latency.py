@@ -104,6 +104,21 @@ async def test_auth_state_check_follows_the_store_directory(tmp_path: Path) -> N
     assert resp.status_code == 503
 
 
+async def test_auth_state_check_expands_the_home_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The store expands `~`, so readiness must check the same directory, not a
+    # literal "~/..." path relative to the service's working directory.
+    home = tmp_path / "home"
+    (home / "relay-oauth").mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    cfg = _oauth_settings(tmp_path).model_copy(update={"auth_state_dir": "~/relay-oauth"})
+    resp = await _get(build_server(cfg), "/readyz")
+    assert resp.status_code == 200
+    assert resp.json()["checks"]["auth_state"] is True
+
+
 async def test_readiness_body_carries_no_paths(tmp_path: Path) -> None:
     mcp = build_server(_oauth_settings(tmp_path))
     body = (await _get(mcp, "/readyz")).text

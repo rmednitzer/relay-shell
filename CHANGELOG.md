@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - Readiness endpoint and call-latency metrics (ADR 0021). The HTTP transport serves
   `GET /healthz` (liveness) and `GET /readyz` (200 or 503 with boolean checks: the audit
-  sink is not degraded and, with OAuth on, the token-store directory is usable). Readiness
+  sink is not degraded and, with OAuth on, the token-store directory is usable, `~` expanded
+  as the store expands it). Readiness
   never refuses a call. `scripts/healthcheck.sh --ready` probes it, and the host health
   collector exports it as `relay_app_ready` (`RELAY_MONITOR_READY_URL`). `/metrics` gains
   `relay_shell_tool_call_duration_seconds{tool,outcome}` and
