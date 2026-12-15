@@ -141,7 +141,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
 | `binding` | Finds the local files a Tier-3 command runs or reads, hashes them within bounds and lists the references it cannot bind; the runner folds the result into the confirmation and re-checks it before the call runs ([ADR 0020](adr/0020-confirmation-content-binding.md)). |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
-| `metrics` | In-memory Prometheus counter + gauge registry rendered at `GET /metrics` (HTTP only). |
+| `metrics` | In-memory Prometheus counter, gauge and histogram registry rendered at `GET /metrics` (HTTP only); call duration and execution-slot wait histograms ([ADR 0021](adr/0021-readiness-and-call-latency.md)). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
 | `seccomp` | Opt-in, audit-only seccomp-notify channel: a version-pinned BPF filter + per-spawn supervisor that appends `syscall_notify` lines for a spawned child's syscalls, never blocking. Covers one-shot executors and local PTY sessions (the transport adopts the monitor for the session's lifetime). `CAP_SYS_ADMIN`-gated, Linux/`x86_64` ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)). |
 | `errors` | Error types and the uniform `[ERROR: ...]` formatter. |
@@ -226,8 +226,9 @@ produced.
 - **streamable-HTTP**: binds loopback by design; terminate TLS and restrict by
   IP at a reverse proxy (see `deployment.md`). OAuth 2.1 is optional and only
   constructed for this transport. The HTTP transport also mounts a
-  `GET /metrics` route (Prometheus text exposition); the route bypasses
-  OAuth by design and is firewalled by the edge CIDR allowlist.
+  `GET /metrics` route (Prometheus text exposition) and the `GET /healthz` /
+  `GET /readyz` liveness and readiness routes (ADR 0021); the routes bypass
+  OAuth by design and are firewalled by the edge CIDR allowlist.
 
 ## Security model
 
