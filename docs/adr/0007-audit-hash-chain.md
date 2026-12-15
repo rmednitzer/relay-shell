@@ -8,8 +8,9 @@
   anchor described under "Restart- and rotation-safe" is the fallback when the lock file
   cannot be opened.
 - Amended 2026-12-15 (relay-shell 0.6.0): the chain input is strict UTF-8 and the logger
-  escapes lone surrogates; a torn last line is terminated before the next append. See
-  "Lone surrogates, truncation and torn appends".
+  escapes lone surrogates (and, in such a record, backslashes); a torn last line is
+  terminated before the next append, and a line that is not JSON fails verification even
+  before the first chained record. See "Lone surrogates, truncation and torn appends".
 
 ## Context
 
@@ -308,12 +309,19 @@ verifier repeated that and passed; the strict off-host verifier could not encode
 and abandoned the segment, so every run failed until logrotate pruned it. `replace` also
 made the hash non-injective: `s\udcff`, `s\udc80` and `s?` hash alike.
 
-- **Record time.** The logger escapes every lone surrogate in a record's strings, keys and
-  `str()` fallbacks before formatting and hashing, in every format: U+DC80..U+DCFF as
+- **Record time.** If any string, key or `str()` fallback of a record holds a lone
+  surrogate, the logger escapes every string, key and `str()` fallback of that record
+  before formatting and hashing, in every format: a backslash as `\\`, U+DC80..U+DCFF as
   `\xNN`, the byte it stands for (the text `os.fsencode(name).decode("utf-8",
-  "backslashreplace")` gives), any other as `\uDXXX`. A record without one is unchanged.
-  The escape is readable, not reversible in general: a name that really contains the text
-  `\xff` is written the same way.
+  "backslashreplace")` gives for a name without a backslash), any other as `\uDXXX`; and
+  the record gains a top-level `"escaped": true`. A record without a lone surrogate is
+  unchanged, byte for byte, and has no `escaped` field. Doubling the backslash makes the
+  escape injective and reversible within the record: a name that really contains the text
+  `\xff` is written `\\xff`, so it can never become the same key as a name ending in the
+  undecodable byte 0xFF (`\xff`). Escaping surrogates alone collapsed two such keys of
+  the content binding's `bound` map into one entry, losing one file's digest while both
+  verifiers passed. The verifiers hash the record as written and need no rule of their own
+  for this.
 - **The rule, version 2 (relay-shell 0.6.0).** `chain = SHA-256(prev || canonical)` with the
   input encoded as **strict** UTF-8. For every record without a lone surrogate, which is
   every record 0.6.0 and later write, this is byte-for-byte the version 1 rule, so existing
@@ -337,6 +345,19 @@ line; the off-host verifier reports it once and does not check the next record's
 against the record before it. Unchained logs, and chained ones without the cross-process
 lock, are not repaired: without the lock the fragment could be another process's append in
 progress.
+
+If the torn append was the first record of a fresh log, there is no complete record to
+continue from, so the next record starts at genesis right after the fragment. `verify_chain`
+used to skip every line before the first chained record as legacy history, so that log
+verified as intact and genesis-anchored although a record was lost. Both verifiers now
+treat a line that is not JSON as a break wherever it is, before the first chained record
+too: `--verify-audit` fails at that line (`invalid JSON before the first chained record`),
+and the off-host verifier reports it as `invalid JSON` (it already did; only the last line
+of the live `audit.jsonl` is tolerated there as an append in progress). Unchained JSON
+records before the chain, written before chaining was enabled, are still skipped. A log
+that holds other non-JSON lines before its chain (CEF or LEEF records from before a format
+change) now fails `--verify-audit`; verify the chain from the segment after the next
+rotation.
 
 Verification: `tests/test_audit_integrity.py` and the AU-2 / AU-5 tests in
 `tests/test_evidence_deploy.py`.

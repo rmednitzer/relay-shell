@@ -108,7 +108,10 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
     reuses the lost records' `seq` values, so the chain verifies without them (H-3).
   - UCA-8 (provided unsafely, 2026-12-15): an append is written onto the partial last line
     an interrupted append left, so both records are lost to a parser and a restart begins a
-    genesis seam that cannot be approved (H-1, H-3).
+    genesis seam that cannot be approved (H-1, H-3). When the torn append was the first
+    record of a fresh log, the repair has no complete record to continue from and the next
+    record starts at genesis after the fragment; a verifier that skips the fragment as
+    legacy history passes the log as complete (H-3).
 - **Constraints.**
   - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
     Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
@@ -139,10 +142,13 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
     `test_a_clean_copytruncate_continues_and_does_not_degrade` and the SC-1 tests.
   - SC-8 (UCA-8): under both locks, an append first ends a partial last line with a newline
     and marks the sink degraded; a restart continues from the last complete record before
-    such a fragment (ADR 0007, "Lone surrogates, truncation and torn appends"). Verified by
-    `test_a_torn_append_is_terminated_after_a_restart`,
+    such a fragment (ADR 0007, "Lone surrogates, truncation and torn appends"). Both
+    verifiers report a line that is not JSON wherever it is, before the first chained record
+    too, so a fragment with no complete record before it still fails verification. Verified
+    by `test_a_torn_append_is_terminated_after_a_restart`,
     `test_a_torn_append_in_a_running_logger_stays_one_invalid_line`,
-    `test_a_complete_last_record_without_a_newline_is_continued` and
+    `test_a_complete_last_record_without_a_newline_is_continued`,
+    `test_a_torn_first_append_is_reported_by_both_verifiers` and
     `tests/test_evidence_deploy.py::test_verifier_reports_a_torn_line_once`.
 - **Causal scenarios.** CS-1: an operator runs two MCP clients against one host; both start
   relay-shell over stdio with the chain on; their interleaved records fork the chain, and the

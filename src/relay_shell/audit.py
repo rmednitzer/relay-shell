@@ -54,10 +54,17 @@ _I64_SIGN_BIT = 1 << 63
 # name (U+DC80..U+DCFF) and what a client's JSON `\ud800` escape decodes to. It has no
 # UTF-8 encoding, so a record holding one cannot be hashed or shipped exactly (AU-2).
 _SURROGATE = re.compile("[\ud800-\udfff]")
+# What an escaped record rewrites: every backslash and every lone surrogate.
+_ESCAPED_CHAR = re.compile("[\\\\\ud800-\udfff]")
+# Top-level field present (``true``) only on a record whose text was escaped (ADR 0007).
+ESCAPED_FIELD = "escaped"
 
 
-def _surrogate_escape(match: re.Match[str]) -> str:
-    code = ord(match.group())
+def _escape_char(match: re.Match[str]) -> str:
+    char = match.group()
+    if char == "\\":
+        return "\\\\"
+    code = ord(char)
     if 0xDC80 <= code <= 0xDCFF:
         # The undecodable byte itself, as `os.fsencode(name).decode("utf-8",
         # "backslashreplace")` writes it: "s\udcff" becomes "s\\xff".
@@ -65,38 +72,66 @@ def _surrogate_escape(match: re.Match[str]) -> str:
     return f"\\u{code:04x}"
 
 
-def _escape_surrogates(text: str) -> str:
-    """Return ``text`` with every lone surrogate written as a backslash escape (AU-2)."""
-    if text.isascii() or _SURROGATE.search(text) is None:
-        return text
-    return _SURROGATE.sub(_surrogate_escape, text)
+def _escape_text(text: str) -> str:
+    """Return ``text`` with each backslash doubled and each lone surrogate escaped.
+
+    Applied to every string of a record that holds a lone surrogate, so the escape is
+    injective: a literal ``\\xff`` becomes ``\\\\xff`` and can never equal the ``\\xff``
+    an undecodable byte becomes. Always returns a plain ``str``.
+    """
+    return _ESCAPED_CHAR.sub(_escape_char, str.__str__(text))
 
 
-def _clean_record(value: Any) -> Any:
-    """Return ``value`` with no lone surrogate in any string, key or ``str()`` fallback.
+def _has_surrogate(value: Any) -> bool:
+    """True if a string, key or ``str()`` fallback anywhere in ``value`` has a lone surrogate."""
+    if isinstance(value, str):
+        return not value.isascii() and _SURROGATE.search(value) is not None
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and _has_surrogate(k)) or _has_surrogate(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_has_surrogate(v) for v in value)
+    # json.dumps(default=str) writes str(value).
+    return _has_surrogate(str(value))
+
+
+def _escape_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _escape_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, dict):
+        return {
+            (_escape_text(k) if isinstance(k, str) else k): _escape_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_escape_value(v) for v in value]
+    # json.dumps(default=str) would write str(value); escape that text.
+    return _escape_text(str(value))
+
+
+def _clean_record(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return ``entry`` with no lone surrogate in any string, key or ``str()`` fallback.
 
     Records are written as UTF-8 and the chain hashes their UTF-8 form, so a lone
     surrogate (an undecodable file name the content binding resolved, or a ``\\udcff``
     escape a client sent) must not reach either: it was written as a JSON escape that
     decodes back to the surrogate, hashed lossily as ``?`` and rejected by the strict
-    off-host verifier. A value without one is returned unchanged, so every other record
-    is byte-identical (ADR 0007, "Lone surrogates").
+    off-host verifier. A record without one is returned as it is, so every other record
+    is byte-identical. A record with one has every string, key and ``str()`` fallback
+    escaped by :func:`_escape_text` (backslashes too, so two different keys never become
+    one and drop an entry) and gains ``"escaped": true`` (ADR 0007, "Lone surrogates").
     """
-    if isinstance(value, str):
-        return _escape_surrogates(value)
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, dict):
-        return {
-            (_escape_surrogates(k) if isinstance(k, str) else k): _clean_record(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_clean_record(v) for v in value]
-    # json.dumps(default=str) writes str(value); clean that text if it needs it.
-    text = str(value)
-    cleaned = _escape_surrogates(text)
-    return value if cleaned is text else cleaned
+    if not _has_surrogate(entry):
+        return entry
+    escaped: dict[str, Any] = _escape_value(entry)
+    escaped[ESCAPED_FIELD] = True
+    return escaped
 
 
 def _format_jsonl(entry: dict[str, Any]) -> str:
@@ -392,11 +427,14 @@ class ChainResult:
 def verify_chain(path: str) -> ChainResult:
     """Verify the hash chain of an audit ``jsonl`` file.
 
-    Walks the file once, skipping any leading legacy (unchained) records,
+    Walks the file once, skipping any leading legacy (unchained) JSON records,
     and verifies that from the first chained record to EOF the chain is
     internally consistent: each ``seq`` increments by one, each ``prev``
     equals the previous record's ``chain``, and each record's body
-    recomputes to its stated ``chain``.
+    recomputes to its stated ``chain``. A line that is not JSON is a break
+    anywhere, before the first chained record too: there it is most likely
+    the fragment of an interrupted first append, whose record is lost (ADR
+    0007, "Torn appends").
 
     What this proves, and what it does NOT (a keyless single-file chain):
     it proves the records from the first surviving one to the last are
@@ -439,16 +477,19 @@ def verify_chain(path: str) -> ChainResult:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
+                    # A line that is not JSON is a break wherever it is. Before the first
+                    # chained record it is most likely the fragment of an interrupted
+                    # first append: the record it held is lost, and the chain the relay
+                    # then starts at genesis would otherwise verify as complete.
                     if started:
-                        return ChainResult(
-                            False,
-                            records,
-                            start_seq,
-                            start_prev,
-                            lineno,
-                            f"line {lineno}: invalid JSON inside the chained region",
+                        reason = f"line {lineno}: invalid JSON inside the chained region"
+                    else:
+                        reason = (
+                            f"line {lineno}: invalid JSON before the first chained record "
+                            "(the fragment of an interrupted append, whose record is lost, "
+                            "or a line that is not a JSON audit record)"
                         )
-                    continue
+                    return ChainResult(False, records, start_seq, start_prev, lineno, reason)
                 if not _is_chained(rec):
                     if started:
                         return ChainResult(

@@ -40,7 +40,8 @@ A shipper that meets the project's audit posture must:
    truncation. Records are already bounded by the relay
    (`output_sha256` + `output_len`, never the body). Every record is valid
    UTF-8: since 0.6.0 the relay writes an undecodable file-name byte as the
-   text `\xNN` and any other lone surrogate as `\uDXXX`
+   text `\xNN` and any other lone surrogate as `\uDXXX`; such a record also
+   has every backslash written as `\\` and carries `"escaped": true`
    ([ADR 0007](adr/0007-audit-hash-chain.md)), so a strict UTF-8 pipeline
    neither rejects nor rewrites a record, and a re-verified chain hash matches.
    A line that does not parse in the middle of the file is the fragment of an

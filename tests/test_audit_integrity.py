@@ -2,17 +2,22 @@
 
 - AU-2: a lone surrogate (an undecodable file name, a client's ``\\udcff`` escape) is
   escaped at record time, so a record is valid UTF-8 and its chain hash binds its text.
+  The escape doubles backslashes in such a record, so two keys never collapse (A1).
 - AU-3: a running logger never moves its chain anchor backwards, so a truncation or a
   record lost in a copytruncate window leaves a visible seam instead of reused ``seq``s.
 - AU-4: ``audit_tail`` reads backward in linear time, at most ``TAIL_MAX_BYTES``.
-- AU-5: a partial last line (an interrupted append) is terminated before the next record.
+- AU-5: a partial last line (an interrupted append) is terminated before the next record,
+  and a fragment before the first chained record fails verification (A2).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -76,9 +81,89 @@ def test_undecodable_file_name_is_escaped_and_the_chain_verifies(tmp_path: Path)
 def test_surrogate_escape_matches_fsencode_backslashreplace() -> None:
     raw = b"/srv/data/\xff\xfe-\xc3"
     name = os.fsdecode(raw)
-    escape = audit_mod._escape_surrogates
+    escape = audit_mod._escape_text
     assert escape(name) == os.fsencode(name).decode("utf-8", "backslashreplace")
     assert escape("plain é ✓ \u2028") == "plain é ✓ \u2028"
+
+
+def test_backslashes_are_doubled_only_alongside_a_surrogate() -> None:
+    escape = audit_mod._escape_text
+    assert escape("C:\\x\\\ud800") == "C:\\\\x\\\\\\ud800"
+    entry = {"args": {"command": "printf '\\n'"}}
+    assert audit_mod._clean_record(entry) is entry  # no surrogate: untouched
+
+
+def _bound_record(log: AuditLogger, bound: dict[str, str]) -> None:
+    log.record(
+        tool="shell_exec",
+        args={"command": "bash /srv/data/run.sh"},
+        output="",
+        exit_code=None,
+        tier=3,
+        action="confirm_plan",
+        content={"bound": bound},
+    )
+
+
+def _load_evidence_verifier() -> Any:
+    script = Path(__file__).parents[1] / "deploy/evidence/relay-audit-evidence.py"
+    spec = importlib.util.spec_from_file_location("relay_audit_evidence_integrity", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_colliding_bound_file_names_both_survive(tmp_path: Path) -> None:
+    # A1: a file name ending in an undecodable byte and a different file whose name holds
+    # the literal text `\xff` were both written as "s\\xff", so the record kept one entry
+    # and lost the other file's digest, and both verifiers still passed.
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(str(path), chain=True)
+    undecodable = os.fsdecode(b"/srv/data/s\xff")
+    literal = "/srv/data/s\\xff"
+    _bound_record(log, {undecodable: "sha256:" + "a" * 64, literal: "sha256:" + "b" * 64})
+    (row,) = _rows(path)
+    assert row["content"]["bound"] == {
+        "/srv/data/s\\xff": "sha256:" + "a" * 64,  # the undecodable byte
+        "/srv/data/s\\\\xff": "sha256:" + "b" * 64,  # the literal backslash, doubled
+    }
+    assert row[audit_mod.ESCAPED_FIELD] is True
+    assert row["args"]["command"] == "bash /srv/data/run.sh"
+    assert not _has_surrogate(row)
+    path.read_bytes().decode("utf-8")
+    assert verify_chain(str(path)).ok
+    evidence = _load_evidence_verifier()
+    assert evidence.canonical_chain(row["prev"], row) == row["chain"]
+
+
+def test_a_record_without_a_surrogate_is_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Backslashes are doubled only in a record that held a lone surrogate: every other
+    # record, one with a literal `\xff` included, is written and hashed exactly as before.
+    monkeypatch.setattr(audit_mod, "now_iso", lambda: "2026-12-15T09:00:00+00:00")
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(str(path), chain=True)
+    bound = {"/srv/data/s\\xff": "sha256:" + "b" * 64, "/srv/data/\\é ✓": "sha256:" + "c" * 64}
+    _bound_record(log, bound)
+    expected: dict[str, Any] = {
+        "ts": "2026-12-15T09:00:00+00:00",
+        "tool": "shell_exec",
+        "tier": 3,
+        "denied": False,
+        "args": {"command": "bash /srv/data/run.sh"},
+        "output_sha256": sha256_hex(""),
+        "output_len": 0,
+        "exit_code": None,
+        "action": "confirm_plan",
+        "content": {"bound": bound},
+        "seq": 0,
+        "prev": _GENESIS,
+    }
+    canonical = json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    expected["chain"] = sha256_hex(_GENESIS + canonical)
+    assert path.read_bytes() == (json.dumps(expected, ensure_ascii=False) + "\n").encode()
 
 
 def test_a_record_without_surrogates_hashes_as_before(tmp_path: Path) -> None:
@@ -272,6 +357,48 @@ def test_a_torn_append_in_a_running_logger_stays_one_invalid_line(
     assert len(lines) == 3
     assert json.loads(lines[2])["seq"] == 2  # the lost seq 1 stays a gap
     assert log.degraded
+
+
+def test_a_torn_first_append_is_reported_by_both_verifiers(tmp_path: Path) -> None:
+    # A2: the first append to a fresh chained log is cut short, so no complete record
+    # exists; after a restart the relay ends the fragment and starts at genesis. The
+    # fragment used to be skipped as legacy history, so `--verify-audit` passed a log
+    # that had lost a record.
+    from relay_shell.__main__ import _verify_audit
+
+    path = tmp_path / "audit.jsonl"
+    AuditLogger(str(path), chain=True).close()
+    fragment = '{"ts": "2026-12-15T09:00:00+00:00", "tool": "shell_e'
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(fragment)  # the process died mid-append
+    restarted = AuditLogger(str(path), chain=True)
+    _record(restarted, "uptime")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == fragment
+    assert json.loads(lines[1])["seq"] == 0
+    assert restarted.degraded and "partial record" in restarted.degraded_reason
+
+    result = verify_chain(str(path))
+    assert not result.ok and result.broken_at == 1
+    assert "before the first chained record" in result.reason
+    assert _verify_audit(str(path), json_out=True) == 2
+
+    evidence = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).parents[1] / "deploy/evidence/relay-audit-evidence.py"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "RELAY_AUDIT_LOG_DIR": str(tmp_path),
+            "RELAY_AUDIT_APPROVALS": str(tmp_path / "no-approvals.json"),
+        },
+    )
+    assert evidence.returncode == 1
+    assert "audit.jsonl:1: invalid JSON" in evidence.stderr
 
 
 def test_a_complete_last_record_without_a_newline_is_continued(tmp_path: Path) -> None:
