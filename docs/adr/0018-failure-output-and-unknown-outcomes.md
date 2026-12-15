@@ -79,6 +79,8 @@ never logged (`docs/architecture.md`, request lifecycle step 5).
 - Above the capture cap, the reported total in the runner's marker is the size of the captured
   text, not of everything the command printed; the `[... K bytes not kept ...]` line names
   the rest. That was already so for successful calls (the cap dropped the rest silently).
+  Amended 2026-12-15: see the amendment below; the marker now names what the command printed
+  and a successful call cut by the capture cap is no longer silent.
 - A connection loss mid-command now reads as "outcome unknown", which tells a client not to
   retry a mutation blindly. A connection that was dead before the command was requested can
   also report it when asyncssh only notices at exec time; reporting a not-run command as
@@ -103,6 +105,9 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
     (H-2 → L-2).
   - UCA-4 (provided unsafely): reading a tail as the whole output and missing an earlier
     error (→ L-2).
+  - UCA-5 (provided unsafely): acting on a result whose structure misreports it: an
+    `ssh_fanout` object cut mid-string that no longer parses, or remote output that starts
+    `[ERROR: ` read as the relay's own failure text when no exit status arrived (→ L-2).
 - **Constraints.**
   - SC-1 (UCA-1): a failed call and a non-zero exit keep a bounded tail and a timeout keeps its
     partial output. Verified by `tests/test_failure_output.py` (runner, executors, fanout) and
@@ -118,12 +123,26 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
   - SC-4 (UCA-4): the marker names the total and the head and tail sizes, and the capture names
     the bytes not kept, so a partial view is always visibly partial. Verified by the
     property tests in `tests/test_failure_output.py` (`test_keep_tail_bounds_and_names_both_parts`)
-    and `test_capture_failure_view_names_the_gap`.
+    and `test_capture_failure_view_names_the_gap`. Amended 2026-12-15: output a capture cut
+    is marked with the true total even when the kept head fits the caller's limit, stderr it
+    left out is named, and `session_recv` consumes only the bytes whose text it returns.
+    Verified by `tests/test_partial_output.py` (`test_shell_exec_cut_by_the_capture_cap_is_marked`,
+    `test_shell_exec_marks_stderr_the_capture_left_out`,
+    `test_ssh_exec_cut_by_the_capture_cap_is_marked`,
+    `test_fanout_host_output_cut_by_the_capture_is_marked`,
+    `test_session_recv_returns_every_drained_byte`).
   - SC-5 (decisions 2 and 3): success output is unchanged and memory stays bounded. Verified
     by `tests/test_shell.py::test_run_command_success_over_cap_stays_head_only`,
     `tests/test_failure_output.py::test_ssh_success_over_cap_is_unchanged`,
     `test_runner_success_truncation_is_head_only` and
     `test_capture_head_budget_is_shared_and_tails_are_bounded`.
+  - SC-6 (UCA-5, added 2026-12-15): `ssh_fanout` bounds each host's output by its encoded JSON
+    size, so the object fits `RELAY_SHELL_MAX_OUTPUT` and parses whatever the hosts print; an
+    SSH result with no exit status starts with the relay-written `[exit unknown]`, so its body
+    is never read as relay text. Verified by `tests/test_partial_output.py`
+    (`test_fanout_result_fits_the_limit_and_parses`,
+    `test_ssh_exec_without_exit_status_is_never_read_as_relay_text`,
+    `test_fanout_without_exit_status_says_so`).
 - **Causal scenarios.** CS-1: a model sees `[exit 2]` and the first 64 KiB of a build log, and
   runs the build again with `| tail` to find the error (UCA-1, prevented by SC-1). CS-2: a
   deploy over SSH loses its connection after the remote side started; the client sees
@@ -132,6 +151,31 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
   command itself (stdio not line-buffered when piped) can hold back its last lines on a kill.
   A model can still retry an unknown outcome; the text tells it not to, nothing stops it
   (ADR 0013).
+
+## Amendment 2026-12-15 (0.6.0 pre-release audit)
+
+- **A cut success result is marked.** Decision 2 kept a successful call's head byte for byte,
+  but when the capture cap (`RELAY_SHELL_MAX_OUTPUT_HARD`) had already cut the output and the
+  call's budget was at least that large, the runner's truncation found nothing to cut and the
+  result carried no marker at all, against SC-4. The executors now return the captured text
+  together with what the command printed; the runner and `ssh_fanout` mark it
+  `[TRUNCATED - N bytes total, M shown]` with that true total whenever bytes were left out,
+  also when the head fits the budget. With `merge_stderr=false`, stderr left out (stdout
+  having filled the head) is named in the marker (`; stderr: K of N bytes not kept`).
+- **`ssh_fanout` always parses.** Each host's share of the budget is counted as its encoded
+  JSON string: escaping can make output several times larger (`\n` two bytes, a control or
+  non-ASCII character six), so a raw-byte share could push the object past the limit, where
+  the runner cut it mid-string. The envelope is measured exactly. A call whose hosts cannot
+  each get 128 bytes is refused with `[ERROR: ...]` before anything runs; with the default
+  budget that needs host names of several hundred characters.
+- **No exit status is said so.** An SSH command that ran to the end of its output but sent no
+  exit status (or whose channel outlived the wait for it) starts with `[exit unknown]`, written
+  by the relay. Before, its body went to the client unprefixed, and remote output starting
+  `[ERROR: ` or `[TIMEOUT after ` was flagged `isError` as if the relay had written it. It is a
+  result, not a failure, and keeps its tail like a failed call.
+- **`session_recv` loses nothing it drained.** It took `max_bytes` raw bytes, but an
+  undecodable byte becomes a three-byte U+FFFD, and the runner's limit then cut text that was
+  already gone from the buffer. It now consumes only the bytes whose text fits `max_bytes`.
 
 ## Alternatives considered
 

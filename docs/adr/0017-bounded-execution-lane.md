@@ -4,6 +4,9 @@
 - Date: 2026-12-14
 - Amended by ADR 0020 (2026-12-14): a confirmed Tier-3 call with bound files is checked again
   after it takes its slot, and is refused there if a bound file changed.
+- Amended 2026-12-15 (0.6.0 pre-release audit): a released slot is handed to the first waiter
+  inside `release()`, so a waiter that was given the slot but has not run yet no longer counts
+  as queued (UCA-8 / SC-8).
 
 ## Context
 
@@ -119,6 +122,10 @@ occupancy gauges and the audit records.
     (H-4).
   - UCA-7 (wrong order): a waiter counted only once it is admitted, so cancelled waiters
     never reach the Prometheus counter and overload is hidden from dashboards (H-2).
+  - UCA-8 (provided unsafely, added 2026-12-15): refusing a call as `queue_full` when the queue
+    is not full, because the waiter a released slot went to still counts as queued until it
+    runs (with a semaphore, a call arriving in that loop turn saw `queued == max_queued`)
+    (H-2).
 - **Constraints.**
   - SC-1 (UCA-1): at most `max_concurrent_calls` run-to-completion calls hold a slot.
     Verified by `tests/test_execution_lane.py::test_over_limit_calls_wait_and_control_tools_do_not`
@@ -140,6 +147,11 @@ occupancy gauges and the audit records.
     `test_call_past_the_queue_bound_is_refused_and_audited`.
   - SC-7 (UCA-7): the queue counter is bumped as a call joins the queue. Verified by
     `test_cancelled_waiters_are_counted_as_queued`.
+  - SC-8 (UCA-8): the lane keeps its own FIFO of waiters; `release()` hands the slot to the
+    first one that is still waiting, which leaves `queued` at that moment, and `in_flight`
+    stays unchanged. A waiter cancelled after the handover passes the slot on. Verified by
+    `tests/test_partial_output.py::test_handover_does_not_count_the_admitted_waiter_as_queued`
+    and `test_waiter_cancelled_after_the_handover_passes_the_slot_on`.
 - **Causal scenarios.** CS-1: a client retries on its own deadline while the first call is
   still queued and then runs: both may run. The first call's cancellation takes it out of
   the queue (SC-5 records that it never started) only if the client cancels it; a client

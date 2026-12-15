@@ -196,7 +196,12 @@ Tests: `tests/test_sessions.py`, `tests/test_tool_wrappers.py`.
 ### `ssh_exec`
 Run a command on a remote host; returns `[exit N]` + combined output. Params:
 `host`, `command`, `timeout=0` (`0` = `RELAY_SHELL_DEFAULT_TIMEOUT`), `user`, `port`,
-`key_path`, `known_hosts`, `jump`. Tier: heuristic from the command.
+`key_path`, `known_hosts`, `jump`. Tier: heuristic from the command. When the command ran to
+the end of its output but no exit status arrived (the server sent none, or the channel stayed
+open past the wait for it), the result starts with `[exit unknown]` instead: the relay wrote
+that line and everything after it is the remote output, so remote text that begins with
+`[ERROR: ` is never read as a relay error. It is a result, not a tool error (no `isError`),
+and like a failed call it keeps the end of long output.
 
 Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 
@@ -260,9 +265,14 @@ inventory). Returns one JSON object with per-host `exit_code` and (truncated) `o
 `concurrency` bounds how many SSH connections run at once (clamped to `[1, 32]`, default 8);
 `timeout` (default 30 s, clamped to `[1, RELAY_SHELL_MAX_TIMEOUT]`) bounds each host's
 connect and command, and a host that times out reports the same `outcome unknown` text as
-`ssh_exec`. The whole object fits `RELAY_SHELL_MAX_OUTPUT`: each host's output is cut to an
-equal share of it. A host whose command exits non-zero keeps the end of its output as well as
-the start; a host whose connection failed after the command was requested reports
+`ssh_exec`. The whole object fits `RELAY_SHELL_MAX_OUTPUT` and always parses: each host's
+output is cut to an equal share of it, measured as the encoded JSON string (escaping makes a
+newline two bytes and a non-ASCII character six), with its `[TRUNCATED ...]` marker inside the
+string. A call whose hosts cannot each get at least 128 bytes of that budget (a very small
+`RELAY_SHELL_MAX_OUTPUT` with many hosts) returns `[ERROR: N hosts leave too little of the
+...-byte output budget ...]` before anything runs; split the list. A host whose command exits
+non-zero, or whose exit status never arrived (`exit_code` null, output starting
+`[exit unknown]`), keeps the end of its output as well as the start; a host whose connection failed after the command was requested reports
 `[ERROR: OutcomeUnknownError: ...]` rather than `[UNREACHABLE: ...]`, because it may have run
 the command ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)). The host list is
 capped at 100 per call to bound the outbound burst. Tier classification reads `command`
@@ -304,7 +314,7 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 | tool | params | notes |
 |------|--------|-------|
 | `session_send` | `session_id`, `data`, `enter=true` | `enter` appends `\n`. The audit record omits `data` (keeping its length) when the session is at a secret prompt such as `sudo`'s; see `RELAY_SHELL_AUDIT_SESSION_INPUT` |
-| `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]`; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
+| `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]` and bounds the returned text in UTF-8 bytes (an undecodable byte becomes a three-byte U+FFFD); only the bytes returned leave the buffer, the rest wait for the next call; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
 | `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
 | `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; closing a local PTY escalates SIGTERM, SIGHUP after 0.5 s, SIGKILL at 5 s (including whatever is left of its process group; ADR 0012); `signal_name` is a real signal name with or without the `SIG` prefix (`TERM`, `SIGKILL`, `usr1`); anything else returns `[ERROR: RelayError: unknown signal ...]` and touches nothing |
 | `session_list` | - | active sessions with size/age/idle/byte counters |
@@ -501,9 +511,14 @@ Failures are bounded strings, never exceptions:
   text carries the same `outcome unknown` guidance as an SSH timeout. A refused channel (the
   server declined the session or the exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`:
   that command did not start.
-- `[ERROR: ExcType: message]` - any other failure.
+- `[ERROR: ExcType: message]` - any other failure. `ssh_check` and `ssh_fanout` with no hosts
+  (none passed and no inventory) and `ssh_keyscan` with an empty `hosts` return
+  `[ERROR: no hosts ...]`.
 - `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget; the first `M` bytes are
-  shown. For a failed call or a non-zero exit the marker sits between the start and the end of
+  shown. `N` is what the command printed, also when the output passed
+  `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran and only the kept head fits, so a cut result is
+  always marked. With `merge_stderr=false`, stderr the capture could not keep is named in the
+  marker (`; stderr: K of N bytes not kept`). For a failed call or a non-zero exit the marker sits between the start and the end of
   the output instead, `[TRUNCATED - N bytes total, H head + T tail shown]`, because the cause of
   a failure is usually in its last lines. A command whose output exceeded
   `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran also shows a `[... K bytes not kept ...]` line where
@@ -521,4 +536,5 @@ state before retrying a mutation. On `/metrics` the same split holds: a timed-ou
 call counts as `outcome="error"`, a refused one as `denied`, and a non-zero exit as `ok`
 ([ADR 0021](adr/0021-readiness-and-call-latency.md)).
 
-Tests: `tests/test_tool_error_flag.py`, `tests/test_failure_output.py`, `tests/test_errors.py`.
+Tests: `tests/test_tool_error_flag.py`, `tests/test_failure_output.py`, `tests/test_partial_output.py`,
+`tests/test_errors.py`.
