@@ -83,6 +83,33 @@ def _utf8_cut(data: bytes | bytearray, limit: int) -> int:
     return end if end > 0 and (data[end] & 0xC0) != 0x80 else limit
 
 
+def _take_decoded(data: bytes | bytearray, limit: int) -> tuple[int, str]:
+    """The bytes to consume from ``data`` and their text, which is at most ``limit``
+    UTF-8 bytes.
+
+    Invalid bytes decode to U+FFFD, three bytes each, so ``limit`` raw bytes can
+    decode to up to three times ``limit``. The largest prefix whose text fits is
+    found by bisection; at least one byte is taken so a read always progresses.
+    """
+    end = _utf8_cut(data, limit)
+    text = bytes(data[:end]).decode("utf-8", "replace")
+    if len(text.encode("utf-8")) <= limit:
+        return end, text
+    lo, hi = 0, end  # text(lo) fits, text(hi) does not
+    best = (0, "")
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        cut = _utf8_cut(data, mid)
+        candidate = bytes(data[:cut]).decode("utf-8", "replace")
+        if len(candidate.encode("utf-8")) <= limit:
+            lo, best = mid, (cut, candidate)
+        else:
+            hi = mid
+    if best[0] == 0:
+        return 1, bytes(data[:1]).decode("utf-8", "replace")
+    return best
+
+
 class Transport(Protocol):
     """The minimal contract a session backend must satisfy."""
 
@@ -460,9 +487,11 @@ class SessionRegistry:
             while True:
                 async with sess._lock:
                     if sess.buffer:
-                        take = bytes(sess.buffer[: _utf8_cut(sess.buffer, max_bytes)])
-                        del sess.buffer[: len(take)]
-                        text = take.decode("utf-8", "replace")
+                        # Consume only what is returned: the text, not the raw bytes,
+                        # must fit max_bytes, or the runner's limit would cut the end
+                        # of output already drained from the buffer.
+                        end, text = _take_decoded(sess.buffer, max_bytes)
+                        del sess.buffer[:end]
                         if not sess.buffer and not sess.closed:
                             sess._event.clear()
                         return text

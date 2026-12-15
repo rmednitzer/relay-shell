@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -62,13 +63,10 @@ class ExecutionLane:
         self.queued_total = 0
         self.refused_total = 0
         self.queue_wait_max_s = 0.0
-        self._semaphore: asyncio.Semaphore | None = None
-
-    def _sem(self) -> asyncio.Semaphore:
-        # Created on first use, inside the running loop.
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(self.limit)
-        return self._semaphore
+        # FIFO of waiters not yet granted a slot. A slot is handed to the first one
+        # inside release(), so `in_flight` and `queued` are exact at every point
+        # (a semaphore would count a woken waiter as queued until it runs).
+        self._waiters: deque[asyncio.Future[None]] = deque()
 
     async def acquire(self, on_wait: Callable[[], None] | None = None) -> float:
         """Wait for a slot; return the seconds spent waiting (0.0 when one was free).
@@ -79,35 +77,55 @@ class ExecutionLane:
         cancelled while waiting takes no slot and leaves the counters as they were
         before it arrived, apart from ``queued_total`` and the max wait.
         """
-        sem = self._sem()
-        if not sem.locked():
-            # A free slot and no one ahead: Semaphore.acquire returns without suspending.
-            await sem.acquire()
+        if self.in_flight < self.limit and not self._waiters:
+            # A free slot and no one ahead.
             self.in_flight += 1
             return 0.0
         if self.queued >= self.max_queued:
             self.refused_total += 1
             raise LaneFull
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
         self.queued += 1
         self.queued_total += 1
         if on_wait is not None:
             on_wait()
         started = time.monotonic()
         try:
-            await sem.acquire()
+            await waiter
+        except asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                # The slot was handed over as the cancellation arrived: pass it on.
+                self.release()
+            else:
+                self._leave_queue(waiter)
+            raise
         finally:
-            self.queued -= 1
             waited = time.monotonic() - started
             self.queue_wait_max_s = max(self.queue_wait_max_s, waited)
-        self.in_flight += 1
         return waited
 
+    def _leave_queue(self, waiter: asyncio.Future[None]) -> None:
+        try:
+            self._waiters.remove(waiter)
+        except ValueError:
+            return  # release() already took it off the queue
+        self.queued -= 1
+
     def release(self) -> None:
-        """Give back a slot taken by :meth:`acquire`."""
+        """Give back a slot taken by :meth:`acquire`, handing it to the next waiter."""
         if self.in_flight <= 0:
             raise RuntimeError("execution lane released more often than acquired")
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            self.queued -= 1
+            if not waiter.done():
+                # The slot moves to the waiter at once: in_flight is unchanged and it
+                # no longer counts as queued, so a call arriving before the waiter
+                # runs sees the true queue (it does not count against max_queued).
+                waiter.set_result(None)
+                return
         self.in_flight -= 1
-        self._sem().release()
 
     def snapshot(self) -> dict[str, Any]:
         return {

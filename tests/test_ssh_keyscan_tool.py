@@ -28,8 +28,9 @@ def test_ssh_keyscan_classified_tier_one_not_zero() -> None:
 
 async def test_ssh_keyscan_rejects_empty_hosts(settings: Settings) -> None:
     mcp = build_server(settings)
-    content = (await mcp.call_tool("ssh_keyscan", {"hosts": ""})).content
-    assert "[no hosts" in _text(content)
+    result = await mcp.call_tool("ssh_keyscan", {"hosts": ""})
+    assert _text(result.content).startswith("[ERROR: no hosts")
+    assert result.is_error is True
 
 
 async def test_ssh_keyscan_rejects_shell_metachars(settings: Settings) -> None:

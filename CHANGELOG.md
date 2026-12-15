@@ -207,6 +207,34 @@ All notable changes to this project are documented here. The format follows
 - `scripts/healthcheck.sh` brackets an IPv6 `RELAY_SHELL_HTTP_HOST` such as `::1` in the
   probe URL (SC-8); it reported a running service as unhealthy because curl rejected the
   URL.
+- Output cut by the capture cap is always marked (ADR 0018). When a successful command printed
+  more than `RELAY_SHELL_MAX_OUTPUT_HARD` and the call's output budget was at least that large
+  (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_keyscan`, and each `ssh_fanout` host), the
+  result was cut with no marker at all. It now ends with `[TRUNCATED - N bytes total, M shown]`
+  naming what the command printed, and with `merge_stderr=false` the marker also names stderr
+  the capture could not keep (`; stderr: K of N bytes not kept`) instead of dropping it
+  silently.
+- `ssh_fanout` always returns valid JSON within `RELAY_SHELL_MAX_OUTPUT`. Each host's share is
+  now counted as its JSON-encoded string, so output full of newlines, control or non-ASCII
+  characters (which JSON escaping enlarges) no longer pushes the object past the limit, where
+  it was cut mid-string and failed to parse. A call with so many hosts that each would get
+  less than 128 bytes of the budget (only with a very small `RELAY_SHELL_MAX_OUTPUT`) returns
+  `[ERROR: ...]` before anything runs.
+- An SSH command that ran but sent no exit status (or whose channel stayed open past the wait
+  for it) returns `[exit unknown]` followed by its output, for `ssh_exec` and in each
+  `ssh_fanout` host's `output`. Before, the output went out unprefixed, and remote output that
+  began with `[ERROR: ` or `[TIMEOUT after ` was flagged `isError` as if the relay had written
+  it (ADR 0016).
+- The execution lane no longer refuses a call as `queue_full` when a slot has just been freed:
+  the slot now goes straight to the first waiter, which stops counting as queued at once
+  (ADR 0017).
+- `session_recv` no longer loses output that does not decode as UTF-8. It consumed up to
+  `max_bytes` raw bytes, but each undecodable byte becomes a three-byte U+FFFD, so the text
+  could exceed the limit and its end was cut although it had already left the buffer. It now
+  consumes only the bytes whose text fits `max_bytes`; the rest wait for the next call.
+- `ssh_check` and `ssh_fanout` with no hosts (none passed and no inventory) and `ssh_keyscan`
+  with an empty `hosts` now return `[ERROR: no hosts ...]` with the `isError` flag, as a call
+  that did no work should (ADR 0016); they returned `[no hosts ...]` as a success.
 
 ## [0.5.3] - 2026-11-12
 

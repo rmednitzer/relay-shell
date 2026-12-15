@@ -210,8 +210,9 @@ async def test_ssh_fanout_no_hosts_no_inventory(tmp_path: Path) -> None:
         auth_state_dir=str(tmp_path / "oauth"),
     )
     mcp = build_server(settings)
-    content = (await mcp.call_tool("ssh_fanout", {"command": "uptime"})).content
-    assert "no hosts configured" in _text(content)
+    result = await mcp.call_tool("ssh_fanout", {"command": "uptime"})
+    assert _text(result.content).startswith("[ERROR: no hosts configured")
+    assert result.is_error is True
 
 
 async def test_ssh_fanout_output_stays_within_max_output(

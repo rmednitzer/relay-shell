@@ -72,8 +72,8 @@ from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
 from .redaction import redact_args
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
 from .shelltools import build_env, run_command, run_script, spawn_argv
-from .sshpool import SshPool
-from .util import clamp, sha256_hex, truncate, truncate_keep_tail
+from .sshpool import EXIT_UNKNOWN, SshPool
+from .util import CapturedText, clamp, sha256_hex, truncate, truncate_keep_tail
 
 __all__ = ["Relay", "build_server"]
 
@@ -152,6 +152,38 @@ _SUDO_SEARCH_PATHS = (Path("/usr/bin/sudo"), Path("/bin/sudo"), Path("/usr/local
 # connections (each with its own credential negotiation and remote sshd auth log
 # entry), making the tool a noisy sweep surface.
 _SSH_FANOUT_MAX_HOSTS = 100
+# ssh_fanout: the least each host's output may take of the JSON result, as an encoded
+# string: room for a truncation marker with its counts. A call whose hosts cannot
+# each get this much within RELAY_SHELL_MAX_OUTPUT is refused before anything runs.
+_FANOUT_MIN_HOST_JSON = 128
+# JSON width of the widest exit code ("-2147483648") beyond the "null" the result
+# envelope is measured with.
+_FANOUT_EXIT_CODE_EXTRA = len("-2147483648") - len("null")
+
+
+def _fit_json(text: str, budget: int, trim: Callable[[str, int], str]) -> str:
+    """``trim(text, n)`` for the largest ``n`` whose JSON string fits ``budget`` bytes.
+
+    JSON escaping expands text (a newline takes two bytes, a control or non-ASCII
+    character six), so a byte bound on the raw text does not bound the encoded
+    result. ``json.dumps`` escapes to ASCII, so its length is the byte count.
+    """
+    limit = budget
+    while True:
+        shown = trim(text, limit)
+        size = len(json.dumps(shown))
+        if size <= budget:
+            return shown
+        if limit == 0:
+            # Not even the marker fits (a very small budget): name the size only.
+            total = (
+                text.total
+                if isinstance(text, CapturedText)
+                else len(text.encode("utf-8", "replace"))
+            )
+            return f"[TRUNCATED - {total} bytes total, 0 shown]"[: max(budget - 2, 0)]
+        limit = max(0, min(limit - 1, limit * budget // size))
+
 
 # ssh_check (SSH-2): per-call host cap and bounded probe concurrency. Without the
 # cap the inventory-wide default could fan a large fleet into one call; without
@@ -988,8 +1020,15 @@ class Relay:
             mark_failed()
         # A failed call or a non-zero exit keeps the end of its output as well as the
         # start: that is usually where the cause is (ADR 0018). A non-zero exit is the
-        # command's result, so it keeps its tail without being flagged isError.
-        keep_tail = failed_call or exit_code not in (None, 0)
+        # command's result, so it keeps its tail without being flagged isError; so is
+        # an SSH command whose exit status never arrived (`[exit unknown]`).
+        keep_tail = (
+            failed_call
+            or exit_code not in (None, 0)
+            or (tool_text and body.startswith(EXIT_UNKNOWN))
+        )
+        # Output a bounded capture left bytes out of is marked with its true total
+        # even when it fits the limit (CapturedText, ADR 0018 SC-4).
         trim = truncate_keep_tail if keep_tail else truncate
         body = trim(body, self.clamp_output(max_output))
         final = f"[exit {exit_code}]\n{body}" if exit_code is not None else body
@@ -1391,7 +1430,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         ``host`` may be an inventory/ssh_config alias or ``user@host``.
         ``known_hosts`` is ``strict`` | ``accept-new`` | ``ignore``. ``timeout=0``
         uses the server default (60 s unless configured). Returns ``[exit N]``
-        then the output. A timeout, or an ``OutcomeUnknownError`` when the
+        then the output (``[exit unknown]`` if no exit status arrived). A timeout,
+        or an ``OutcomeUnknownError`` when the
         connection drops after the command was sent, says "outcome unknown": the
         command may have run, so check the remote state before retrying a change.
         """
@@ -1793,7 +1833,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         async def _work() -> tuple[str, int | None]:
             names = app.target_names(hosts)
             if not names:
-                return ("[no hosts configured; pass hosts= or add an inventory]", None)
+                return ("[ERROR: no hosts configured; pass hosts= or add an inventory]", None)
             if len(names) > _SSH_CHECK_MAX_HOSTS:
                 return (
                     f"[ERROR: {len(names)} hosts exceeds the per-call cap of "
@@ -1857,7 +1897,10 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         like ``ssh_exec``, so the deny list, the policy mode and the Tier-3
         confirmation treat ``ssh_fanout rm -rf /`` as Tier 3. Each result has
         ``host``, ``exit_code`` and ``output``; ``exit_code`` is null for a host
-        that was ``[UNREACHABLE: ...]``, timed out, or whose outcome is unknown.
+        that was ``[UNREACHABLE: ...]``, timed out, or whose outcome is unknown,
+        and for one whose exit status never arrived (output ``[exit unknown]``).
+        The object always fits the output limit and parses; each host's output is
+        cut at a ``[TRUNCATED ...]`` marker inside its string.
         """
         # Constructed once, outside _work, so app.run() sees it before
         # admitting; the tier heuristics fire identically to ssh_exec, and the
@@ -1867,7 +1910,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         async def _work() -> tuple[str, int | None]:
             names = app.target_names(hosts)
             if not names:
-                return ("[no hosts configured; pass hosts= or add an inventory]", None)
+                return ("[ERROR: no hosts configured; pass hosts= or add an inventory]", None)
             if len(names) > _SSH_FANOUT_MAX_HOSTS:
                 return (
                     f"[ERROR: {len(names)} hosts exceeds the per-call cap of "
@@ -1878,25 +1921,45 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             conc = clamp(concurrency, 1, 32)
             sem = asyncio.Semaphore(conc)
 
-            # Aggregate output budget for the interior `truncate` calls. If the
-            # serialized JSON exceeded `cfg.max_output`, Relay.run() would append a
-            # [TRUNCATED ...] marker and the response would no longer parse. The
-            # arithmetic below is conservative so that cannot happen, even at the
-            # maximum host count. See review on #31.
+            # The serialized JSON must fit `cfg.max_output`: past it Relay.run() would
+            # cut it at a [TRUNCATED ...] marker and the response would no longer
+            # parse (review on #31). JSON escaping expands text (a newline takes two
+            # bytes, a non-ASCII character six), so every budget below counts encoded
+            # bytes, not raw output bytes.
             agg_budget = app.clamp_output(cfg.max_output)
             # Cap the echoed command so it alone cannot blow the envelope.
-            command_budget = min(2048, agg_budget // 4)
-            command_echo = truncate(command, command_budget)
-            # Per-record reserve: record framing `{"host":"X","exit_code":N,
-            # "output":"..."}` is ~50 bytes, the truncation marker ~80 more (a failed
-            # host's `\n\n[TRUNCATED - X bytes total, H head + T tail shown]\n\n`,
-            # ADR 0018, escaped), plus ~100 for JSON escape expansion (quotes,
-            # newlines).
-            per_record_overhead = 230
-            # Top-level envelope: command echo, integer fields, array brackets, slack.
-            envelope_overhead = 1024 + len(command_echo) + len(names) * per_record_overhead
-            remaining = max(agg_budget - envelope_overhead, 0)
-            per_host_budget = max(128, remaining // max(len(names), 1))
+            command_echo = _fit_json(command, min(2048, agg_budget // 4), truncate)
+
+            def _payload(results: list[dict[str, Any]]) -> dict[str, Any]:
+                return {
+                    "command": command_echo,
+                    "concurrency": conc,
+                    "timeout": tmo,
+                    "host_count": len(names),
+                    "results": results,
+                }
+
+            # The envelope measured exactly: the result with every output empty and
+            # room for the widest exit code. Each host's output gets an equal share
+            # of the rest, as its encoded JSON string (the 2 quote bytes are already
+            # in the envelope).
+            envelope = (
+                len(
+                    json.dumps(
+                        _payload([{"host": n, "exit_code": None, "output": ""} for n in names]),
+                        default=str,
+                    )
+                )
+                + len(names) * _FANOUT_EXIT_CODE_EXTRA
+            )
+            per_host_budget = (agg_budget - envelope) // len(names) + 2
+            if per_host_budget < _FANOUT_MIN_HOST_JSON:
+                return (
+                    f"[ERROR: {len(names)} hosts leave too little of the "
+                    f"{agg_budget}-byte output budget (RELAY_SHELL_MAX_OUTPUT) for each "
+                    "host's output; split into smaller batches]",
+                    None,
+                )
 
             ck = app.connect_kwargs("", 0, "", "", "", connect_timeout=tmo)
 
@@ -1910,13 +1973,14 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                             connect_kwargs=ck,
                             max_output_bytes=per_host_budget,
                         )
-                        # A host whose command failed keeps the end of its output
-                        # (ADR 0018); the executor kept a bounded tail for it.
+                        # A host whose command failed, or whose exit status never
+                        # arrived, keeps the end of its output (ADR 0018); the
+                        # executor kept a bounded tail for it.
                         trim = truncate if code == 0 else truncate_keep_tail
                         return {
                             "host": name,
                             "exit_code": code,
-                            "output": trim(out, per_host_budget),
+                            "output": _fit_json(out, per_host_budget, trim),
                         }
                     except OutcomeUnknownError as exc:
                         # The connection failed after the command was sent: the host
@@ -1924,14 +1988,15 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                         return {
                             "host": name,
                             "exit_code": None,
-                            "output": truncate(fmt_exc(exc), per_host_budget),
+                            "output": _fit_json(fmt_exc(exc), per_host_budget, truncate),
                         }
                     except Exception as exc:  # noqa: BLE001
                         # codex P2 on #31: bound the exception message too, or long
                         # errors from a few hosts can blow the envelope.
-                        err = truncate(
+                        err = _fit_json(
                             f"[UNREACHABLE: {exc.__class__.__name__}: {exc}]",
                             per_host_budget,
+                            truncate,
                         )
                         return {
                             "host": name,
@@ -1940,15 +2005,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                         }
 
             results = await asyncio.gather(*(_run_one(n) for n in names))
-            payload = {
-                "command": command_echo,
-                "concurrency": conc,
-                "timeout": tmo,
-                "host_count": len(names),
-                "results": results,
-            }
-            # Compact JSON (no indent) keeps the per-record estimate above realistic.
-            return (json.dumps(payload, default=str), None)
+            # Compact JSON (no indent), as the envelope above was measured.
+            return (json.dumps(_payload(list(results)), default=str), None)
 
         return await app.run(
             tool="ssh_fanout",
@@ -1991,7 +2049,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             # Validate every input *before* it reaches the shell.
             host_list = [h for h in hosts.replace(",", " ").split() if h]
             if not host_list:
-                return ("[no hosts; pass hosts=<host>[,<host>...]]", None)
+                return ("[ERROR: no hosts; pass hosts=<host>[,<host>...]]", None)
             # Bound outbound network burst: without the cap one call could send
             # thousands of SYNs to attacker-chosen destinations.
             if len(host_list) > _SSH_KEYSCAN_MAX_HOSTS:
@@ -2524,8 +2582,9 @@ effect its text does not show (a script, inline python/node code, eval, a
 command name from a variable, a program piped into a shell) counts as at
 least Tier 2; the relay reads local scripts and classifies what they hold.
 
-Results: a command's output follows [exit N]; a non-zero exit is the
-command's result, not a tool error. [DENIED ...], [CONFIRM REQUIRED ...],
+Results: a command's output follows [exit N] ([exit unknown] when an SSH
+exit status never arrived); a non-zero exit is the command's result, not a
+tool error. [DENIED ...], [CONFIRM REQUIRED ...],
 [TIMEOUT after Ns] (with the partial output) and [ERROR: ...] results are
 flagged isError. "outcome unknown" (an SSH timeout or OutcomeUnknownError)
 means the command may have run: check the remote state before retrying a
@@ -2670,6 +2729,9 @@ What a result can look like
 - [exit N] followed by output             a command that completed. A non-zero
                                           N is the command's result, not a
                                           tool error (no isError).
+- [exit unknown] followed by output       an SSH command ran to the end of its
+                                          output but no exit status arrived; the
+                                          text after it is the remote output.
 - [DENIED tier N (NAME): reason]          refused by policy (depends on
                                           RELAY_SHELL_POLICY_MODE and the
                                           deny/allow lists) or input over
@@ -2692,7 +2754,10 @@ What a result can look like
                                           command was requested: it may have run.
                                           Verify the remote state before retrying.
 - [ERROR: ExcType: message]               any other failure, contained.
-- [TRUNCATED - N bytes total, M shown]    output exceeded the budget. A failed
+- [TRUNCATED - N bytes total, M shown]    output exceeded the budget (N is what
+                                          the command printed, also when only
+                                          the capture cap cut it; "; stderr: ..."
+                                          names stderr left out). A failed
                                           call or non-zero exit shows the start
                                           and the end instead ("H head + T tail
                                           shown"); the cause is usually last.

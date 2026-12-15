@@ -324,8 +324,10 @@ async def test_ssh_forward_close_unknown_id_wrapper(settings: Settings) -> None:
 async def test_ssh_check_against_inventory_wrapper(settings: Settings) -> None:
     # Empty inventory and empty hosts: the "no hosts" short-circuit.
     mcp = build_server(settings)
-    content = (await mcp.call_tool("ssh_check", {})).content
-    assert _text(content) == "[no hosts configured; pass hosts= or add an inventory]"
+    result = await mcp.call_tool("ssh_check", {})
+    # A contained error, flagged isError (ADR 0016).
+    assert _text(result.content) == "[ERROR: no hosts configured; pass hosts= or add an inventory]"
+    assert result.is_error is True
 
 
 async def test_ssh_check_with_explicit_hosts_wrapper(settings: Settings) -> None:

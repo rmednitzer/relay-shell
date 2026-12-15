@@ -18,7 +18,7 @@ import sys
 
 from . import seccomp
 from .errors import fmt_exc
-from .util import CaptureBudget, StreamCapture
+from .util import CaptureBudget, StreamCapture, prepend
 
 __all__ = ["build_env", "run_command", "run_script", "spawn_argv"]
 
@@ -104,18 +104,17 @@ async def _drive(
     # producer (`cat /dev/zero`, a runaway build log) could otherwise grow the
     # long-lived relay process without limit: a memory DoS reachable by a Tier-1
     # command that even ``guarded`` mode permits. A successful call returns the
-    # kept head unchanged (the server truncates to ``clamp_output(max_output) <=
-    # output_cap`` anyway); a failed one also gets the kept tail (ADR 0018).
-    # ``output_cap is None`` keeps the unbounded path.
+    # kept head (the server truncates to ``clamp_output(max_output) <= output_cap``
+    # anyway); a failed one also gets the kept tail (ADR 0018). Either way text
+    # that left bytes out carries the true total, so the server marks it even when
+    # the head fits its limit (SC-4). ``output_cap is None`` keeps the unbounded path.
     budget = CaptureBudget(output_cap)
     out = budget.stream()
-    err = budget.stream()
+    err = budget.stream("stderr")
 
     def _text(*, keep_tail: bool) -> str:
-        text = out.text(keep_tail=keep_tail)
-        if not merge_stderr:
-            text += err.text(keep_tail=keep_tail)
-        return text
+        # With merge_stderr the stderr stream is never fed and adds nothing.
+        return budget.text(keep_tail=keep_tail)
 
     async def _collect() -> int:
         readers = [_drain_capped(proc.stdout, out)]  # type: ignore[arg-type]
@@ -135,7 +134,8 @@ async def _drive(
         # What the command printed before the deadline shows where it stalled
         # (ADR 0018); the marker stays first, it is the documented prefix.
         partial = _text(keep_tail=True)
-        return (f"[TIMEOUT after {timeout}s]" + (f"\n{partial}" if partial else ""), None)
+        marker = f"[TIMEOUT after {timeout}s]"
+        return (prepend(f"{marker}\n", partial) if partial else marker, None)
     except asyncio.CancelledError:
         # Caller went away (client disconnect / MCP cancel): kill the process
         # group rather than leave the command unsupervised, then propagate so

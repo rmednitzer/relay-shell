@@ -27,9 +27,9 @@ import asyncssh
 
 from .errors import ForwardError, OutcomeUnknownError, RelayError, SessionError
 from .inventory import HostSpec, Inventory
-from .util import CaptureBudget, StreamCapture, gen_id, truncate
+from .util import CaptureBudget, StreamCapture, gen_id, prepend
 
-__all__ = ["ForwardHandle", "SshPool", "SshProcessTransport"]
+__all__ = ["EXIT_UNKNOWN", "ForwardHandle", "SshPool", "SshProcessTransport"]
 
 _SIG_NAMES = {2: "INT", 9: "KILL", 15: "TERM", 1: "HUP", 3: "QUIT"}
 # Local listen address for L:/D: forwards. Never "" (asyncssh binds every interface for
@@ -51,6 +51,10 @@ _OUTCOME_UNKNOWN = (
     "have applied part of the change; verify the remote state before retrying a mutation"
 )
 _DRAIN_TIMEOUT = 5.0
+# First line of an ssh_exec / ssh_fanout result whose command ran to EOF but whose exit
+# status never arrived (none sent, or the channel outlived the wait for it). Written by
+# the relay, so the remote output after it is never read as relay text (ADR 0016).
+EXIT_UNKNOWN = "[exit unknown]"
 
 # Caller-supplied connection tokens. asyncssh substitutes the host and user into the
 # operator's ``ProxyCommand`` (``%h``, ``%n``, ``%r``) and splits the result into argv, so
@@ -554,10 +558,11 @@ class SshPool:
             # stays within the cap; fanout's sizing math assumes it. Each stream
             # also keeps a bounded tail for a failed call (ADR 0018).
             out = budget.stream()
-            err = budget.stream()
+            err = budget.stream("stderr")
 
             def _text(*, keep_tail: bool) -> str:
-                return out.text(keep_tail=keep_tail) + err.text(keep_tail=keep_tail)
+                # CapturedText with the true total when bytes were left out (SC-4).
+                return budget.text(keep_tail=keep_tail)
 
             async def _drain(stream: Any, capture: StreamCapture) -> int:
                 while True:
@@ -577,7 +582,7 @@ class SshPool:
                 return await asyncio.gather(_drain(proc.stdout, out), _drain(proc.stderr, err))
 
             try:
-                out_seen, err_seen = await asyncio.wait_for(_open_and_drain(), timeout)
+                await asyncio.wait_for(_open_and_drain(), timeout)
                 assert proc is not None  # narrows the Optional; set by _open_and_drain
                 # wait_closed needs its own bound: a misbehaving peer can hold the
                 # channel open after EOF. The output is in hand, so a lingering
@@ -599,11 +604,8 @@ class SshPool:
                         await asyncio.wait_for(proc.wait_closed(), 2)
                 # Output received before the deadline shows where the command stalled.
                 partial = _text(keep_tail=True)
-                return (
-                    f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}"
-                    + (f"\n{partial}" if partial else ""),
-                    None,
-                )
+                marker = f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}"
+                return (prepend(f"{marker}\n", partial) if partial else marker, None)
             except asyncio.CancelledError:
                 # Caller went away: best-effort terminate rather than leave the
                 # command on the shared connection, then propagate for audit.
@@ -626,12 +628,15 @@ class SshPool:
             code = proc.exit_status
             exit_code = int(code) if isinstance(code, int) else None
             # A failed or unknown exit keeps the end of its output (ADR 0018). A
-            # successful one returns the kept head, as before.
+            # successful one returns the kept head; either way text that left bytes
+            # out carries its true total, so the caller's truncation marks it (SC-4).
             failed = exit_code != 0
             text = _text(keep_tail=failed)
-            cap = budget.cap
-            if not failed and cap is not None and out_seen + err_seen > cap:
-                text = truncate(text, cap)
+            if exit_code is None:
+                # No exit status arrived (none sent, or the channel outlived
+                # wait_closed): a relay-written prefix, so the remote output is never
+                # read as the relay's own `[ERROR: ` or `[TIMEOUT after ` text.
+                text = prepend(f"{EXIT_UNKNOWN}\n", text)
             return (text, exit_code)
 
     async def open_process(
