@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A tool call that did not do what was asked now sets the MCP `isError` flag on its
+  result (ADR 0016): a policy refusal (deny list, mode or `RELAY_SHELL_MAX_INPUT`), a
+  Tier-3 confirmation request, a contained `[ERROR: ...]` and a `[TIMEOUT after Ns]`.
+  The result text and structured content are byte-for-byte unchanged, as are the audit
+  record and metrics. A completed call never sets it, whatever the command's exit
+  status, and the output a `session_recv` passes through is never read as a failure
+  string. The flag does not mean "no effect": verify state before retrying a mutation.
+
 ### Added
 
 - Opt-in operator approval for Tier-3 confirmations (ADR 0015):

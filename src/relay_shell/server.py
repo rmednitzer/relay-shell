@@ -32,7 +32,7 @@ from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from . import __version__, seccomp
 from .approval import SignatureVerifier, build_challenge, default_server_name
@@ -49,6 +49,7 @@ from .notices import (
     config_warnings,
     unverified_host_notice,
 )
+from .outcome import FAILED_PREFIXES, mark_failed, track
 from .policy import Policy, Tier, classify, is_read_only_tool
 from .redaction import redact_args
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
@@ -106,6 +107,11 @@ _TOOL_HINTS: dict[str, tuple[bool, bool, bool]] = {
 
 # Tier-0 tools deliberately advertised as *not* read-only (see the row above).
 _NOT_ADVERTISED_READ_ONLY = frozenset({"operation_confirm"})
+
+# Tools whose result is a program's output passed through verbatim (a session's
+# buffer), not text the relay wrote. A "[ERROR: " or "[TIMEOUT after " at its start
+# is the program's own, so only a raised failure flags such a call isError (ADR 0016).
+_VERBATIM_RESULT_TOOLS = frozenset({"session_recv"})
 
 
 def _tool_annotations(tool: str) -> ToolAnnotations:
@@ -591,6 +597,7 @@ class Relay:
                 denied=True,
             )
             self.metrics.inc_tool_call(tool=tool, tier=int(tier), mode=mode, outcome="denied")
+            mark_failed()
             return body
         decision = self.policy.check(tool, policy_text, min_tier)
         if not decision.allowed:
@@ -608,6 +615,7 @@ class Relay:
             self.metrics.inc_tool_call(
                 tool=tool, tier=int(decision.tier), mode=mode, outcome="denied"
             )
+            mark_failed()
             return body
 
         # Tier-3 confirmation gate (ADR 0009). Opt-in: skipped when `self.broker`
@@ -671,6 +679,8 @@ class Relay:
                 self.metrics.inc_tool_call(
                     tool=tool, tier=int(decision.tier), mode=mode, outcome="confirm_required"
                 )
+                # Nothing ran: the caller has to act before the call can succeed.
+                mark_failed()
                 return body
 
         if self.settings.audit_intent:
@@ -726,6 +736,13 @@ class Relay:
         finally:
             seccomp.clear_active(token)
 
+        # A contained failure or a timeout reaches the client with the protocol's
+        # isError flag as well as its documented text (ADR 0016). The check runs on
+        # the untruncated body, whose prefix is the contract; a verbatim result (a
+        # session's output) is the program's text, never read as the relay's.
+        tool_text = exit_code is None and tool not in _VERBATIM_RESULT_TOOLS
+        if errored or (tool_text and body.startswith(FAILED_PREFIXES)):
+            mark_failed()
         body = truncate(body, self.clamp_output(max_output))
         final = f"[exit {exit_code}]\n{body}" if exit_code is not None else body
         self.audit.record(
@@ -898,6 +915,25 @@ def http_transport_kwargs(settings: Settings) -> dict[str, Any]:
     }
 
 
+class RelayMCPServer(ResourceBoundMCPServer):
+    """The relay-shell MCP server: sets ``isError`` on results of failed calls (ADR 0016)."""
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        # The protocol handler and direct callers both come through here, so the
+        # flag is the same over stdio, HTTP and in-process calls. Only the flag
+        # changes: content and structured content stay byte-for-byte as built.
+        with track() as outcome:
+            result = await super().call_tool(name, arguments, context)
+        if outcome.failed and isinstance(result, CallToolResult) and not result.is_error:
+            return result.model_copy(update={"is_error": True})
+        return result
+
+
 def build_server(settings: Settings | None = None) -> MCPServer:
     """Construct the MCPServer with every tool registered."""
     cfg = settings or get_settings()
@@ -912,7 +948,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         server_kwargs["auth"] = build_auth_settings(cfg.auth_issuer, cfg.auth_resource_url or None)
         server_kwargs["auth_server_provider"] = make_oauth_provider(cfg)
 
-    mcp = ResourceBoundMCPServer("relay-shell", **server_kwargs)
+    mcp = RelayMCPServer("relay-shell", **server_kwargs)
 
     # ---- local shell -------------------------------------------------------
     @mcp.tool(annotations=_tool_annotations("shell_exec"))
@@ -2164,7 +2200,8 @@ relay-shell operating guide
 relay-shell exposes local shell and SSH operations as MCP tools. Every call is
 classified into a tier, bounded by a timeout and an output cap, and appended to
 an append-only audit log (the output body is hashed, never stored). Tools never
-raise into the transport; failures come back as bounded strings.
+raise into the transport; failures come back as bounded strings with the
+result's isError flag set (see "What a result can look like" below).
 
 Choosing a tool
 ---------------
@@ -2255,4 +2292,9 @@ What a result can look like
                                           the remote state before retrying.
 - [ERROR: ExcType: message]               any other failure, contained.
 - [TRUNCATED - N bytes total, M shown]    output exceeded the budget.
+
+A DENIED, CONFIRM REQUIRED, TIMEOUT or ERROR result is also flagged isError.
+session_recv output is the program's own text and is never read as one.
+The flag means the call did not do what was asked, not that it had no effect:
+after a timeout or an error, check the state before retrying a change.
 """

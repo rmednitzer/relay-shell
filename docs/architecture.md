@@ -18,7 +18,8 @@ MCP client (Claude / Inspector / SDK)
         |        ── redaction ───> audit args
         |        ── work() ──────> the actual operation
         |        ── truncate ────> output budget
-        v        ── audit.record > one JSONL line (hash of output, never body)
+        |        ── audit.record > one JSONL line (hash of output, never body)
+        v        ── outcome ─────> isError on a refused/failed/timed-out result
    +-----------------------------+-----------------------------+
    | shelltools                  | sshpool (asyncssh)          |
    |  run_command / run_script   |  run / open_process / sftp  |
@@ -77,6 +78,12 @@ Every tool body is identical in shape (`Relay.run`):
    `RELAY_SHELL_UNSAFE_NOTICES`). `ssh_fanout` keeps its response valid JSON by
    returning notices in a top-level `notices` field when the body is a JSON
    object; errors or truncated bodies fall back to trailing notice lines.
+7. **Flag** - a call refused in step 2, answered with a confirmation token in step 2a,
+   contained as `[ERROR: ...]` in step 3, or returned as a documented failure string
+   (`[ERROR: ...]`, `[TIMEOUT after Ns]`) is marked failed, and the server's `call_tool`
+   sets the MCP `isError` flag on its result. The text, structured content and audit
+   record are unchanged; a completed call is never flagged, whatever its exit status
+   ([ADR 0016](adr/0016-protocol-error-flag.md)).
 
 The audit file handler validates its opened descriptor at initialization and every
 rotation reopen. It uses nonblocking open to avoid FIFO stalls, rejects nonregular
@@ -86,8 +93,8 @@ degraded while tool calls continue; existing rotation-file modes are preserved.
 Regular-file type checks alone do not prove storage durability or constrain an
 operator-controlled path.
 
-Handled tool failures, timeouts and denials return bounded text through the runner;
-a cancelled call is audited and then re-raised. This describes the normal handler
+Handled tool failures, timeouts and denials return bounded text through the runner,
+with the MCP `isError` flag set (step 7); a cancelled call is audited and then re-raised. This describes the normal handler
 path, not guaranteed durable evidence after process loss or a degraded sink.
 The optional intent record can expose an execution with no completion record.
 
@@ -120,6 +127,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `metrics` | In-memory Prometheus counter + gauge registry rendered at `GET /metrics` (HTTP only). |
 | `seccomp` | Opt-in, audit-only seccomp-notify channel: a version-pinned BPF filter + per-spawn supervisor that appends `syscall_notify` lines for a spawned child's syscalls, never blocking. Covers one-shot executors and local PTY sessions (the transport adopts the monitor for the session's lifetime). `CAP_SYS_ADMIN`-gated, Linux/`x86_64` ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)). |
 | `errors` | Error types and the uniform `[ERROR: ...]` formatter. |
+| `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
 | `sessions` | Local PTY transport + transport-agnostic session registry. |
 | `shelltools` | One-shot command/script execution (no PTY). |
 | `inventory` | `~/.ssh/config` + JSON inventory parsing and resolution. |
@@ -149,6 +157,7 @@ The main `Relay.run` steps above correspond to specific call sites in
 | 3 Execute | `await work()` - the per-tool coroutine captured by the wrapper. |
 | 4 Bound | `truncate(body, self.clamp_output(max_output))` from `util.truncate`. |
 | 5 Audit | `self.audit.record(...)` from `audit.AuditLogger.record`. |
+| 7 Flag | `mark_failed()` (from `outcome`) at each refusal, confirmation request and failure in `Relay.run`; `RelayMCPServer.call_tool` copies the result with `is_error=True`. |
 
 Resource reads (`relay-shell://...`) and prompt fetches (`prompts/get`)
 do not flow through `Relay.run`; they do not execute shell work or use its

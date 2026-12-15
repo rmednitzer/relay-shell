@@ -151,8 +151,9 @@ server instructions and `operating_guide`, and the MCP tool annotations
 - **Resource bounds.** Per-call timeout and output caps, a bounded number of
   concurrent sessions, bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
-  session lifetime). Failure paths return a structured error string; a
-  tool never raises into the transport.
+  session lifetime). Failure paths return a structured error string, flagged
+  with the MCP `isError` field (ADR 0016); a tool never raises into the transport.
+  The flag means a call did not do what was asked, not that it had no effect.
 - **Optional OAuth 2.1 edge** (HTTP transport): dynamic
   client registration with single-client lockdown, PKCE, file-backed
   access/refresh tokens (stored hashed, never raw) with rotation and expiry. **Opt-in, disabled by
