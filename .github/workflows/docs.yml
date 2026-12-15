@@ -43,6 +43,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-docs.txt
       - name: Install MkDocs Material
+        # Unhashed transitive install: a recorded exception with a follow-up
+        # (docs/runbook.md backlog row L8, SC-4). Replace with a hash-locked,
+        # binary-only install once requirements-docs.lock exists.
         run: |
           python -m pip install -r requirements-docs.txt
           python -m pip check

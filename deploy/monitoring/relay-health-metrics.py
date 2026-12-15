@@ -31,6 +31,19 @@ def parse_timestamp(value: object) -> float:
     return parsed.timestamp()
 
 
+def json_object(raw: bytes | str) -> dict[str, object]:
+    """Parse a JSON document that must be an object.
+
+    SC-7: a valid JSON array or scalar has no ``.get``; without this check the
+    resulting AttributeError escaped every handler and the collector crashed before
+    it could write ``relay_monitor_collection_success 0``.
+    """
+    document = json.loads(raw)
+    if not isinstance(document, dict):
+        raise ValueError(f"expected a JSON object, got {type(document).__name__}")
+    return document
+
+
 def request(url: str) -> tuple[int, object, bytes]:
     opener = build_opener(NoRedirect)
     req = Request(url, headers={"User-Agent": "relay-health-metrics/1"})
@@ -106,7 +119,7 @@ def main() -> int:
 
     try:
         code, headers, body = request(f"https://{domain}/.well-known/oauth-authorization-server")
-        document = json.loads(body)
+        document = json_object(body)
         metadata_ok = float(
             code == 200
             and document.get("issuer") == f"https://{domain}/"
@@ -212,7 +225,7 @@ def main() -> int:
     audit_records = 0.0
     audit_sequence = -1.0
     try:
-        anchor = json.loads(anchor_path.read_text(encoding="utf-8"))
+        anchor = json_object(anchor_path.read_text(encoding="utf-8"))
         if anchor.get("evidence_type") != "relay_shell_audit_anchor":
             raise ValueError("unexpected evidence_type")
         audit_valid = float(anchor.get("valid") is True)
@@ -257,7 +270,7 @@ def main() -> int:
     else:
         try:
             code, _, body = request(ready_url)
-            document = json.loads(body)
+            document = json_object(body)
             app_ready = float(code == 200 and document.get("ready") is True)
         except (OSError, ValueError, AttributeError) as exc:
             errors.append(f"readiness: {exc}")

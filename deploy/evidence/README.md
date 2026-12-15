@@ -28,6 +28,13 @@ systemctl daemon-reload
 systemctl enable --now relay-audit-evidence.timer
 ```
 
+The unit carries the same sandboxing as `relay-health-metrics.service`
+(`PrivateDevices`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`,
+`MemoryDenyWriteExecute`, `SystemCallArchitectures=native`, no capabilities).
+The verifier, rsync and ssh need none of what these remove. One consequence: a
+hardware-backed ssh key (`sk-*`, FIDO) cannot reach its device under
+`PrivateDevices`; give this job an ordinary key file.
+
 Set `RELAY_AUDIT_RSYNC_DEST` in `audit-evidence.env` to an rsync destination
 whose SSH identity is already constrained separately. The service deliberately
 does not create or manage credentials.

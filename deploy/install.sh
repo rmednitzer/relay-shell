@@ -107,13 +107,29 @@ trap 'exit 143' TERM
 # local edit, or an older release), keep one copy of it first so an upgrade never destroys
 # an operator's change silently (A14-D15). The copy lives outside the directories that
 # systemd and logrotate scan, so a stale copy is never read as configuration.
-BACKUP_DIR="${RELAY_SHELL_INSTALL_BACKUP_DIR:-$PREFIX/preinstall-backups}"
+# SC-1: the copies live in the verified root-private recovery root, never under the
+# service-owned home: the installer runs as root, and a directory or name the service
+# account controls could redirect that write (a planted symlink) onto any file.
+BACKUP_DIR="$RECOVERY_ROOT/preinstall"
+prepare_backup_dir() {
+    [ ! -L "$BACKUP_DIR" ] || die "pre-install backup directory is a symlink: $BACKUP_DIR"
+    if [ ! -e "$BACKUP_DIR" ]; then
+        mkdir -m 0700 -- "$BACKUP_DIR" || die "cannot create pre-install backup directory"
+    fi
+    [ ! -L "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] ||
+        die "pre-install backup directory is not a directory: $BACKUP_DIR"
+    [ "$(stat -c %u -- "$BACKUP_DIR")" -eq "$(id -u)" ] ||
+        die "pre-install backup directory is not owned by the installing user: $BACKUP_DIR"
+    chmod 0700 -- "$BACKUP_DIR"
+}
 install_managed() {
     local mode="$1" src="$2" dst="$3" saved
     if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
-        install -d -m 0700 "$BACKUP_DIR"
-        saved="$BACKUP_DIR/$(printf '%s' "$dst" | tr '/' '_').$(date +%Y%m%dT%H%M%S)"
-        cp -p "$dst" "$saved"
+        prepare_backup_dir
+        # mktemp creates a new file (O_EXCL, 0600) and never follows an existing name.
+        saved=$(mktemp "$BACKUP_DIR/$(printf '%s' "$dst" | tr '/' '_').$(date +%Y%m%dT%H%M%S).XXXXXX") ||
+            die "cannot create pre-install backup file"
+        cp -pT -- "$dst" "$saved"
         log "WARN: $dst differs from the shipped template; previous copy saved as $saved"
     fi
     install -m "$mode" "$src" "$dst"

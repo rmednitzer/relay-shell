@@ -9,8 +9,15 @@ User=relay-shell
 Group=relay-shell
 EnvironmentFile=-/etc/relay-shell/audit-evidence.env
 ExecStart=/usr/local/libexec/relay-audit-evidence-sync
+# The job runs the Python verifier, rsync and ssh (key file under the service home,
+# /var/lib/relay-shell/.ssh, which ProtectHome does not cover). None of them needs
+# devices beyond /dev/null and /dev/urandom, executable memory, namespaces, the clock
+# or the hostname, so the hardening matches relay-health-metrics.service (SC-9).
+# A hardware-backed ssh key (sk-*, FIDO) would need device access PrivateDevices
+# removes; use an ordinary file key for this job.
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/var/log/relay-shell
@@ -18,9 +25,15 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
+AmbientCapabilities=
 UMask=0077

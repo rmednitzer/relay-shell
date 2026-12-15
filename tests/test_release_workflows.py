@@ -236,3 +236,100 @@ def test_lock_headers_use_renovate_compatible_option_arguments() -> None:
         assert any(arg.startswith("--output-file=") for arg in arguments), lock
         assert "--python-version" not in arguments, lock
         assert "--output-file" not in arguments, lock
+
+
+def _on(workflow: dict[str, Any]) -> dict[str, Any]:
+    # PyYAML reads the bare key `on` as boolean True.
+    return dict(workflow.get("on", workflow.get(True)) or {})
+
+
+RELEASE_MUTATIONS = re.compile(r"\bgh release (create|upload|edit)\b|softprops/action-gh-release")
+
+
+def test_only_the_gated_release_job_creates_a_github_release() -> None:
+    """SC-2: no GitHub release before verify, tests, `pypi` approval and the PyPI upload."""
+    creators = []
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for name, job in (doc.get("jobs") or {}).items():
+            text = _run_text(job) + " ".join(str(s.get("uses", "")) for s in _steps(job))
+            if RELEASE_MUTATIONS.search(text):
+                creators.append((path.name, name))
+    assert creators == [("release.yml", "github-release")]
+    jobs = RELEASE["jobs"]
+    assert set(jobs["github-release"]["needs"]) >= {"verify", "sbom", "publish"}
+    assert "if" not in jobs["github-release"], "an if: could run it after a failed dependency"
+    assert jobs["publish"]["environment"]["name"] == "pypi"
+    assert {"verify", "build", "attest"} <= set(jobs["publish"]["needs"])
+    assert jobs["github-release"]["permissions"] == {"contents": "write", "actions": "read"}
+    assert "--verify-tag" in _run_text(jobs["github-release"])
+
+
+def test_sbom_runs_inside_the_release_after_the_tests_and_never_on_its_own_tag_push() -> None:
+    triggers = _on(SBOM)
+    assert set(triggers) == {"workflow_call", "workflow_dispatch"}, "no independent tag trigger"
+    caller = RELEASE["jobs"]["sbom"]
+    assert caller["uses"] == "./.github/workflows/sbom.yml"
+    assert set(caller["needs"]) == {"verify", "build"}
+    assert caller["with"]["tag"] == "${{ needs.verify.outputs.tag }}"
+    # The caller grants the ceiling; the installing job drops to a read-only token.
+    assert SBOM["jobs"]["sbom"]["permissions"] == {"contents": "read"}
+    attest = SBOM["jobs"]["attest"]
+    assert attest["permissions"].get("contents") == "read"
+    assert not _pip_lines(attest)
+    for job in SBOM["jobs"].values():
+        assert job.get("permissions", {}).get("contents") != "write"
+
+
+@pytest.mark.parametrize("workflow", [RELEASE, SBOM], ids=["release", "sbom"])
+def test_hash_locked_installs_are_binary_only(workflow: dict[str, Any]) -> None:
+    """SC-6: a hash-locked install never builds an sdist (no setup.py execution)."""
+    for name, job in workflow["jobs"].items():
+        for line in _pip_lines(job):
+            if "--require-hashes" in line:
+                assert "--only-binary=:all:" in line, f"{name}: {line}"
+
+
+def test_each_development_profile_is_installed_into_its_own_interpreter() -> None:
+    """SC-5: a profile lock is only installed with the interpreter it was compiled for."""
+    checked = 0
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for name, job in (doc.get("jobs") or {}).items():
+            python = str((job.get("strategy") or {}).get("matrix", {}).get("python-version", ""))
+            for step in _steps(job):
+                if str(step.get("uses", "")).startswith("actions/setup-python@"):
+                    python = str(step["with"]["python-version"])
+                for match in re.finditer(
+                    r"-r requirements/(?:development|runtime)-py(3\.\d+)\.txt",
+                    str(step.get("run", "")),
+                ):
+                    checked += 1
+                    if python.startswith("${{"):
+                        continue  # matrix-driven; tied to the matrix by the CI tests
+                    assert match.group(1) == python, f"{path.name}:{name}: {match.group(0)}"
+    assert checked
+
+
+def test_release_rehearsal_sets_up_each_interpreter_once() -> None:
+    jobs = yaml.safe_load((WORKFLOWS / "release-rehearsal.yml").read_text())["jobs"]
+    versions = [
+        str(step["with"]["python-version"])
+        for step in _steps(jobs["cross-version"])
+        if str(step.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    assert sorted(versions) == ["3.12", "3.14"]
+
+
+def test_unhashed_docs_install_is_a_recorded_exception() -> None:
+    """SC-4: the published site's unhashed toolchain is either locked or an owned exception."""
+    docs = yaml.safe_load((WORKFLOWS / "docs.yml").read_text(encoding="utf-8"))
+    lines = _pip_lines(docs["jobs"]["build"])
+    assert lines
+    if all("--require-hashes" in line and "--only-binary=:all:" in line for line in lines):
+        return  # the follow-up landed; the exception may be closed
+    runbook = (ROOT / "docs/runbook.md").read_text(encoding="utf-8")
+    row = next(line for line in runbook.splitlines() if line.startswith("| L8 |"))
+    assert "Open exception (SC-4" in row
+    assert "Follow-up" in row and "requirements-docs.lock" in row
+    assert "SC-4" in (ROOT / "requirements-docs.txt").read_text(encoding="utf-8")
