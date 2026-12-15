@@ -6,6 +6,51 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in operator approval for Tier-3 confirmations (ADR 0015):
+  `RELAY_SHELL_CONFIRM_APPROVAL=signature` with `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS`.
+  A plan returns a one-line challenge naming the tool, the redacted arguments, the
+  operation hash and the expiry. Only an SSH signature over that line
+  (`ssh-keygen -Y sign -n relay-shell-confirm`) by an allowed operator key arms the
+  token, passed as the new optional `signature` argument of `operation_confirm`. The
+  service account cannot approve its own calls this way, which a host-side approval verb
+  could not prevent. Verification uses asyncssh's SSHSIG support. The arm record adds
+  `approver` and `signature_sha256`, and `server_info.confirm` adds `approval` and
+  `signers`. The default (`client`) is unchanged.
+
+### Added
+
+- Every tool advertises MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) so clients can auto-allow read-only diagnostics and
+  prompt for the rest. `readOnlyHint` is derived from the policy's Tier-0 set;
+  `operation_confirm` is advertised as not read-only so arming a Tier-3 token reaches the
+  client's approval prompt. Hints only: admission, classification and audit are unchanged.
+  See `docs/tools.md` (Tool annotations).
+- The server instructions and the `operating_guide` prompt state that returned content
+  (command output, files, banners, session output, audit records) is untrusted data, not
+  instructions. Guidance only; no output is filtered.
+
+### Fixed
+
+- With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log
+  (every stdio client starts its own) no longer fork the hash chain (ADR 0019). Chained
+  writers serialize on an advisory `flock` of `.<log name>.lock` beside the log (mode 0600,
+  outside the `audit.jsonl*` set the evidence tools read) and continue from the log's tail
+  when another process appended. A record that failed to write is never covered over: the
+  writer's next record keeps its own anchor, so `--verify-audit` reports the break where it
+  went missing. `server_info.audit.chain_lock` reports whether the lock is held; if it cannot
+  be opened the logger behaves as before. Unchained logs are unchanged.
+- The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
+  Every valid hourly run merged the live segment's last record into
+  `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
+  the file was full, a valid run dropped the oldest boundaries first, and the next prune
+  failed with "not genesis-anchored and does not continue a verified checkpoint" on every
+  later run, which also stopped the off-host copy. A valid run now rewrites the file with
+  exactly the last record of every retained rotated segment, plus the checkpoint that
+  anchored a pruned head. A host that already lost its boundary needs one reviewed
+  `approved_heads` entry (deploy/evidence/README.md).
+
 ### Changed
 
 - A tool call that did not do what was asked now sets the MCP `isError` flag on its
@@ -43,46 +88,6 @@ All notable changes to this project are documented here. The format follows
   `[ERROR: OutcomeUnknownError: ...]` with the same `outcome unknown` guidance as an SSH
   timeout, and `ssh_fanout` no longer labels that host `UNREACHABLE`. A refused channel
   (`ChannelOpenError`: the command did not start) stays an ordinary error.
-
-### Added
-
-- Opt-in operator approval for Tier-3 confirmations (ADR 0015):
-  `RELAY_SHELL_CONFIRM_APPROVAL=signature` with `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS`.
-  A plan returns a one-line challenge naming the tool, the redacted arguments, the
-  operation hash and the expiry. Only an SSH signature over that line
-  (`ssh-keygen -Y sign -n relay-shell-confirm`) by an allowed operator key arms the
-  token, passed as the new optional `signature` argument of `operation_confirm`. The
-  service account cannot approve its own calls this way, which a host-side approval verb
-  could not prevent. Verification uses asyncssh's SSHSIG support. The arm record adds
-  `approver` and `signature_sha256`, and `server_info.confirm` adds `approval` and
-  `signers`. The default (`client`) is unchanged.
-
-### Added
-
-- Every tool advertises MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
-  `idempotentHint`, `openWorldHint`) so clients can auto-allow read-only diagnostics and
-  prompt for the rest. `readOnlyHint` is derived from the policy's Tier-0 set;
-  `operation_confirm` is advertised as not read-only so arming a Tier-3 token reaches the
-  client's approval prompt. Hints only: admission, classification and audit are unchanged.
-  See `docs/tools.md` (Tool annotations).
-- The server instructions and the `operating_guide` prompt state that returned content
-  (command output, files, banners, session output, audit records) is untrusted data, not
-  instructions. Guidance only; no output is filtered.
-
-### Fixed
-
-- The audit-evidence verifier no longer evicts the rotation boundaries it needs (EVID-2).
-  Every valid hourly run merged the live segment's last record into
-  `retained-checkpoints.json`, capped by insertion order at `MAX_CHECKPOINTS` (512). Once
-  the file was full, a valid run dropped the oldest boundaries first, and the next prune
-  failed with "not genesis-anchored and does not continue a verified checkpoint" on every
-  later run, which also stopped the off-host copy. A valid run now rewrites the file with
-  exactly the last record of every retained rotated segment, plus the checkpoint that
-  anchored a pruned head. A host that already lost its boundary needs one reviewed
-  `approved_heads` entry (deploy/evidence/README.md).
-
-### Changed
-
 - Session and forward ids carry 128 random bits (`sh-`/`ssh-`/`fwd-` plus 32 hex
   characters) instead of 48. Defence in depth: every approved client can already list
   them, so this is not a fix for a reachable guessing attack. Clients that parsed the old

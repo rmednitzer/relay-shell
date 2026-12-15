@@ -308,7 +308,8 @@ Version, transport, policy mode, `warnings` (the permissive settings in effect, 
 `max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls`), `execution`
 (execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`,
 `refused_total`, `queue_wait_max_s`; ADR 0017), audit path / `session_input` mode / degraded flag / format /
-chain (the tamper-evident hash chain state, ADR 0007) / `intent` (write-ahead records),
+chain (the tamper-evident hash chain state, ADR 0007) / `chain_lock` (whether chained writers in
+other relay processes are serialized through `.<log name>.lock`, ADR 0019) / `intent` (write-ahead records),
 seccomp-notify state (`notify` enabled, `supported` + `reason`, the per-call
 `cap`, the `filter_version`; ADR 0006), the Tier-3 confirmation-broker state
 (`confirm.tier3` enabled, `confirm.ttl`, live `confirm.pending` token count;

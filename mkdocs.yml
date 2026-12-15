@@ -106,3 +106,4 @@ nav:
       - 0016 · Protocol error flag: adr/0016-protocol-error-flag.md
       - 0017 · Bounded execution lane: adr/0017-bounded-execution-lane.md
       - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md
+      - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md
