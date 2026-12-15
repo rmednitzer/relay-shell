@@ -103,6 +103,27 @@ def test_challenge_truncates_long_args_but_keeps_the_binding() -> None:
     assert len(line) < 6000
 
 
+def test_challenge_states_how_many_spans_were_redacted() -> None:
+    """CF-1: when redaction altered the arguments the operator signs, the line says so.
+
+    Without a count the line is byte-identical to before (no ``redacted`` key)."""
+    assert "redacted" not in json.loads(_challenge()[len(CHALLENGE_PREFIX) :])
+    common = {
+        "token": "tok",
+        "tool": "shell_exec",
+        "args": {"command": "curl -H Authorization:[REDACTED] http://h/;rm -rf /srv/old"},
+        "op_hash": "ab" * 32,
+        "expires": "2026-11-23T20:41:00Z",
+        "server": "relay",
+    }
+    line = build_challenge(**common, redacted=2)
+    line.encode("ascii")
+    assert "\n" not in line
+    assert json.loads(line[len(CHALLENGE_PREFIX) :])["redacted"] == 2
+    assert line == build_challenge(**common, redacted=2)  # deterministic
+    assert build_challenge(**common, redacted=0) == build_challenge(**common)
+
+
 # --- signature parsing ---------------------------------------------------
 
 
@@ -360,6 +381,36 @@ async def test_server_signed_approval_end_to_end(tmp_path: Path) -> None:
         (await mcp.call_tool("operation_confirm", {"token": token2, "signature": good})).content
     )
     assert "does not verify" in r8
+
+
+async def test_server_challenge_shows_what_runs(tmp_path: Path) -> None:
+    """CF-1: the signed line is not capped at the audit record's 500 characters, a
+    secret-shaped span cannot hide a glued command, and the line counts redactions."""
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+
+    long_cmd = "echo " + "x" * 600 + f"; rm -rf {victim}"
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", {"command": long_cmd})).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert f"; rm -rf {victim}" in body["args"]
+    assert "redacted" not in body
+
+    secret = "Zq7xK9pLm2Vb" * 2
+    glued = f"curl -sH Authorization:{secret} http://127.0.0.1:9/;rm -rf {victim}"
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", {"command": glued})).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert secret not in line
+    assert f"http://127.0.0.1:9/;rm -rf {victim}" in body["args"]
+    assert body["redacted"] == 1
+
+    wrapped = f'echo --password "$(rm -rf {victim})"'
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", {"command": wrapped})).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert f"$(rm -rf {victim})" in body["args"]
+    assert victim.exists()
 
 
 async def test_server_info_reports_signers(tmp_path: Path) -> None:

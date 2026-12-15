@@ -407,7 +407,10 @@ it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; .
 With `RELAY_SHELL_CONFIRM_APPROVAL=signature` (ADR 0015) the token alone does not
 arm: the plan response adds a one-line challenge (`relay-shell-confirm v1 {...}`
 naming the tool, the redacted arguments, the operation hash, the expiry and, when the call
-refers to local files, their binding in a `files` field), the
+refers to local files, their binding in a `files` field), the arguments are shown up to
+4096 characters each (not the audit record's 500), redaction never removes a command,
+redirect or substitution from them, and a `redacted` field gives the number of secret spans
+replaced when there are any; the
 operator signs it on their own machine with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and the client passes the
 `.sig` contents as `signature`. Only a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` and

@@ -508,4 +508,5 @@ def test_new_patterns_stay_linear(unit: str) -> None:
 
 
 def test_patterns_version_is_18() -> None:
-    assert patterns.PATTERNS_VERSION == "18"
+    # At least 18: later releases bump it again (19: structure-preserving redaction).
+    assert int(patterns.PATTERNS_VERSION) >= 18

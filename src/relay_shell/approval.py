@@ -39,6 +39,7 @@ from asyncssh.sshsig import SSHAllowedSignersEntry, import_allowed_signers
 from .util import sha256_hex
 
 __all__ = [
+    "CHALLENGE_ARGS_CHARS",
     "CHALLENGE_PREFIX",
     "MAX_SIGNATURE_CHARS",
     "NAMESPACE",
@@ -60,8 +61,11 @@ CHALLENGE_PREFIX = "relay-shell-confirm v1 "
 # work done on caller-supplied input before any verification.
 MAX_SIGNATURE_CHARS = 16_384
 # Bounds the rendered argument summary inside the one-line challenge. The full
-# operation is still bound through `op` (the broker's operation hash).
-_MAX_ARGS_CHARS = 4096
+# operation is still bound through `op` (the broker's operation hash). The server
+# redacts the challenge's arguments with this as the per-value cap too, not the audit
+# record's 500 characters, so a long command is shown up to this bound.
+CHALLENGE_ARGS_CHARS = 4096
+_MAX_ARGS_CHARS = CHALLENGE_ARGS_CHARS
 _MAX_PRINCIPALS = 32
 _SSHSIG_MAGIC = b"SSHSIG"
 _WILDCARD_CHARS = frozenset("*?!")
@@ -76,6 +80,7 @@ def build_challenge(
     expires: str,
     server: str,
     files: Mapping[str, Any] | None = None,
+    redacted: int = 0,
 ) -> str:
     """The single line the operator signs to approve one planned Tier-3 call.
 
@@ -87,12 +92,14 @@ def build_challenge(
     ``files`` is the call's content binding (ADR 0020): the local files it runs
     or reads, with their hash, and the references that could not be bound. It
     is added only when non-empty, so a call with no file references signs the
-    same line as before.
+    same line as before. ``redacted`` is the number of spans redaction replaced in
+    ``args``; when it is not zero the line carries it, so the operator knows the
+    arguments they sign are not the full text (the operation hash still binds it).
     """
     rendered = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
     if len(rendered) > _MAX_ARGS_CHARS:
         rendered = rendered[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
-    body = {
+    body: dict[str, Any] = {
         "args": rendered,
         "exp": expires,
         "id": token_fingerprint(token),
@@ -105,6 +112,8 @@ def build_challenge(
         if len(rendered_files) > _MAX_ARGS_CHARS:
             rendered_files = rendered_files[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
         body["files"] = rendered_files
+    if redacted > 0:
+        body["redacted"] = int(redacted)
     return CHALLENGE_PREFIX + json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 

@@ -43,7 +43,12 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from . import __version__, seccomp
-from .approval import SignatureVerifier, build_challenge, default_server_name
+from .approval import (
+    CHALLENGE_ARGS_CHARS,
+    SignatureVerifier,
+    build_challenge,
+    default_server_name,
+)
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
 from .binding import ContentBinding, bind_content, read_scripts
@@ -69,7 +74,7 @@ from .notices import (
 from .outcome import FAILED_PREFIXES, mark_failed, track
 from .patterns import PATTERNS_VERSION
 from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
-from .redaction import redact_args
+from .redaction import redact_args, redact_args_counted
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import EXIT_UNKNOWN, SshPool
@@ -817,15 +822,20 @@ class Relay:
 
                 def _describe(token: str, op_hash: str) -> str:
                     # The operator signs this line: tool, redacted args (never a raw
-                    # secret), the binding hash and the expiry (ADR 0015).
+                    # secret), the binding hash and the expiry (ADR 0015). The args are
+                    # redacted again without the audit record's 500-character cap, up
+                    # to the challenge's own bound, and the line states how many spans
+                    # redaction replaced (H-4/SC-4: what is signed is what runs).
+                    shown, replaced = redact_args_counted(audit_args, max_len=CHALLENGE_ARGS_CHARS)
                     return build_challenge(
                         token=token,
                         tool=tool,
-                        args=red,
+                        args=shown,
                         op_hash=op_hash,
                         expires=expires,
                         server=default_server_name(),
                         files=binding.audit_view(),
+                        redacted=replaced,
                     )
 
                 try:

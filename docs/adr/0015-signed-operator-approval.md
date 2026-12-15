@@ -6,6 +6,9 @@
   their content and the challenge line gains a `files` field.
 - 2026-12-15 note (below): the signature's key is checked against the allowed signers
   before any cryptography, and `operation_confirm` verifies once, off the event loop.
+- Amended 2026-12-15 (patterns version 19, CF-1 / AU-1): the challenge's `args` are
+  redacted without the audit record's 500-character cap, redaction never removes shell
+  syntax, and the line gains a `redacted` count. See "Note 2026-12-15" below.
 
 ## Context
 
@@ -44,9 +47,11 @@ confirmation token can be armed only with an SSH signature (SSHSIG, as made by
   unchanged: the signature replaces only *who may arm*.
 - **What the operator signs is what runs.** The plan response carries one ASCII
   line: `relay-shell-confirm v1 {"args":…,"exp":…,"id":…,"op":…,"server":…,"tool":…}`.
-  `args` is the redacted audit view (no raw secret reaches the operator's
-  terminal or the signed file); `op` is the broker's `sha256(tool \0 op_key)`
-  binding over the un-redacted command and every argument; `id` is the token
+  `args` is the redacted arguments (no raw secret reaches the operator's
+  terminal or the signed file; since 2026-12-15 up to 4096 characters per value, with
+  shell syntax never redacted away and a `redacted` count, see the note below); `op`
+  is the broker's `sha256(tool \0 op_key)` binding over the un-redacted command and
+  every argument; `id` is the token
   fingerprint the audit record uses; `exp` is the wall-clock expiry. The broker
   stores the line with the token and verifies the signature over exactly that
   line (with or without a trailing LF/CRLF, the only encodings a saved file can
@@ -107,6 +112,22 @@ response (challenge line), the arm response, the audit records.
   description and asks for a signature over the real line. Mitigation: the line
   itself names the command and target; the operator must read the line they sign,
   not the model's summary. Residual, documented.
+- CS-8 (H-4, inaccurate feedback, 2026-12-15) the line itself misrepresents the
+  operation: its `args` were the audit view, so a secret-shaped span could swallow a
+  glued command (`curl -H Authorization:x http://h/;rm -rf /srv` showed as `curl -H
+  Authorization:[REDACTED]`), a fake key block or a quoted `--password "$(...)"` could
+  wrap one, and the 500-character per-value cap cut a long command before its
+  destructive tail. SC-4a: the challenge shows every argument up to its own 4096-character
+  bound (beyond it the line says `[truncated; bound by op]`); redaction never removes
+  shell syntax (each redacted span ends at the first live `;` `&` `|` `<` `>` `(` `)`,
+  backtick, `$(`, newline or tab, judged against the command's quoting); and the line
+  carries `"redacted": N` when N spans were replaced, so the operator knows what they read
+  is not the full text. Tests: `tests/test_confirm_signature.py::
+  test_server_challenge_shows_what_runs`, `test_challenge_states_how_many_spans_were_redacted`,
+  `tests/test_redaction_structure.py`, `tests/test_fuzz.py::
+  test_redact_never_removes_shell_syntax`. Residual: a word made only of base64 characters
+  on its own line inside an unquoted private-key block is still replaced (its line break
+  stays), and an argument longer than the bound is truncated; `op` binds both.
 - CS-5 (H-2, conflicting controller) a model with root edits the allowed-signers
   file and restarts the service to load its own key. Not prevented (ADR 0002: the
   service account is the boundary). Made visible: the file is read only at
@@ -166,6 +187,19 @@ work was done on the event loop with a key the caller chose (UCA-8, CS-7). Now:
   only when the same signature was verified for that entry, re-checking under the lock
   that the token is live and the client's. A signature that did not verify is not
   verified again.
+
+## Note 2026-12-15: the challenge shows what runs
+
+The plan response's line was built from the audit view of the arguments: redacted and
+capped at 500 characters per value. H-4 ("the operator approves an operation they were
+shown inaccurately") was mitigated only by the operator reading the line, and the line
+could hide a glued or wrapped sub-command (CS-8). The server now redacts the arguments
+for the challenge separately, with the challenge's own 4096-character bound as the cap
+(`approval.CHALLENGE_ARGS_CHARS`, `redaction.redact_args_counted`); redaction is
+structure-preserving for every caller (patterns version 19); and the line gains
+`"redacted": N` only when N is not zero, so a challenge with nothing redacted is
+byte-identical to before and stays one deterministic ASCII line. The audit record keeps
+its 500-character cap.
 
 ## Consequences
 
