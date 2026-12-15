@@ -13,7 +13,8 @@ All notable changes to this project are documented here. The format follows
   Tier-3 confirmation request, a contained `[ERROR: ...]` and a `[TIMEOUT after Ns]`.
   The result text and structured content are byte-for-byte unchanged, as are the audit
   record and metrics. A completed call never sets it, whatever the command's exit
-  status. The flag does not mean "no effect": verify state before retrying a mutation.
+  status, and the output a `session_recv` passes through is never read as a failure
+  string. The flag does not mean "no effect": verify state before retrying a mutation.
 
 ### Added
 

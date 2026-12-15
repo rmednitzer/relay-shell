@@ -437,6 +437,8 @@ The result of a `DENIED`, `CONFIRM REQUIRED`, `TIMEOUT` or `ERROR` call also car
 MCP `isError: true` flag ([ADR 0016](adr/0016-protocol-error-flag.md)); the text is the
 same. A completed call does not, whatever the command's exit status (`[exit 3]` is a
 result, not a tool failure), and neither does a completed `ssh_fanout` / `ssh_check` with
-failing hosts inside it. `isError` means the call did not do what was asked, **not** that
+failing hosts inside it. `session_recv` returns a program's output verbatim: output that
+happens to start with `[ERROR: ` is data, so only a failed `session_recv` call (an unknown
+session, say) is flagged. `isError` means the call did not do what was asked, **not** that
 it had no effect: a timeout or a contained error can follow partial changes, so verify
 state before retrying a mutation.

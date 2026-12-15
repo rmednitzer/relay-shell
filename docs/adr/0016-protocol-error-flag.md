@@ -30,7 +30,10 @@ flag agree.
    (`[ERROR: ...]` or `[TIMEOUT after Ns]`) with no exit status.
 2. **A completed call does not**, whatever its exit status: `[exit 3]` is the
    command's result, delivered successfully. Per-host failures inside an
-   `ssh_fanout` or `ssh_check` result are data in a completed call.
+   `ssh_fanout` or `ssh_check` result are data in a completed call. The result of
+   `session_recv` is a program's output passed through verbatim, so its text is never
+   read as a failure string: output that starts with `[ERROR: ` is still data, and
+   only a `session_recv` call that itself failed (an unknown session, say) is flagged.
 3. **Only the flag changes.** The content and the SDK's structured content are the
    same bytes as before. The audit record is unchanged (it already records `denied`,
    `exit_code` and the output hash), and so are the metrics.

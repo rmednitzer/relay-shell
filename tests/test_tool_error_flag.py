@@ -8,6 +8,7 @@ the command's own exit status. The result text is the documented string either w
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 import httpx
@@ -63,6 +64,29 @@ async def test_contained_failure_is_an_error(settings: Settings) -> None:
     closed = await mcp.call_tool("ssh_forward_close", {"forward_id": "fwd-does-not-exist"})
     assert text(closed.content).startswith("[ERROR: ")
     assert closed.is_error is True
+
+
+async def test_session_output_is_never_read_as_a_failure(settings: Settings) -> None:
+    # session_recv passes a program's output through verbatim: output that happens to
+    # start like a relay failure is still a completed call (ADR 0016).
+    mcp = build_server(settings)
+    started = text(
+        (
+            await mcp.call_tool(
+                "shell_spawn",
+                {"command": "sh -c 'printf \"[ERROR: from the program]\"; sleep 3'"},
+            )
+        ).content
+    )
+    match = re.search(r"session (\S+) started", started)
+    assert match is not None
+    sid = match.group(1)
+    try:
+        out = await mcp.call_tool("session_recv", {"session_id": sid, "timeout": 3})
+        assert text(out.content).startswith("[ERROR: from the program]")
+        assert out.is_error is False
+    finally:
+        await mcp.call_tool("session_kill", {"session_id": sid, "signal_name": "KILL"})
 
 
 async def test_confirmation_request_is_an_error_until_armed(

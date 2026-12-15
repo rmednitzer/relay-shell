@@ -108,6 +108,11 @@ _TOOL_HINTS: dict[str, tuple[bool, bool, bool]] = {
 # Tier-0 tools deliberately advertised as *not* read-only (see the row above).
 _NOT_ADVERTISED_READ_ONLY = frozenset({"operation_confirm"})
 
+# Tools whose result is a program's output passed through verbatim (a session's
+# buffer), not text the relay wrote. A "[ERROR: " or "[TIMEOUT after " at its start
+# is the program's own, so only a raised failure flags such a call isError (ADR 0016).
+_VERBATIM_RESULT_TOOLS = frozenset({"session_recv"})
+
 
 def _tool_annotations(tool: str) -> ToolAnnotations:
     """The advertised MCP hints for ``tool``. A missing row fails ``build_server`` (KeyError)."""
@@ -733,8 +738,10 @@ class Relay:
 
         # A contained failure or a timeout reaches the client with the protocol's
         # isError flag as well as its documented text (ADR 0016). The check runs on
-        # the untruncated body, whose prefix is the contract.
-        if errored or (exit_code is None and body.startswith(FAILED_PREFIXES)):
+        # the untruncated body, whose prefix is the contract; a verbatim result (a
+        # session's output) is the program's text, never read as the relay's.
+        tool_text = exit_code is None and tool not in _VERBATIM_RESULT_TOOLS
+        if errored or (tool_text and body.startswith(FAILED_PREFIXES)):
             mark_failed()
         body = truncate(body, self.clamp_output(max_output))
         final = f"[exit {exit_code}]\n{body}" if exit_code is not None else body
@@ -2287,6 +2294,7 @@ What a result can look like
 - [TRUNCATED - N bytes total, M shown]    output exceeded the budget.
 
 A DENIED, CONFIRM REQUIRED, TIMEOUT or ERROR result is also flagged isError.
+session_recv output is the program's own text and is never read as one.
 The flag means the call did not do what was asked, not that it had no effect:
 after a timeout or an error, check the state before retrying a change.
 """
