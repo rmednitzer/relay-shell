@@ -28,6 +28,28 @@ starts `runs code the classifier cannot see` and names the reason
 reads the shell scripts a command runs and classifies what they hold; a script for
 another interpreter is not read.
 
+Most command-name rules (power commands, account and firewall changes, cloud and platform
+CLIs) count only where a command runs: at the start of a line or after `;`, `&`, `|`, `(`, `$(`
+or a backtick, after `then`/`do`/`else`/`!`/`{`, after `VAR=value` words, after a wrapper
+(`sudo`, `doas`, `pkexec`, `run0`, `runuser`, `env`, `xargs`, `nice`, `timeout`, `watch`,
+`nsenter`, `systemd-run`, `chroot DIR`, `flock FILE`, ...), inside `sh -c '...'` or
+`su -c '...'`, after `ssh [options] host`, `kubectl exec ... --`, `docker|podman exec
+container` and `find -exec`. `ssh host` and the container `exec` forms count where they
+run themselves: at such a position or within the first eight words of any command that
+does not only read or print, so `firejail ssh host reboot` is Tier 3 and `echo ssh host
+reboot` or `grep -n 'ssh host reboot' notes.md` is Tier 1 (unless that output is piped into
+a shell, `xargs` or `at`). The argument scans stop at a newline that is not escaped: `git
+branch --list` on one line and `ls -d .` on the next is not a branch deletion. The HTTP rules (curl, xh, HTTPie, wget, `gh api`) and the
+`rm` rules match anywhere instead, because these clients are run by more wrappers than any
+list holds: text that only names a write (`grep -rn 'curl -X DELETE' docs/`) is an
+accepted over-classification and reads Tier 3. For a control-plane CLI, the verb is looked for before its first read
+subcommand (`view`, `get-*`, `describe`, `status`, `diff`, ...) and never in the value of a
+name option (`--function-name`, `--label`, `--repo`), so `gh pr view add-login-page` is
+Tier 1. `gh pr checkout` and `gh repo clone` change only the local checkout and are Tier 1;
+`gh pr checkout --force` is Tier 2. A `gh api graphql` call whose inline `query=` holds no
+`mutation` is a read; `curl -G` sends its data in a GET (not when `--next` or `-:` starts
+another transfer in the same command).
+
 `RELAY_SHELL_POLICY_DENY` and `RELAY_SHELL_POLICY_ALLOW` are Python `re.search` patterns,
 unanchored, run over the probe `<tool> <policy text>` (the tool name, a space, then the
 tool's policy text). A match anywhere in that text counts, so a pattern such as

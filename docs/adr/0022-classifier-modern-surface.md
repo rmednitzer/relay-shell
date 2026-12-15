@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-14
+- Updated 2026-12-15: audit corrections (patterns version 19), see the section at the end.
 
 ## Context
 
@@ -218,3 +219,96 @@ the result notice, the audit record and the `[DENIED ...]` text.
 - **Classify Python, JavaScript and other inline code with their own tables.** That would
   mean a second heuristic per language, each with its own false negatives. Raising inline
   code to the floor is honest about what the relay knows.
+
+## 2026-12-15: audit corrections (patterns version 19)
+
+The 0.6.0 pre-release audit reproduced the following against version 18 (`guarded` tiers).
+The decision above is unchanged; the rules are corrected in both directions. Still a
+heuristic over text.
+
+- **Under-classified, now Tier 3** (UCA-1, SC-1): `terraform|tofu apply -destroy` (was 2),
+  `terraform state rm`, `terraform workspace delete`, `pulumi stack rm`, `pulumi state
+  delete`, `rsync --delete` / `--delete-*` / `--del`, `DELETE FROM` and `TRUNCATE` through a
+  SQL client (`psql`, `mysql`, `mariadb`, `sqlite3`, `sqlcmd`, `duckdb`, `clickhouse`,
+  `cockroach`, `cqlsh`, ...; matched anywhere because the client often runs inside a
+  container) or at the start of a statement (a here-document, `BEGIN; DELETE ...`), MongoDB
+  `.drop()`, `.deleteMany()`, `.deleteOne()`, `.remove()`, `.findOneAndDelete()` after
+  `mongo`/`mongosh`, and `git push --delete|-d|:ref` (was 2). **Now Tier 2**: `git branch
+  -D|-d`, `git checkout -- <path>|-f|.`, `git switch -f|--discard-changes`, `git restore`
+  (except `--staged` alone), `git stash clear|drop`, `chmod <mode> -R`, `ufw
+  reset|delete|insert|...`, `gh pr checkout --force`.
+- **Over-classified, now lower** (UCA-3, SC-5). CS-4: a verb-shaped resource name after a
+  read subcommand was taken as the verb: `gh pr view add-login-page` (2), `gh pr diff
+  drop-python2` (3), `helm status uninstall-hook` (3), `aws lambda get-function
+  --function-name delete-old-snapshots` (3), `gh issue list --label remove` (3). The verb
+  is now looked for only before the first read subcommand (`list`, `ls`, `view`,
+  `describe`, `get`, `show`, `status`, `watch`, `inspect`, `info`, `diff`, `checks`,
+  `browse`, `history`, `wait`, `download`, `template`, `lint`, `cat`, `read`, `explain`,
+  alone or as a `get-...` prefix), and the value of a name option (`--*-name`, `--name`,
+  `--label`, `--repo`, `-R`, `--title`, `--branch`, `--description`, `--query`) is never
+  the verb. `logs` and `search` are not read stops: they are also service names (`aws logs
+  delete-log-group`, `az search service delete` stay Tier 3). `release` and `run` are
+  reads when a read subcommand follows directly or after one group word (`gcloud run
+  services describe`).
+- **`gh pr checkout` and `gh repo clone`** change only the local checkout: they are Tier 1
+  like `git checkout <branch>` and `git clone`, and they stop the verb search like a read.
+  `gh pr checkout --force` resets the local branch to the pull request and is Tier 2.
+- **HTTP reads** (UCA-3): `| python3 -m json.tool` after curl or wget is no longer a
+  program piped into an interpreter (this decision already listed it as benign for the
+  opaque floor; the Tier-2 pipe rule did not follow). `curl -G` / `--get` sends `-d` and
+  `--data*` in the URL of a GET; `-T`, `-F` and `--json` still count. The exemption does
+  not apply when the command has a transfer separator (`--next` or `-:`): each transfer
+  has its own options, so `curl -G URL --next -d x URL` POSTs and is Tier 2 (review; it
+  was Tier 1, below version 18). A `gh api graphql`
+  call is a read when an inline `query=` field starts with `query` or `{`, the next 1024
+  characters hold no `mutation`, and no `--input` body is given; a `-F query=@file` is not
+  read and stays Tier 2.
+- **HTTP rules stay unanchored** (UCA-1 over UCA-3, new SC-10: no correction lowers a
+  write that version 18 caught). The curl, xh, HTTPie, wget, `gh api` and
+  pipe-into-interpreter rules match anywhere, so `grep -rn 'curl -X DELETE' docs/` is
+  Tier 3. Anchoring them in command position was tried and reverted in review: an HTTP
+  client is run by more wrappers than any list holds (`sg docker -c '...'`, `script -qc`,
+  `firejail`, `busybox`, `torsocks`, `proxychains`, `faketime`), and each would have
+  dropped a `DELETE` to Tier 1. Quoted text naming an HTTP write is an accepted
+  over-classification; the CL-14 exemptions (`| python3 -m json.tool`, `curl -G`, a
+  `gh api graphql` query) apply wherever the rule matches. The command-name rules (power,
+  accounts, firewall, control-plane CLIs) are command-position rules; to see what wrappers
+  run, command position now also follows `ssh [options] host`,
+  `kubectl exec ... --`, `docker|podman exec [options] container`, `find -exec`, `watch`,
+  `nsenter`, `unshare`, `systemd-run`, `strace`, `parallel`, `chroot DIR`, `flock FILE`,
+  `pkexec`, `run0`, `runuser`, `su -c`, the keywords `then`, `do`, `else`, `!` and `{`,
+  and an assignment with a quoted value (`A="x y" cmd`). These only raise tiers.
+  `ssh host` and the container `exec` forms are followed only where they run themselves
+  (review): at a command start, after one of the wrappers above, or within the first
+  eight words of a command that does not only read or print (`echo`, `printf`, `grep`,
+  `man`, ...), unless that reader's output is piped into a shell, an interpreter, `xargs`
+  or `at`. So `echo ssh host reboot` and `grep -n 'ssh host reboot' docs/runbook.md` are
+  Tier 1 (version 18: 1), while under any other leading program (`sg grp -c '...'`,
+  `script -qc '...'`, `firejail`, `busybox`, `torsocks`, `sshpass -e`, `tmux new -d
+  '...'`) `ssh host reboot` stays Tier 3. Every command of the version-18 fixture keeps
+  its tier. The argument scans of `rm`, `git push --delete`, `git branch` and `git
+  checkout` no longer cross a bare newline (`git branch --list<newline>ls -d .` is Tier 1);
+  an escaped newline still joins the words.
+- **Trace.** SC-1: `tests/test_classifier_v19.py::test_irreversible_forms_are_tier3`,
+  `test_local_discards_and_firewall_resets_are_tier2`, `test_changing_verbs_keep_their_tier`,
+  `test_http_writes_keep_their_tier`. SC-5: `test_read_subcommands_with_verb_like_names_stay_tier1`,
+  `test_reads_no_longer_over_classify`, `test_near_misses_keep_their_tier`. SC-10:
+  `test_wrapped_http_writes_keep_their_tier` (20 wrappers) and
+  `test_no_tier_is_lower_than_v18_except_the_listed_reads`, which compares 3,741 commands
+  (2,132 wrapper x command combinations, the test suite's string literals the redactor
+  leaves alone, the CL-13/CL-14 cases) with their version-18 tiers vendored in
+  `tests/fixtures/classifier_v18_tiers.json`; only 19 listed reads are lower. Also
+  `test_quoted_write_text_is_an_accepted_over_classification`,
+  `test_curl_get_exempts_no_data_of_another_transfer`,
+  `test_wrapped_remote_commands_keep_their_tier` (31 wrappers x 3 remote forms),
+  `test_remote_wrappers_named_by_a_reader_are_data`, `test_argument_scans_stop_at_a_newline`.
+  SC-8: `test_new_rules_stay_linear` (every new rule on 200 KB of repeated units) and
+  `test_a_newline_costs_no_more_than_a_semicolon` (a newline-separated input cost three
+  times a `;`-separated one: each line was two command starts).
+- **Residuals.** A GraphQL document longer than 1024 characters before its `mutation`
+  reads as a query. A SQL statement in a file (`psql -f cleanup.sql`, `mysql < x.sql`) is
+  not read. Quoted text that names an HTTP write (`grep`, `echo`, `man`, `git log --`)
+  is over-classified as the write (accepted, see above). A read stop word used as a group name (none known among the listed CLIs)
+  would hide the verb after it. An `ssh host` more than eight words into a command led by
+  an unlisted wrapper is not followed. With `--next` in a curl command, a `-G` transfer's
+  data is Tier 2 too (accepted over-classification).

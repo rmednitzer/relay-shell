@@ -1368,6 +1368,22 @@ When adding a form:
 A new control-plane CLI goes in `_CONTROL_PLANE_CLIS`. Check that its read verbs stay
 Tier 1 (`test_reading_commands_stay_tier1`).
 
+### Command position and read stops (patterns version 19)
+
+`patterns._CMD` defines where a command runs; every command-position rule, the new
+privilege names and the opaque patterns share it. An assignment word before a command
+(`patterns._ASSIGN`) is taken possessively and may hold at most four separator characters:
+an unbounded value made every separator in a long word rescan it (quadratic). Keep any new
+start or wrapper alternative bounded the same way, and add a repeated unit to
+`tests/test_classifier_v19.py::test_new_rules_stay_linear`. The HTTP and `rm` rules
+match anywhere on purpose (an HTTP client runs under more wrappers than `_CMD` lists);
+do not anchor them. A classifier change must not lower a tier version 18 gave, except
+for a read listed in `_LOWERED_ON_PURPOSE` in
+`test_no_tier_is_lower_than_v18_except_the_listed_reads`.
+For control-plane CLIs, `_CP_READ` lists the read subcommands that end the verb search and
+`_CP_NAMED` the options whose value is a name; a word that is also a service or group name
+(`logs`, `search`) must not be a read stop.
+
 ### Audit descriptor validation (v0.5.2)
 
 Audit-tail reads (plain and gzip) and chain-verification opens use the same

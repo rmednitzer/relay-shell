@@ -202,6 +202,40 @@ All notable changes to this project are documented here. The format follows
   `retry later`, and the `queue_full` or `cancelled_queued` record adds
   `confirm_consumed: true` and the call's file binding (`content`). Records and text of
   calls that used no confirmation are unchanged.
+- Classifier corrections from the 0.6.0 pre-release audit (patterns version 19, ADR 0003
+  and [ADR 0022](docs/adr/0022-classifier-modern-surface.md)). Still a heuristic, not a
+  boundary. In `open` nothing new is refused; `guarded` refuses the newly escalated forms
+  unless allowed.
+  - A long word of repeated assignments (`;a=;a=...`) no longer makes classification
+    quadratic. It took 2.6 s for 24 KB and stalled the event loop; it is now linear, and
+    newline-separated input costs no more than `;`-separated input.
+  - Now Tier 3: `rm` whose recursive or force flag follows another flag (`rm -v -rf`,
+    `rm --verbose -r`, `rm -vr`); `terraform`/`tofu apply -destroy`, `state rm` and
+    `workspace delete`; `pulumi stack rm` and `state delete`; `rsync --delete` (and
+    `--delete-*`, `--del`); `DELETE FROM` and `TRUNCATE` through a SQL client (`psql`,
+    `mysql`, `sqlite3`, ...) or at the start of a statement; MongoDB `.drop()`,
+    `.deleteMany()`, `.deleteOne()`, `.remove()`; `git push --delete`, `-d` or `:ref`.
+  - Now Tier 2: `git branch -D|-d`, `git stash clear|drop`, `git checkout -- <path>`,
+    `-f` or `.`, `git switch --discard-changes|-f`, `git restore` (except `--staged`
+    alone), `chmod <mode> -R`, `ufw reset|delete|insert|...`, `gh pr checkout --force`.
+  - `su`, `run0`, `runuser` and `machinectl shell` count as privilege escalation (Tier 2)
+    where they run, and what `su -c '...'`, `run0`, `runuser`, `pkexec`, `ssh host`,
+    `kubectl exec ... --`, `docker exec`, `watch`, `nsenter`, `systemd-run`, `chroot`,
+    `flock`, `find -exec`, `then`/`do`/`!` and `A="x y"` run is classified as a command:
+    `su -c 'reboot'` and `pkexec reboot` are Tier 3. `ssh host` and `docker`/`podman`/
+    `kubectl exec` count where they run, under any wrapper (`firejail ssh host reboot`,
+    `sg grp -c 'ssh host reboot'` are Tier 3), but not as words printed or searched by
+    `echo`, `printf`, `grep` or `man` (`echo ssh host reboot` is Tier 1).
+  - The argument scans of `rm`, `git push`, `git branch` and `git checkout` stop at a
+    newline that is not escaped, so a flag on the next line belongs to the next command.
+  - No longer over-classified: a name after a read subcommand (`gh pr view
+    add-login-page`, `helm status uninstall-hook`, `gcloud run services describe
+    deploy-bot`) or given to a name option (`--function-name delete-old`, `--label
+    remove`); `gh pr checkout` and `gh repo clone` (local, Tier 1); `| python3 -m
+    json.tool`; `curl -G` with data (but not when `--next` or `-:` starts another
+    transfer in the same command); a `gh api graphql` query (not a mutation). Text
+    that only names an HTTP write or `rm -rf` (`grep -rn 'curl -X DELETE' docs/`) is
+    still escalated: those rules match anywhere, so a write run by any wrapper is seen.
 - With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
   "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
 - With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log
