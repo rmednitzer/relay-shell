@@ -31,6 +31,7 @@ __all__ = [
     "LINE_CONTINUATION_PATTERN",
     "MYSQL_COMPACT_PASSWORD_PATTERN",
     "MYSQL_FAMILY_CLI_PATTERN",
+    "OPAQUE_PATTERNS",
     "PATTERNS_VERSION",
     "PRIV_ESC_EVAL_HINT",
     "PRIV_ESC_PATTERN",
@@ -45,6 +46,7 @@ __all__ = [
     "URL_TOKEN_USERINFO_PATTERN",
     "matches_tier2",
     "matches_tier3",
+    "opaque_matches",
 ]
 
 # Bump on any semantic change to a pattern (added / widened / narrowed /
@@ -200,7 +202,23 @@ __all__ = [
 #      and `grep sudo /var/log/auth.log` / `man sudo` / `echo sudo` (a privilege wrapper
 #      named by a read-only command is data). Classification stays heuristic (ADR 0003).
 # v17: equivalent Tier-3 rule partitioning with necessary-syntax gates.
-PATTERNS_VERSION = "17"
+# v18: control planes, HTTP APIs and hidden code (ADR 0022; every case reproduced against
+#      v17, where each was Tier 1). Tier 3: a delete-family verb (`delete`, `destroy`,
+#      `terminate`, `purge`, `drop`, `uninstall`, `deregister`, `deprovision`,
+#      `decommission`, `wipe`, `remove`, `rm`, `rb`, alone or as a `delete-...` prefix)
+#      after a cloud / platform CLI in command position (aws, gcloud, gsutil, az, oci,
+#      doctl, hcloud, linode-cli, scw, ibmcloud, openstack, eksctl, fly, flyctl, heroku,
+#      vercel, netlify, firebase, supabase, wrangler, gh, glab, vault, consul, nomad, helm);
+#      `kubectl delete` of namespaces, volumes, CRDs or nodes, or with `--all`/`-A`;
+#      `dropDatabase(` and `drop schema`; an HTTP DELETE by curl, xh, httpie, wget, `gh
+#      api` or `Invoke-RestMethod`/`Invoke-WebRequest`. Tier 2: a create/update-family
+#      verb after the same CLIs, `helm install|upgrade|rollback`, and an HTTP POST, PUT or
+#      PATCH (a method flag, or curl's data / form / upload flags, wget's post / body
+#      flags, `gh api` field flags). New OPAQUE_PATTERNS name commands whose effect the
+#      text does not show (eval, a command name built from an expansion, a program read
+#      from a pipe or process substitution, inline code of a non-shell interpreter, a
+#      here-document program); the policy raises those to RELAY_SHELL_POLICY_OPAQUE_TIER.
+PATTERNS_VERSION = "18"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -608,6 +626,54 @@ _CMD = (
     r")(?:/[\w./-]*/)?"
 )
 
+
+# Global options (with arity) that may sit between a command and its verb (v16). A flag
+# that takes a value is listed with that value so the value is never mistaken for the verb
+# (`systemctl --user status stop`, `docker compose --profile logs up`); any other
+# option-looking word is treated as a boolean flag.
+def _opt(valued: str, boolean: str) -> str:
+    """One option word: ``valued`` names consume their value; any other flag is boolean.
+
+    The boolean branch refuses the valued names, so the regex cannot back off a valued
+    flag into a boolean one and then read its value as the verb.
+    """
+    return (
+        rf"(?:(?:{valued})(?:=\S+|\s+\S+)"
+        rf"|(?!(?:{valued})(?![\w-]))--?(?:{boolean})(?:=\S+)?)"
+    )
+
+
+_SYSTEMCTL_OPT = _opt(
+    r"-H|--host|-M|--machine|-t|--type|-p|--property|--state|--root|-n|--lines|-o|--output"
+    r"|-s|--signal|--kill-whom|--kill-who|--job-mode|--timestamp",
+    r"[\w.-]+",
+)
+_KUBECTL_OPT = _opt(
+    r"-n|--namespace|--context|--cluster|--kubeconfig|--user|-s|--server|--as|--as-group"
+    r"|--token|--request-timeout|--cache-dir|--certificate-authority|--client-certificate"
+    r"|--client-key|--tls-server-name|-v|--v",
+    r"[\w-]+",
+)
+_COMPOSE_OPT = _opt(
+    r"-f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--parallel"
+    r"|--progress|-H|--host|-c|--context",
+    r"[\w-]+",
+)
+
+# Cloud and platform CLIs whose subcommands act on remote infrastructure (v18). A verb in
+# their first words decides the tier (see the Tier-3 and Tier-2 tables).
+_CONTROL_PLANE_CLIS = (
+    r"aws|gcloud|gsutil|az|oci|doctl|hcloud|linode-cli|scw|ibmcloud|openstack|eksctl|fly"
+    r"|flyctl|heroku|vercel|netlify|firebase|supabase|wrangler|gh|glab|vault|consul|nomad"
+    r"|helm"
+)
+# `release` and `run` also name command groups (`gh release view`, `gh run list`): followed
+# by a read subcommand they are not the changing verb.
+_READ_NEXT = (
+    r"(?!\s+(?:list|ls|view|describe|get|show|status|watch|logs?|inspect|info)"
+    r"(?=\s|$|[;&|)]))"
+)
+
 # Substrings that strongly imply an irreversible / high-blast action. Two groups:
 # distinctive tokens matched anywhere, and command names matched only in command
 # position (`_CMD`) because the same word is common as an argument or in text.
@@ -631,7 +697,13 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"(?:terraform|tofu|pulumi)\s+destroy|"
     # Power / run level via systemctl, and a sysrq write.
     r"systemctl\s+(?:reboot|poweroff|halt|kexec)\b|>\s*/proc/sysrq-trigger|"
-    r"drop\s+database|drop\s+table|truncate\s+table|"
+    r"drop\s+database|drop\s+table|drop\s+schema|truncate\s+table|dropdatabase\s*\(|"
+    # HTTP DELETE (v18): an API call that removes a resource. The method is matched
+    # case-sensitively where the flag letter is overloaded (`-X` request, `-x` proxy).
+    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?delete\b|"
+    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
+    r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
+    r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?delete\b|"
     r"git\s+push\s+(?:\S+\s+){0,8}?(?:--force\b|-f\b|\+\S)|git\s+reset\s+--hard|"
     r"userdel|deluser|gpasswd|"
     r"iptables\s+-F|nft\s+flush|"
@@ -651,7 +723,16 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"(?:init|telinit)\s+[06]\b|"
     r"passwd\s+\S|"
     # Cache wipe (v16), in command position like the other command names.
-    r"redis-cli\b[^|;&\n]{0,128}?\bflush(?:all|db)\b"
+    r"redis-cli\b[^|;&\n]{0,128}?\bflush(?:all|db)\b|"
+    # Cloud and platform CLIs (v18): a delete-family verb within the first eight words.
+    r"(?:" + _CONTROL_PLANE_CLIS + r")(?:\.exe)?(?:\s+[^\s|;&]+){0,8}?\s+"
+    r"(?:delete|destroy|terminate|purge|drop|uninstall|deregister|deprovision|decommission"
+    r"|wipe|remove|rm|rb)(?:-[\w-]+)?(?=\s|$|[;&|)])|"
+    # kubectl (v18): deleting what does not come back by itself. `kubectl delete pod`
+    # (recreated by its controller) stays Tier 2.
+    r"kubectl\s+(?:" + _KUBECTL_OPT + r"\s+){0,6}delete(?:\s+[^\s|;&]+){0,8}?\s+"
+    r"(?:namespaces?|ns|pvc|persistentvolumeclaims?|pv|persistentvolumes?|crds?"
+    r"|customresourcedefinitions?|nodes?|--all|-A|--all-namespaces)(?=\s|$|[;&|)/=.])"
     r")"
 )
 
@@ -706,39 +787,6 @@ def matches_tier3(text: str) -> bool:
     )
 
 
-# Global options (with arity) that may sit between a command and its verb (v16). A flag
-# that takes a value is listed with that value so the value is never mistaken for the verb
-# (`systemctl --user status stop`, `docker compose --profile logs up`); any other
-# option-looking word is treated as a boolean flag.
-def _opt(valued: str, boolean: str) -> str:
-    """One option word: ``valued`` names consume their value; any other flag is boolean.
-
-    The boolean branch refuses the valued names, so the regex cannot back off a valued
-    flag into a boolean one and then read its value as the verb.
-    """
-    return (
-        rf"(?:(?:{valued})(?:=\S+|\s+\S+)"
-        rf"|(?!(?:{valued})(?![\w-]))--?(?:{boolean})(?:=\S+)?)"
-    )
-
-
-_SYSTEMCTL_OPT = _opt(
-    r"-H|--host|-M|--machine|-t|--type|-p|--property|--state|--root|-n|--lines|-o|--output"
-    r"|-s|--signal|--kill-whom|--kill-who|--job-mode|--timestamp",
-    r"[\w.-]+",
-)
-_KUBECTL_OPT = _opt(
-    r"-n|--namespace|--context|--cluster|--kubeconfig|--user|-s|--server|--as|--as-group"
-    r"|--token|--request-timeout|--cache-dir|--certificate-authority|--client-certificate"
-    r"|--client-key|--tls-server-name|-v|--v",
-    r"[\w-]+",
-)
-_COMPOSE_OPT = _opt(
-    r"-f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--parallel"
-    r"|--progress|-H|--host|-c|--context",
-    r"[\w-]+",
-)
-
 # Destinations whose modification is persistence or a system change (v16): see the
 # redirect and `tee` rules in TIER2_PATTERN. The leading run is bounded so a long
 # token cannot make the scan quadratic; no literal spaces (the pattern is verbose).
@@ -778,6 +826,17 @@ TIER2_PATTERN = re.compile(
     r"|patch|edit|replace|create|label|annotate|cp|run|expose|autoscale|debug)(?![\w.-])|"
     r"(?:docker|podman)\s+(?:system|volume|image|container|network)\s+(?:prune|rm)\b|"
     r"(?:terraform|tofu)\s+apply|pulumi\s+up|git\s+clean\s+-\w*f|setenforce\b|"
+    r"helm\s+(?:-\S+\s+){0,4}(?:install|upgrade|rollback)\b|"
+    # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body.
+    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b|"
+    r"curl\b[^|;&\n]{0,256}?\s(?:(?-i:-d|-F|-T)(?![\w-])|--data(?:-[\w-]+)?\b|--json\b"
+    r"|--form(?:-string)?\b|--upload-file\b)|"
+    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}(?:post|put|patch)(?=\s)|"
+    r"wget\b[^|;&\n]{0,256}?--(?:post-data|post-file|body-data|body-file"
+    r"|method[=\s]+[\"']?(?:post|put|patch)\b)|"
+    r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?(?:post|put|patch)\b|"
+    r"gh\s+api\b[^|;&\n]{0,256}?(?:(?:-X|--method)[=\s]+[\"']?(?:post|put|patch)\b"
+    r"|\s(?-i:-f|-F)\s|--(?:raw-)?field\b)|"
     # Remote content piped into an interpreter: unknowable, stateful at best.
     r"(?:curl|wget)\b[^|\n]{0,512}\|\s*(?:sudo\s+(?:-\S+\s+)*)?"
     r"(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|ruby|node)\b|"
@@ -818,7 +877,16 @@ TIER2_PATTERN = re.compile(
     r"|firewall-cmd\b[^|;&\n]{0,64}--(?:(?:add|remove|set|new|delete|change|load)-\S|reload\b"
     r"|complete-reload\b|runtime-to-permanent\b|panic-(?:on|off)\b|lockdown-(?:on|off)\b)"
     r"|redis-cli\b[^|;&\n]{0,128}?\b(?:shutdown|config\s+set|replicaof|slaveof|debug"
-    r"|script\s+flush|acl\s+(?:setuser|deluser))\b)"
+    r"|script\s+flush|acl\s+(?:setuser|deluser))\b"
+    # Cloud and platform CLIs (v18): a verb that creates or changes something. Read verbs
+    # (describe, list, get, show, view, status, ...) stay Tier 1.
+    r"|(?:" + _CONTROL_PLANE_CLIS + r")(?:\.exe)?(?:\s+[^\s|;&]+){0,8}?\s+"
+    r"(?:create|update|put|modify|set|start|stop|reboot|restart|attach|detach|scale|deploy"
+    r"|run" + _READ_NEXT + r"|apply|import|associate|disassociate|enable|disable|tag|untag"
+    r"|add|copy|cp|mv|sync|patch|replace|resize|upgrade|rollback|install|merge|close|reopen"
+    r"|edit|archive|transfer|rename|write|revoke|rotate|invoke|publish"
+    r"|release" + _READ_NEXT + r"|promote|failover"
+    r"|reset|seal|unseal|kv\s+put)(?:-[\w-]+)?(?=\s|$|[;&|)]))"
 )
 
 # ASCII text has identical word, whitespace and case semantics under re.ASCII,
@@ -842,6 +910,89 @@ def matches_tier2(text: str) -> bool:
 # `Start-Process … -Verb RunAs` (the `RunAs` verb token matches `\brunas\b`
 # case-insensitively) — the Windows analogue of sudo/doas/pkexec (ADR 0011).
 PRIV_ESC_PATTERN = re.compile(r"(?ix)\b(sudo|doas|pkexec|runas)\b")
+
+# Commands whose effect the text does not show (v18, ADR 0022). The tier tables above see
+# command names and arguments; these name the ways a command hides what it runs, so the
+# policy can raise the call to RELAY_SHELL_POLICY_OPAQUE_TIER. Each entry is a reason shown
+# to the caller in the basis. Scripts and programs run by path are found by the reference
+# parser in :mod:`relay_shell.binding`, not here. Every gap is bounded (linear scans).
+_INTERP = (
+    r"(?:python[\d.]*|perl|ruby|node(?:js)?|php|pwsh|powershell|deno|bun|lua|Rscript|osascript)"
+)
+_SHELL = r"(?:(?:ba|z|da|k|mk|c|tc|fi)?sh)"
+_EXPANSION_START = r"[\"']?(?:\$\{?[A-Za-z_]|\$\(|`)"
+OPAQUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("eval", re.compile(r"(?m)" + _CMD + r"eval(?![\w.-])")),
+    # `$cmd args`, `"${TOOL}" x`, `$(which rm) -rf /x`, a backtick command name.
+    ("a command name built at run time", re.compile(r"(?m)" + _CMD + _EXPANSION_START)),
+    # `... | sh`, `... | bash -s -- args`, `... | python3 -`: the program is the input.
+    (
+        "a program read from a pipe",
+        re.compile(
+            r"(?im)\|\s*(?:sudo\s+(?:-\S+\s+){0,4})?(?:\S{0,64}/)?(?:"
+            + _SHELL
+            + "|"
+            + _INTERP
+            + r")"
+            r"(?:\.exe)?(?:\s*(?:$|[;&|)])|\s+-s\b|\s+-(?=\s|$))"
+        ),
+    ),
+    # `bash <(curl ...)`, `source <(...)`, `. <(...)`.
+    (
+        "a program from process substitution",
+        re.compile(
+            r"(?m)(?:(?<![\w.-])(?:" + _SHELL + r"|source)|(?:^|[;&|(])\s*\.)\s+(?:-\S+\s+){0,4}<\("
+        ),
+    ),
+    # `bash -c $CMD`, unquoted (the quoted form is a command name built at run time).
+    (
+        "a shell program from an expansion",
+        re.compile(r"(?m)(?<![\w.-])" + _SHELL + r"\s+-\w*c\s+(?:\$\{?[A-Za-z_]|\$\(|`)"),
+    ),
+    # Inline code of a non-shell interpreter: the code is in the text, but the tier tables
+    # do not know its library calls (`shutil.rmtree`, `fs.rmSync`, `unlink`).
+    (
+        "inline code",
+        re.compile(
+            r"(?im)" + _CMD + r"(?:"
+            r"python[\d.]*(?:\s+-[^\s-][^\s]*){0,4}?\s+-[a-zA-Z]*c(?![\w-])"
+            r"|(?:node(?:js)?|deno|bun)(?:\s+\S+){0,3}?\s+(?:-e|--eval|-p|--print)(?![\w-])"
+            r"|ruby(?:\s+-\S+){0,4}?\s+-[a-zA-Z]*e(?![\w-])"
+            r"|perl(?:\s+-\S+){0,4}?\s+-[a-zA-Z]*[eE](?![\w-])"
+            r"|php(?:\s+-\S+){0,4}?\s+-r(?![\w-])"
+            r"|osascript(?:\s+-\S+){0,4}?\s+-e(?![\w-])"
+            r"|(?:pwsh|powershell)(?:\.exe)?(?:\s+-\S+){0,6}?\s+-(?:e|ec|en|enc|encodedcommand)(?![\w-])"
+            r")"
+        ),
+    ),
+    # `python3 <<'EOF'` and the like: the program is the here-document.
+    (
+        "a here-document program",
+        re.compile(r"(?im)" + _CMD + _INTERP + r"(?:\s+-\S+){0,4}\s+(?:-\s+)?<<"),
+    ),
+)
+
+# A literal each reason needs, checked first: the command-position patterns cost a scan
+# per position, and most commands hold none of these (a benign 1 MiB input skips them).
+_OPAQUE_GATES: dict[str, re.Pattern[str]] = {
+    "eval": re.compile(r"(?i)eval"),
+    "a command name built at run time": re.compile(r"[$`]"),
+    "a program read from a pipe": re.compile(r"\|"),
+    "a program from process substitution": re.compile(r"<\("),
+    "a shell program from an expansion": re.compile(r"[$`]"),
+    "inline code": re.compile(r"(?i)python|node|deno|bun|ruby|perl|php|osascript|pwsh|powershell"),
+    "a here-document program": re.compile(r"<<"),
+}
+
+
+def opaque_matches(text: str) -> list[str]:
+    """The :data:`OPAQUE_PATTERNS` reasons that apply to ``text``, in table order."""
+    return [
+        name
+        for name, pattern in OPAQUE_PATTERNS
+        if _OPAQUE_GATES[name].search(text) and pattern.search(text)
+    ]
+
 
 # Shell line continuation (v16): `\<newline>` is deleted before the shell parses a line, so
 # `rm \<newline>-rf /x` is `rm -rf /x` and `r\<newline>m` is `rm`. The classifier removes

@@ -55,7 +55,10 @@ server instructions and `operating_guide`, and the MCP tool annotations
     and audited, and an admitted Tier 2/3 call or one with host-key checking off is answered with
     a trailing `[NOTICE ...]` line (ADR 0013). `server_info.warnings` lists the permissive
     settings. A notice is information, not a control.
-  - `guarded`: Tier 2+ refused unless `RELAY_SHELL_POLICY_ALLOW` matches.
+  - `guarded`: Tier 2+ refused unless `RELAY_SHELL_POLICY_ALLOW` matches. A command whose
+    effect its text does not show (inline code, `eval`, a computed command name, a piped
+    program, a script the relay cannot read) counts as at least
+    `RELAY_SHELL_POLICY_OPAQUE_TIER`, Tier 2 by default (ADR 0022).
   - `readonly`: only Tier 0 permitted (a command is never Tier 0, so none runs).
   `RELAY_SHELL_POLICY_DENY` is always enforced first, in every mode.
 - **Opt-in Tier-3 confirmation** (`RELAY_SHELL_CONFIRM_TIER3=true`,

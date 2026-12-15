@@ -24,6 +24,10 @@ It does not follow references inside those files, see through variables, globs
 or command substitution, or hash anything on a remote host; such references are
 listed as unbound so the approver sees them. Parsing never fails a call: a line
 that cannot be tokenized is reported as not fully parsed.
+
+The same parser serves the tier classifier (ADR 0022): :func:`code_references`
+names the scripts and programs a command runs, and :func:`read_scripts` reads
+the local ones (bounded, text only) so the classifier can scan what they hold.
 """
 
 from __future__ import annotations
@@ -41,7 +45,15 @@ from typing import Any
 
 from .redaction import redact
 
-__all__ = ["ContentBinding", "Reference", "bind_content", "find_references"]
+__all__ = [
+    "ContentBinding",
+    "Reference",
+    "ScriptSources",
+    "bind_content",
+    "code_references",
+    "find_references",
+    "read_scripts",
+]
 
 # Bounds: the files a binding hashes and the bytes it reads, so a plan cannot be
 # turned into a long synchronous read. A reference over a bound is listed as
@@ -50,6 +62,28 @@ MAX_REFERENCES = 32
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _CHUNK = 1024 * 1024
+
+# Bounds for reading scripts for the classifier (ADR 0022): it runs on every call, so
+# the parse and the reads are small. A command longer than the parse limit, or a script
+# over the byte limits, is treated as code the classifier cannot see.
+REFERENCE_PARSE_LIMIT = 64 * 1024
+MAX_SCRIPT_BYTES = 512 * 1024
+MAX_SCRIPT_TOTAL = 1024 * 1024
+# A program under these prefixes is installed software, classified by its name like any
+# other command; a program elsewhere (``./build``, ``/tmp/x``, ``~/bin/y``) is code the
+# caller may have written, so what it holds matters.
+SYSTEM_PREFIXES = (
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib32/",
+    "/lib64/",
+    "/opt/",
+    "/snap/",
+    "/nix/",
+    "/etc/",
+)
 
 # Tools whose command runs on the relay host, and the argument holding it.
 _LOCAL_TOOLS = {"shell_exec": "command", "shell_spawn": "command", "shell_script": "script"}
@@ -64,7 +98,25 @@ _INTERPRETERS = frozenset(
 )
 _PYTHON = re.compile(r"^python[0-9.]*$")
 # Flags after which an interpreter runs inline code or a module, not a file.
-_INLINE_FLAGS = frozenset({"-c", "-e", "-E", "-m", "-Command", "-command", "--eval", "--command"})
+_INLINE_FLAGS = frozenset(
+    {
+        "-c",
+        "-e",
+        "-E",
+        "-m",
+        "-Command",
+        "-command",
+        "--eval",
+        "--command",
+        # PowerShell's encoded command is inline code too (v18 / ADR 0022).
+        "-EncodedCommand",
+        "-encodedcommand",
+        "-Enc",
+        "-enc",
+        "-ec",
+        "-EC",
+    }
+)
 _FILE_FLAGS = frozenset({"-File", "-file", "-f"})
 # Wrappers that run the rest of the segment, with their options that take a value.
 _WRAPPERS: dict[str, frozenset[str]] = {
@@ -239,10 +291,13 @@ def _segment_references(segment: list[str]) -> list[tuple[str, str]]:
                 break
             j += 1
         if not inline:
+            # A shell's script is shell text; any other interpreter's is code in another
+            # language, which the classifier must not read as shell (ADR 0022).
+            kind = "script" if name in _SHELLS else "code"
             if j < len(rest) and rest[j] not in ("-", "--"):
-                found.append(("script", rest[j]))
+                found.append((kind, rest[j]))
             else:
-                found.extend(("script", target) for op, target in redirects if op == "<")
+                found.extend((kind, target) for op, target in redirects if op == "<")
     elif name in ("source", ".") and rest:
         found.append(("script", rest[0]))
     elif name == "dd":
@@ -253,7 +308,17 @@ def _segment_references(segment: list[str]) -> list[tuple[str, str]]:
 
 
 def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
-    """``(kind, reference)`` pairs in shell ``text`` and whether every line parsed."""
+    """``(kind, reference)`` pairs in shell ``text`` and whether every line parsed.
+
+    Kinds: ``script`` (run by a shell or another interpreter, or sourced), ``program``
+    (run by path) and ``input`` (``dd if=``). The binding hashes every kind alike.
+    """
+    found, parsed = _scan(text)
+    return list(dict.fromkeys(("script" if k == "code" else k, r) for k, r in found)), parsed
+
+
+def _scan(text: str) -> tuple[list[tuple[str, str]], bool]:
+    """:func:`find_references` with a non-shell interpreter's script as kind ``code``."""
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()  # constant-time de-duplication, order kept
     parsed = True
@@ -271,6 +336,119 @@ def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
                     seen.add(item)
                     found.append(item)
     return found, parsed
+
+
+def _code_items(text: str) -> tuple[list[tuple[str, str]], bool]:
+    if len(text) > REFERENCE_PARSE_LIMIT:
+        return [], False
+    found, _parsed = _scan(text)
+    items = [
+        (kind, ref)
+        for kind, ref in found
+        if kind in ("script", "code") or (kind == "program" and not ref.startswith(SYSTEM_PREFIXES))
+    ]
+    return items, True
+
+
+def code_references(text: str) -> tuple[list[str], bool]:
+    """Scripts and programs ``text`` runs, other than installed programs, and whether all
+    of ``text`` was checked (it is not past :data:`REFERENCE_PARSE_LIMIT`).
+
+    Every reference is listed, also past :data:`MAX_REFERENCES`: :func:`read_scripts`
+    reads at most that many, and the rest must stay visible as code nobody read.
+    """
+    items, complete = _code_items(text)
+    return list(dict.fromkeys(ref for _kind, ref in items)), complete
+
+
+@dataclass(frozen=True)
+class ScriptSources:
+    """The text of the local scripts a command runs, for the classifier (ADR 0022).
+
+    ``resolved`` holds the references whose whole text is in ``texts``; any other
+    reference is code the classifier cannot see.
+    """
+
+    texts: tuple[str, ...] = ()
+    resolved: frozenset[str] = frozenset()
+
+
+def _shebang_runs_a_shell(head: bytes) -> bool:
+    """Whether a ``#!`` line names a shell (directly or through ``env``)."""
+    words = head[2:].split(b"\n", 1)[0].decode("utf-8", errors="replace").split()
+    if words and PurePosixPath(words[0]).name == "env":
+        words = [w for w in words[1:] if not w.startswith("-") and not _ASSIGNMENT.match(w)]
+    return bool(words) and PurePosixPath(words[0]).name in _SHELLS
+
+
+def _read_text(ref: str, base: str, budget: list[int], *, program: bool = False) -> str | None:
+    """The text of a local script, ``""`` for an installed compiled program, else ``None``.
+
+    ``program``: ``ref`` is run by path, so its ``#!`` line chooses the interpreter; a
+    script for anything but a shell stays unread. ``O_NONBLOCK`` keeps a FIFO from
+    stalling the open before the descriptor's type is checked, and no read passes the
+    remaining budget.
+    """
+    if _EXPANSION.search(ref):
+        return None
+    try:
+        real = (Path(base) / Path(ref).expanduser()).resolve()
+        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, RuntimeError):
+        return None
+    limit = min(MAX_SCRIPT_BYTES, budget[0])
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        head = handle.read(4096)
+        if b"\0" in head:
+            # A compiled program. Under a system directory it is installed software, named
+            # like any command (a virtualenv's python links there); elsewhere it is code the
+            # classifier cannot read.
+            return "" if str(real).startswith(SYSTEM_PREFIXES) else None
+        if program and head.startswith(b"#!") and not _shebang_runs_a_shell(head):
+            return None  # code in another language: the classifier cannot read it
+        remaining = limit + 1 - len(head)
+        data = head + handle.read(remaining) if remaining > 0 else head
+    if len(data) > limit or b"\0" in data:
+        return None  # over a bound, or binary past its first block
+    budget[0] -= len(data)
+    return data.decode("utf-8", errors="replace")
+
+
+def read_scripts(tool: str, args: Mapping[str, Any]) -> ScriptSources:
+    """Read the local scripts ``tool``'s command runs. Synchronous; never raises.
+
+    Only for tools that run on the relay host. A reference that cannot be read whole
+    (missing, an expansion, not a regular file, binary, over a bound, past the first
+    :data:`MAX_REFERENCES`) stays unresolved, as does code in another language: a script
+    run by a non-shell interpreter, or a program whose ``#!`` line names one. A compiled
+    program whose real path is under :data:`SYSTEM_PREFIXES` is resolved with no text.
+    """
+    if tool not in _LOCAL_TOOLS:
+        return ScriptSources()
+    if tool == "shell_script" and _interpreter(args) not in _SHELL_INTERPRETERS:
+        return ScriptSources()
+    try:
+        items, _complete = _code_items(str(args.get(_LOCAL_TOOLS[tool], "") or ""))
+        # A file some interpreter other than a shell runs is never resolved, even if a
+        # shell also runs it in the same command.
+        foreign = {ref for kind, ref in items if kind == "code"}
+        base = str(args.get("cwd", "") or "") or str(Path.cwd())
+        budget = [MAX_SCRIPT_TOTAL]
+        texts: list[str] = []
+        resolved: set[str] = set()
+        for kind, ref in items[:MAX_REFERENCES]:
+            if ref in foreign or ref in resolved:
+                continue
+            text = _read_text(ref, base, budget, program=kind == "program")
+            if text is not None:
+                resolved.add(ref)
+                if text:
+                    texts.append(text)
+    except Exception:  # noqa: BLE001 - reading for the classifier must never break a call
+        return ScriptSources()
+    return ScriptSources(tuple(texts), frozenset(resolved))
 
 
 def _hash_file(path: str, size: int) -> str:

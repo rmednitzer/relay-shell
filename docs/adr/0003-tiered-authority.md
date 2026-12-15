@@ -6,6 +6,9 @@
   privilege patterns.
 - Amended by ADR 0013 (2026-10-14): `open` is the tested default, and an admitted Tier 2/3
   call carries a `[NOTICE ...]` line; see the addendum below.
+- Amended by ADR 0022 (2026-12-14): rules for cloud and platform CLIs and HTTP methods, and
+  an opaque floor (`RELAY_SHELL_POLICY_OPAQUE_TIER`, default Tier 2) for a command whose
+  effect its text does not show; local scripts a command runs are read and classified.
 - See also ADR 0009, ADR 0015 and ADR 0020 (the opt-in Tier-3 confirmation that acts on
   Tier 3) and ADR 0016 (a `[DENIED ...]` result also sets the MCP `isError` flag).
 
@@ -27,8 +30,10 @@ Classify every call into a tier and admit it according to a configured mode.
 | 2 | Stateful / visible impact | service restart, package install, SFTP, forward |
 | 3 | Irreversible / high blast | `rm -rf`, `mkfs`, `shutdown`, `drop database`, force-push |
 
-Classification is conservative (ambiguity rounds **up**) and based on the tool
-plus a scan of the command/script text.
+Classification is based on the tool plus a scan of the command/script text. A command no
+pattern matches is Tier 1. Since ADR 0022, a command whose effect the text does not show
+(a script, inline code, `eval`, a computed command name, a piped program) is raised to the
+opaque floor, Tier 2 by default: what the classifier cannot see is not called reversible.
 
 Modes (`RELAY_SHELL_POLICY_MODE`):
 

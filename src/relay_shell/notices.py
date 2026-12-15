@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .config import Settings
-from .policy import BASIS_PRIVILEGE, PolicyDecision, Tier
+from .policy import BASIS_OPAQUE, BASIS_PRIVILEGE, PolicyDecision, Tier
 
 __all__ = [
     "NOTICE_MIN_TIER",
@@ -51,6 +51,12 @@ _CONFIRMED_ADVICE = (
     "It may not be undoable and ran after its Tier-3 confirmation; verify the result"
 )
 
+# A call raised to the opaque floor (ADR 0022): its tier is a floor, not a finding.
+_OPAQUE_ADVICE = (
+    "What it does is not visible in the command text, so the tier is a floor, not an "
+    "assessment; check what it runs"
+)
+
 _PRIVILEGE_ADVICE = (
     "It runs with elevated privileges and can change anything the target account can"
 )
@@ -74,6 +80,8 @@ def call_notices(
             advice = _PRIVILEGE_ADVICE
         elif confirmed and tier == Tier.IRREVERSIBLE:
             advice = _CONFIRMED_ADVICE
+        elif decision.basis.startswith(BASIS_OPAQUE):
+            advice = _OPAQUE_ADVICE
         else:
             advice = _TIER_ADVICE[tier]
         notes.append(
@@ -155,6 +163,12 @@ def config_warnings(settings: Settings, *, euid: int | None = None) -> list[str]
             )
         warnings.append(
             f"policy mode is open ({listed}): {effect}; 'guarded' or 'readonly' narrows this"
+        )
+    if settings.policy_mode == "guarded" and settings.policy_opaque_tier < 2:
+        warnings.append(
+            "guarded mode admits commands whose effect the classifier cannot see "
+            "(RELAY_SHELL_POLICY_OPAQUE_TIER=1): scripts, inline code and commands built at "
+            "run time run as Tier 1"
         )
     if settings.ssh_known_hosts == "ignore":
         warnings.append(

@@ -20,6 +20,14 @@ turns the lines off, the audit record never changes); `guarded` refuses Tier 2+ 
 `RELAY_SHELL_POLICY_ALLOW` matches; `readonly` permits only Tier 0.
 `RELAY_SHELL_POLICY_DENY` is always enforced first.
 
+A command whose effect its text does not show (a script or local program the relay could
+not read, inline code, `eval`, a command name built from a variable, a program piped into a
+shell) counts as at least `RELAY_SHELL_POLICY_OPAQUE_TIER`, Tier 2 by default; its basis
+starts `runs code the classifier cannot see` and names the reason
+([ADR 0022](adr/0022-classifier-modern-surface.md)). For the local shell tools the relay
+reads the shell scripts a command runs and classifies what they hold; a script for
+another interpreter is not read.
+
 `RELAY_SHELL_POLICY_DENY` and `RELAY_SHELL_POLICY_ALLOW` are Python `re.search` patterns,
 unanchored, run over the probe `<tool> <policy text>` (the tool name, a space, then the
 tool's policy text). A match anywhere in that text counts, so a pattern such as
@@ -161,16 +169,18 @@ Tests: `tests/test_shell.py`, `tests/test_tool_wrappers.py`.
 | `use_shell` | bool | true | false = exec argv (no shell) |
 | `env_json` | str | "" | JSON object overlaid on the environment |
 
-Tier: heuristic from the command text: Tier 3 for an irreversible-operation pattern, Tier 2
-for a state-changing or privilege-escalation pattern, otherwise Tier 1. A command is never
-Tier 0, so `readonly` mode refuses it. Example: `shell_exec(command="df -h")`.
+Tier: heuristic from the command text and the local scripts it runs: Tier 3 for an
+irreversible-operation pattern, Tier 2 for a state-changing or privilege-escalation pattern
+or for code the classifier cannot see (the opaque floor), otherwise Tier 1. A command is
+never Tier 0, so `readonly` mode refuses it. Example: `shell_exec(command="df -h")`.
 
 ### `shell_script`
 Run a multi-line script fed on stdin. Params: `script`, `interpreter="bash"` (`bash` | `sh` |
 `python`), `strict=true`, `timeout=120` (clamped to `[1, RELAY_SHELL_MAX_TIMEOUT]`), `cwd`,
 `env_json`. With `strict` and a shell
 interpreter, `set -euo pipefail` (`set -eu` for `sh`, whose dash implementation lacks
-`pipefail`) is prepended. Tier: heuristic from the script text.
+`pipefail`) is prepended. Tier: heuristic from the script text (and the local scripts it
+runs); a `python` script is code the shell tables cannot read and gets the opaque floor.
 
 Tests: `tests/test_shell.py`, `tests/test_tool_wrappers.py`.
 

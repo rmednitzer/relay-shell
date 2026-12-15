@@ -39,6 +39,13 @@ the built-in optimization. Privilege context is parsed only when a privilege
 keyword is present. These optimizations do not truncate input or alter policy
 precedence.
 
+A command whose effect its text does not show is raised to the opaque floor
+(`RELAY_SHELL_POLICY_OPAQUE_TIER`, ADR 0022). The reasons come from `patterns.OPAQUE_PATTERNS`
+and from the reference parser in `binding` (the one ADR 0020 uses for confirmation): a
+script or local program the command runs. For the local shell tools, `binding.read_scripts`
+reads those scripts (bounded, text only) and the classifier scans what they hold with the
+command. The reading, and the scan of an input over 16 KiB, run in a worker thread.
+
 ## Request lifecycle
 
 Every tool body is identical in shape (`Relay.run`):
@@ -190,7 +197,7 @@ The main `Relay.run` steps above correspond to specific call sites in
 | Step | Where |
 |------|-------|
 | 1 Identify | `_ctx_ids(ctx)` (`request_id` from `Context`, `client_id` from `get_access_token()`); `redact_args(audit_args)` from `redaction`. |
-| 2 Classify + admit | the `max_input` length check, then `self.policy.check(tool, policy_text, min_tier)` from `policy.Policy.check`. |
+| 2 Classify + admit | the `max_input` length check, then `policy.Policy.check(tool, policy_text, min_tier, scripts=..., opaque=...)`; for the local shell tools and inputs over 16 KiB, `Relay._classify` reads the scripts (`binding.read_scripts`) and classifies in a worker thread (ADR 0022). |
 | 2a Confirm | `bind_content(tool, audit_args)` (from `binding`) joined to `_confirm_op_key(...)`, then `self.broker.consume(...)` or `self.broker.plan(...)` (from `broker.ConfirmationBroker`). |
 | 2b Queue | `await lane.acquire()` (from `lanes.ExecutionLane`) when `tool in EXECUTION_LANE_TOOLS`; `lane.release()` in the `finally` around steps 2c and 3. |
 | 2c Re-check | a second `bind_content(...)` and `binding.changed(current)` when `confirm_action` is set and files were bound. |

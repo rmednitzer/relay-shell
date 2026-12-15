@@ -46,7 +46,7 @@ from . import __version__, seccomp
 from .approval import SignatureVerifier, build_challenge, default_server_name
 from .audit import AuditLogger
 from .auth.resource import ResourceBoundMCPServer
-from .binding import ContentBinding, bind_content
+from .binding import ContentBinding, bind_content, read_scripts
 from .broker import ConfirmationBroker
 from .config import Settings, get_settings
 from .errors import OutcomeUnknownError, RelayError, fmt_exc
@@ -67,7 +67,8 @@ from .notices import (
     unverified_host_notice,
 )
 from .outcome import FAILED_PREFIXES, mark_failed, track
-from .policy import Policy, Tier, classify, is_read_only_tool
+from .patterns import PATTERNS_VERSION
+from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
 from .redaction import redact_args
 from .sessions import LocalPtyTransport, Session, SessionRegistry, Transport
 from .shelltools import build_env, run_command, run_script, spawn_argv
@@ -297,6 +298,14 @@ def _ctx_ids(ctx: Context | None) -> tuple[str, str]:
                 request_id = str(value)
     token = get_access_token()
     return request_id, token.client_id if token is not None else ""
+
+
+# Tools whose command runs on the relay host: the local scripts it runs are read and
+# classified with it (ADR 0022). shell_script interpreters that read shell.
+_SCRIPT_TOOLS = frozenset({"shell_exec", "shell_spawn", "shell_script"})
+_SHELL_SCRIPT_INTERPRETERS = frozenset({"bash", "sh"})
+# Longer policy text is classified off the event loop (about 0.4 ms per KiB).
+_INLINE_CLASSIFY_LIMIT = 16 * 1024
 
 
 # --- policy_text builders (runbook R-002) ------------------------------------
@@ -569,7 +578,12 @@ class Relay:
             fmt=settings.audit_format,
             chain=settings.audit_chain,
         )
-        self.policy = Policy(settings.policy_mode, settings.policy_deny, settings.policy_allow)
+        self.policy = Policy(
+            settings.policy_mode,
+            settings.policy_deny,
+            settings.policy_allow,
+            opaque_tier=Tier(settings.policy_opaque_tier),
+        )
         # Tier-3 confirmation broker (ADR 0009). None unless opted in; the default
         # configuration never consults it.
         self.broker = (
@@ -642,6 +656,21 @@ class Relay:
     def clamp_output(self, max_output: int) -> int:
         return clamp(max_output, 1024, self.settings.max_output_hard)
 
+    def _classify(
+        self,
+        tool: str,
+        policy_text: str,
+        min_tier: Tier,
+        audit_args: dict[str, Any],
+        opaque: tuple[str, ...],
+    ) -> PolicyDecision:
+        """Read the local scripts a command runs and classify it with them (ADR 0022).
+
+        Synchronous (file reads, regex scans): :meth:`run` calls it in a worker thread.
+        """
+        scripts = read_scripts(tool, audit_args) if tool in _SCRIPT_TOOLS else None
+        return self.policy.check(tool, policy_text, min_tier, scripts=scripts, opaque=opaque)
+
     async def run(
         self,
         *,
@@ -654,9 +683,11 @@ class Relay:
         min_tier: Tier = Tier.READ_ONLY,
         extra_notices: Sequence[str] = (),
         json_notices: bool = False,
+        opaque: tuple[str, ...] = (),
     ) -> str:
         """Admit, run and audit one call. ``extra_notices`` are tool-specific unsafe facts;
-        ``json_notices`` puts the notices inside a JSON-object result instead of after it."""
+        ``json_notices`` puts the notices inside a JSON-object result instead of after it;
+        ``opaque`` says why the tool's input is code the classifier cannot read."""
         started = time.monotonic()  # call duration for /metrics (ADR 0021)
         request_id, client_id = _ctx_ids(ctx)
         red = redact_args(audit_args)
@@ -688,7 +719,15 @@ class Relay:
             )
             mark_failed()
             return body
-        decision = self.policy.check(tool, policy_text, min_tier)
+        # The local scripts a command runs are classified with it (ADR 0022). Reading them
+        # touches the filesystem and a large input takes a while to scan, so both run off
+        # the event loop; a short command for another tool is classified in place.
+        if tool in _SCRIPT_TOOLS or len(policy_text) > _INLINE_CLASSIFY_LIMIT:
+            decision = await asyncio.to_thread(
+                self._classify, tool, policy_text, min_tier, audit_args, opaque
+            )
+        else:
+            decision = self.policy.check(tool, policy_text, min_tier, opaque=opaque)
         if not decision.allowed:
             body = f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): {decision.reason}]"
             self.audit.record(
@@ -1267,6 +1306,12 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 cwd=cwd,
                 env_json=env_json,
                 output_cap=app.settings.max_output_hard,
+            ),
+            # A python script is code the shell-language tables cannot read (ADR 0022).
+            opaque=(
+                ()
+                if interpreter.strip().lower() in _SHELL_SCRIPT_INTERPRETERS
+                else (f"a {interpreter.strip().lower() or 'non-shell'} script",)
             ),
         )
 
@@ -2056,6 +2101,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 "version": __version__,
                 "transport": cfg.transport,
                 "policy_mode": cfg.policy_mode,
+                "policy_opaque_tier": cfg.policy_opaque_tier,
+                "patterns_version": PATTERNS_VERSION,
                 "warnings": config_warnings(cfg, euid=euid),
                 "runtime": {
                     "uid": uid,
@@ -2472,7 +2519,10 @@ listing and diagnostic tools never wait, so you can always inspect and stop
 work.
 
 Every call is tier-classified, bounded (timeout + output caps), and appended
-to an append-only audit log (output is hashed, never stored).
+to an append-only audit log (output is hashed, never stored). A command whose
+effect its text does not show (a script, inline python/node code, eval, a
+command name from a variable, a program piped into a shell) counts as at
+least Tier 2; the relay reads local scripts and classifies what they hold.
 
 Results: a command's output follows [exit N]; a non-zero exit is the
 command's result, not a tool error. [DENIED ...], [CONFIRM REQUIRED ...],
@@ -2573,6 +2623,17 @@ is refused without running ([REFUSED - not started: ...]). A call's timeout
 starts when it runs. Spawns,
 session tools, forwards, listings, server_info, audit_tail and
 operation_confirm never wait.
+
+Tiers and policy
+----------------
+Every call gets a tier from 0 (read-only) to 3 (irreversible) from a pattern
+match on its command text; a command it does not recognise is Tier 1. A
+command whose effect the text does not show - a script or local program,
+inline python/node/perl code, eval, a command name built from a variable, a
+program piped into a shell - counts as at least RELAY_SHELL_POLICY_OPAQUE_TIER
+(default 2), which guarded mode refuses. The relay reads local scripts you run
+and classifies what they hold; prefer commands it can read over code it
+cannot.
 
 Confirming an irreversible operation (opt-in)
 ---------------------------------------------

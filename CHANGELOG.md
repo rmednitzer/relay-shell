@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Classifier rules for control planes, HTTP APIs and hidden code (patterns version 18,
+  [ADR 0022](docs/adr/0022-classifier-modern-surface.md)):
+  - Tier 3 for a delete-family verb after a cloud or platform CLI (`aws`, `gcloud`, `az`,
+    `gh`, `helm`, `vault` and others); Tier 2 for a create or update verb. Read
+    subcommands of a command group (`gh release view`, `gh run list`) stay Tier 1.
+  - Tier 3 for `kubectl delete` of namespaces, volumes, CRDs or nodes, or with `--all`.
+  - Tier 3 for `dropDatabase(`, `drop schema` and an HTTP `DELETE` (curl, xh, HTTPie,
+    wget, `gh api`, PowerShell); Tier 2 for an HTTP `POST`, `PUT` or `PATCH`.
+- An opaque floor, set by `RELAY_SHELL_POLICY_OPAQUE_TIER` (1-3, default 2), for a command
+  whose effect its text does not show. Its basis names the reason. The reasons are:
+  - inline interpreter code, a here-document program or a `python` `shell_script`;
+  - `eval`, or a command name built from an expansion;
+  - a program piped or process-substituted into a shell or interpreter, or `sh -c $VAR`;
+  - a script or program it runs that the relay did not read.
+- The local shell tools read the shell scripts a command runs (at most 32, 512 KiB each,
+  1 MiB in all, text only, opened non-blocking) and classify what they hold with the
+  command. A script for another interpreter, or a program whose `#!` line names one, stays
+  opaque. Reading, and the scan of an input over 16 KiB, run in a worker thread. `server_info` reports `policy_opaque_tier` and
+  `patterns_version`.
+
 - Readiness endpoint and call-latency metrics (ADR 0021). The HTTP transport serves
   `GET /healthz` (liveness) and `GET /readyz` (200 or 503 with boolean checks: the audit
   sink is not degraded and, with OAuth on, the token-store directory is usable, `~` expanded
@@ -48,6 +68,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `guarded` refuses more by default: control-plane and HTTP writes, inline code, `eval`,
+  piped programs and scripts the relay cannot read are now Tier 2 or 3.
+  `RELAY_SHELL_POLICY_OPAQUE_TIER=1` restores the earlier treatment of hidden code; an allow
+  pattern admits a sanctioned script by name. In `open`, nothing new is refused, but more
+  results carry a `[NOTICE ...]` line, and the audit and metrics tiers are higher for these
+  commands.
 - Audit packs (`audit/`) no longer name or describe private systems; each redacted pack
   says so, and runbook §8.20 allows such marked privacy redactions.
 - The monitoring templates (`deploy/monitoring/`) use documentation addresses
