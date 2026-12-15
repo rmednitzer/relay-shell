@@ -25,7 +25,8 @@ not read, inline code, `eval`, a command name built from a variable, a program p
 shell) counts as at least `RELAY_SHELL_POLICY_OPAQUE_TIER`, Tier 2 by default; its basis
 starts `runs code the classifier cannot see` and names the reason
 ([ADR 0022](adr/0022-classifier-modern-surface.md)). For the local shell tools the relay
-reads the scripts a command runs and classifies what they hold.
+reads the shell scripts a command runs and classifies what they hold; a script for
+another interpreter is not read.
 
 `RELAY_SHELL_POLICY_DENY` and `RELAY_SHELL_POLICY_ALLOW` are Python `re.search` patterns,
 unanchored, run over the probe `<tool> <policy text>` (the tool name, a space, then the

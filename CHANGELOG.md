@@ -11,7 +11,8 @@ All notable changes to this project are documented here. The format follows
 - Classifier rules for control planes, HTTP APIs and hidden code (patterns version 18,
   [ADR 0022](docs/adr/0022-classifier-modern-surface.md)):
   - Tier 3 for a delete-family verb after a cloud or platform CLI (`aws`, `gcloud`, `az`,
-    `gh`, `helm`, `vault` and others); Tier 2 for a create or update verb.
+    `gh`, `helm`, `vault` and others); Tier 2 for a create or update verb. Read
+    subcommands of a command group (`gh release view`, `gh run list`) stay Tier 1.
   - Tier 3 for `kubectl delete` of namespaces, volumes, CRDs or nodes, or with `--all`.
   - Tier 3 for `dropDatabase(`, `drop schema` and an HTTP `DELETE` (curl, xh, HTTPie,
     wget, `gh api`, PowerShell); Tier 2 for an HTTP `POST`, `PUT` or `PATCH`.
@@ -21,9 +22,10 @@ All notable changes to this project are documented here. The format follows
   - `eval`, or a command name built from an expansion;
   - a program piped or process-substituted into a shell or interpreter, or `sh -c $VAR`;
   - a script or program it runs that the relay did not read.
-- The local shell tools read the scripts a command runs (at most 512 KiB each, 1 MiB in
-  all, text only) and classify what they hold with the command. Reading, and the scan of an
-  input over 16 KiB, run in a worker thread. `server_info` reports `policy_opaque_tier` and
+- The local shell tools read the shell scripts a command runs (at most 32, 512 KiB each,
+  1 MiB in all, text only, opened non-blocking) and classify what they hold with the
+  command. A script for another interpreter, or a program whose `#!` line names one, stays
+  opaque. Reading, and the scan of an input over 16 KiB, run in a worker thread. `server_info` reports `policy_opaque_tier` and
   `patterns_version`.
 
 - Readiness endpoint and call-latency metrics (ADR 0021). The HTTP transport serves

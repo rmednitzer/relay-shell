@@ -291,10 +291,13 @@ def _segment_references(segment: list[str]) -> list[tuple[str, str]]:
                 break
             j += 1
         if not inline:
+            # A shell's script is shell text; any other interpreter's is code in another
+            # language, which the classifier must not read as shell (ADR 0022).
+            kind = "script" if name in _SHELLS else "code"
             if j < len(rest) and rest[j] not in ("-", "--"):
-                found.append(("script", rest[j]))
+                found.append((kind, rest[j]))
             else:
-                found.extend(("script", target) for op, target in redirects if op == "<")
+                found.extend((kind, target) for op, target in redirects if op == "<")
     elif name in ("source", ".") and rest:
         found.append(("script", rest[0]))
     elif name == "dd":
@@ -305,7 +308,17 @@ def _segment_references(segment: list[str]) -> list[tuple[str, str]]:
 
 
 def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
-    """``(kind, reference)`` pairs in shell ``text`` and whether every line parsed."""
+    """``(kind, reference)`` pairs in shell ``text`` and whether every line parsed.
+
+    Kinds: ``script`` (run by a shell or another interpreter, or sourced), ``program``
+    (run by path) and ``input`` (``dd if=``). The binding hashes every kind alike.
+    """
+    found, parsed = _scan(text)
+    return list(dict.fromkeys(("script" if k == "code" else k, r) for k, r in found)), parsed
+
+
+def _scan(text: str) -> tuple[list[tuple[str, str]], bool]:
+    """:func:`find_references` with a non-shell interpreter's script as kind ``code``."""
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()  # constant-time de-duplication, order kept
     parsed = True
@@ -325,18 +338,27 @@ def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
     return found, parsed
 
 
-def code_references(text: str) -> tuple[list[str], bool]:
-    """Scripts and programs ``text`` runs, other than installed programs, and whether all
-    of ``text`` was checked (it is not past :data:`REFERENCE_PARSE_LIMIT`)."""
+def _code_items(text: str) -> tuple[list[tuple[str, str]], bool]:
     if len(text) > REFERENCE_PARSE_LIMIT:
         return [], False
-    found, _parsed = find_references(text)
-    refs = [
-        ref
+    found, _parsed = _scan(text)
+    items = [
+        (kind, ref)
         for kind, ref in found
-        if kind == "script" or (kind == "program" and not ref.startswith(SYSTEM_PREFIXES))
+        if kind in ("script", "code") or (kind == "program" and not ref.startswith(SYSTEM_PREFIXES))
     ]
-    return refs[:MAX_REFERENCES], True
+    return items, True
+
+
+def code_references(text: str) -> tuple[list[str], bool]:
+    """Scripts and programs ``text`` runs, other than installed programs, and whether all
+    of ``text`` was checked (it is not past :data:`REFERENCE_PARSE_LIMIT`).
+
+    Every reference is listed, also past :data:`MAX_REFERENCES`: :func:`read_scripts`
+    reads at most that many, and the rest must stay visible as code nobody read.
+    """
+    items, complete = _code_items(text)
+    return list(dict.fromkeys(ref for _kind, ref in items)), complete
 
 
 @dataclass(frozen=True)
@@ -351,13 +373,27 @@ class ScriptSources:
     resolved: frozenset[str] = frozenset()
 
 
-def _read_text(ref: str, base: str, budget: list[int]) -> str | None:
-    """The text of a local script, ``""`` for an installed compiled program, else ``None``."""
+def _shebang_runs_a_shell(head: bytes) -> bool:
+    """Whether a ``#!`` line names a shell (directly or through ``env``)."""
+    words = head[2:].split(b"\n", 1)[0].decode("utf-8", errors="replace").split()
+    if words and PurePosixPath(words[0]).name == "env":
+        words = [w for w in words[1:] if not w.startswith("-") and not _ASSIGNMENT.match(w)]
+    return bool(words) and PurePosixPath(words[0]).name in _SHELLS
+
+
+def _read_text(ref: str, base: str, budget: list[int], *, program: bool = False) -> str | None:
+    """The text of a local script, ``""`` for an installed compiled program, else ``None``.
+
+    ``program``: ``ref`` is run by path, so its ``#!`` line chooses the interpreter; a
+    script for anything but a shell stays unread. ``O_NONBLOCK`` keeps a FIFO from
+    stalling the open before the descriptor's type is checked, and no read passes the
+    remaining budget.
+    """
     if _EXPANSION.search(ref):
         return None
     try:
         real = (Path(base) / Path(ref).expanduser()).resolve()
-        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     except (OSError, RuntimeError):
         return None
     limit = min(MAX_SCRIPT_BYTES, budget[0])
@@ -370,7 +406,10 @@ def _read_text(ref: str, base: str, budget: list[int]) -> str | None:
             # like any command (a virtualenv's python links there); elsewhere it is code the
             # classifier cannot read.
             return "" if str(real).startswith(SYSTEM_PREFIXES) else None
-        data = head + handle.read(limit + 1 - len(head))
+        if program and head.startswith(b"#!") and not _shebang_runs_a_shell(head):
+            return None  # code in another language: the classifier cannot read it
+        remaining = limit + 1 - len(head)
+        data = head + handle.read(remaining) if remaining > 0 else head
     if len(data) > limit or b"\0" in data:
         return None  # over a bound, or binary past its first block
     budget[0] -= len(data)
@@ -381,22 +420,28 @@ def read_scripts(tool: str, args: Mapping[str, Any]) -> ScriptSources:
     """Read the local scripts ``tool``'s command runs. Synchronous; never raises.
 
     Only for tools that run on the relay host. A reference that cannot be read whole
-    (missing, an expansion, not a regular file, binary, over a bound) stays unresolved;
-    a compiled program whose real path is under :data:`SYSTEM_PREFIXES` is resolved
-    with no text.
+    (missing, an expansion, not a regular file, binary, over a bound, past the first
+    :data:`MAX_REFERENCES`) stays unresolved, as does code in another language: a script
+    run by a non-shell interpreter, or a program whose ``#!`` line names one. A compiled
+    program whose real path is under :data:`SYSTEM_PREFIXES` is resolved with no text.
     """
     if tool not in _LOCAL_TOOLS:
         return ScriptSources()
-    if tool == "shell_script" and str(args.get("interpreter", "")) not in _SHELL_INTERPRETERS:
+    if tool == "shell_script" and _interpreter(args) not in _SHELL_INTERPRETERS:
         return ScriptSources()
     try:
-        refs, _complete = code_references(str(args.get(_LOCAL_TOOLS[tool], "") or ""))
+        items, _complete = _code_items(str(args.get(_LOCAL_TOOLS[tool], "") or ""))
+        # A file some interpreter other than a shell runs is never resolved, even if a
+        # shell also runs it in the same command.
+        foreign = {ref for kind, ref in items if kind == "code"}
         base = str(args.get("cwd", "") or "") or str(Path.cwd())
         budget = [MAX_SCRIPT_TOTAL]
         texts: list[str] = []
         resolved: set[str] = set()
-        for ref in refs:
-            text = _read_text(ref, base, budget)
+        for kind, ref in items[:MAX_REFERENCES]:
+            if ref in foreign or ref in resolved:
+                continue
+            text = _read_text(ref, base, budget, program=kind == "program")
             if text is not None:
                 resolved.add(ref)
                 if text:

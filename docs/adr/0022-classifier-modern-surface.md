@@ -50,7 +50,9 @@ changes what the classifier reports, and what the opt-in `guarded` mode refuses.
   `-d`, `--data*`, `--json`, `-F`, `--form`, `-T`, `--upload-file`; wget `--post-*` and
   `--body-*`; `gh api -f/-F/--field`).
 - Read verbs (`describe`, `list`, `get`, `show`, `view`, `ls`) stay Tier 1, and a plain
-  `kubectl delete pod` stays Tier 2: its controller recreates the pod.
+  `kubectl delete pod` stays Tier 2: its controller recreates the pod. `release` and `run`
+  are also command groups: followed by a read subcommand (`gh release view`, `gh run list`)
+  they are reads, not the changing verb.
 
 **An opaque floor.** A command whose effect its text does not show is raised to
 `RELAY_SHELL_POLICY_OPAQUE_TIER` (1 to 3, default 2). The basis reads `runs code the
@@ -70,7 +72,8 @@ not an assessment. The reasons are:
 - A here-document program for such an interpreter (`python3 - <<'EOF'`).
 - A script, or a program outside the system directories (`./deploy`, `~/bin/x`), that the
   command runs and whose text the relay did not read. The references come from the parser
-  ADR 0020 uses for confirmation binding.
+  ADR 0020 uses for confirmation binding. Every reference counts, also past the 32 the relay
+  reads.
 - A `shell_script` call with the `python` interpreter.
 - A command too long to check for scripts (over 64 KiB).
 
@@ -80,10 +83,16 @@ its pattern basis. The floor applies to the tools whose policy text is a command
 `session_send`).
 
 **Local scripts are read, not just named.** For `shell_exec`, `shell_spawn`, and
-`shell_script` with a shell interpreter, the relay reads each script the command runs:
+`shell_script` with a shell interpreter (compared trimmed and case-insensitive, as the
+executor compares it), the relay reads each shell script the command runs:
 
-- Bounds: at most 512 KiB a file and 1 MiB in all. The file must be a regular file with no
-  NUL bytes, opened by its resolved path.
+- Bounds: at most 32 references, 512 KiB a file and 1 MiB in all; no read passes what is
+  left of the total. The file must be a regular file with no NUL bytes, opened by its
+  resolved path and non-blocking, so a FIFO cannot stall the reader.
+- Only shell text is read. A script run by another interpreter (`python3 job.py`,
+  `perl x.pl`) and a program whose `#!` line names one stay opaque: the classifier's
+  patterns are shell patterns, and reading such code as shell would hide it from the floor.
+  A file that another interpreter runs stays opaque even if a shell also runs it.
 - What it holds is classified with the command. A script containing `rm -rf /srv` makes the
   call Tier 3; a script that only echoes leaves it Tier 1.
 - Hidden-code reasons found inside a script also apply.
@@ -141,7 +150,10 @@ the result notice, the audit record and the `[DENIED ...]` text.
     piped program or an unread script (H-2).
   - UCA-3 (provided unsafely): a read verb or a near-miss (`man aws`, `echo $x`,
     `| python3 -m json.tool`) raised (H-3).
-  - UCA-4 (provided unsafely): a script read without bounds or on the event loop (H-4).
+  - UCA-4 (provided unsafely): a script read without bounds or on the event loop, or a
+    FIFO opened blocking (H-4).
+  - UCA-6 (provided unsafely): code in another language read as shell and treated as seen,
+    so neither its patterns nor the floor apply (H-2).
   - UCA-5 (provided too late): the classification of a large input stalls other calls (H-4).
 - **Constraints.**
   - SC-1 (UCA-1): delete-family verbs after the listed CLIs, and the kubectl and HTTP rules,
@@ -156,14 +168,21 @@ the result notice, the audit record and the `[DENIED ...]` text.
   - SC-4 (UCA-2): the floor never lowers a pattern tier. Verified by
     `test_floor_never_lowers_a_pattern_tier`.
   - SC-5 (UCA-3): read verbs and near-misses stay Tier 1. Verified by
-    `test_reading_commands_stay_tier1`, `test_visible_commands_have_no_opaque_reason`,
+    `test_reading_commands_stay_tier1` (including `gh release view` and `gh run list`),
+    `test_visible_commands_have_no_opaque_reason`,
     `test_installed_programs_are_not_code_references` and
     `test_link_to_an_installed_program_is_resolved`.
   - SC-6 (H-3): `open` refuses nothing new. Verified by `test_open_server_notices_the_floor`
     and the existing open-mode tests in `tests/test_notices.py`.
-  - SC-7 (UCA-4): reads are bounded per file and in total, text only, local tools only.
-    Verified by `test_unreadable_scripts_stay_opaque` and
-    `test_scripts_are_read_only_for_local_tools`.
+  - SC-7 (UCA-4): reads are bounded per file and in total, text only, local tools only,
+    and non-blocking. Verified by `test_unreadable_scripts_stay_opaque`,
+    `test_scripts_are_read_only_for_local_tools`, `test_reads_never_pass_the_remaining_budget`,
+    `test_a_fifo_script_never_blocks_the_reader` and
+    `test_references_past_the_read_bound_stay_opaque`.
+  - SC-9 (UCA-6): only shell text is read. Verified by
+    `test_scripts_of_other_languages_stay_opaque`,
+    `test_a_program_runs_in_the_language_its_shebang_names` and
+    `test_script_interpreter_is_normalized_like_the_executor`.
   - SC-8 (UCA-4, UCA-5): script tools and inputs over 16 KiB are classified in a worker
     thread; the new patterns are linear. Verified by `test_new_patterns_stay_linear`.
 - **Causal scenarios.**

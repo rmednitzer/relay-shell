@@ -640,9 +640,11 @@ pattern matches ([ADR 0022](adr/0022-classifier-modern-surface.md)). That covers
 code (`python3 -c`, `node -e`, `perl -e`), `eval`, a command name built from a variable,
 a program piped into a shell or interpreter, and a script or program outside the system
 directories that the relay could not read. For `shell_exec`, `shell_spawn` and a shell
-`shell_script`, the relay reads the local scripts a command runs (at most 512 KiB each and
-1 MiB in all) and classifies what they hold, so `bash ./cleanup.sh` takes the tier of
-`cleanup.sh`. A script run over SSH is never read. To admit a sanctioned script in
+`shell_script`, the relay reads the local shell scripts a command runs (at most 32,
+512 KiB each and 1 MiB in all) and classifies what they hold, so `bash ./cleanup.sh` takes
+the tier of `cleanup.sh`. A script for another interpreter (`python3 job.py`, or a program
+whose `#!` line names one) is not read and keeps the floor. A script run over SSH is never
+read. To admit a sanctioned script in
 `guarded`, allow it by name (`^shell_exec \./scripts/deploy\.sh\b`).
 `RELAY_SHELL_POLICY_OPAQUE_TIER=1` restores the behaviour before patterns version 18, and
 `3` puts such commands behind the Tier-3 confirmation.

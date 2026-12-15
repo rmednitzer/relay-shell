@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from helpers import audit_lines, text
+from relay_shell import binding as binding_mod
 from relay_shell import patterns
 from relay_shell.binding import (
     MAX_SCRIPT_BYTES,
@@ -74,6 +76,9 @@ def test_destructive_control_plane_commands_are_tier3(command: str) -> None:
         "gcloud compute instances create vm1 --zone europe-west3-a",
         "az vm restart -g rg -n vm1",
         "gh pr merge 12 --squash",
+        "gh release create v1.2.0 --notes x",
+        "gh workflow run ci.yml",
+        "kubectl run web --image=nginx",
         "vault kv put secret/app key=value",
         "helm upgrade --install app ./chart",
         "kubectl delete pod web-1",
@@ -99,6 +104,11 @@ def test_changing_control_plane_commands_are_tier2(command: str) -> None:
         "gcloud compute instances list",
         "kubectl get pods -A",
         "gh pr view 12",
+        "gh release view v1.2.0",
+        "gh release list --limit 5",
+        "gh run list --workflow ci.yml",
+        "gh run view 123 --log-failed",
+        "gh run watch 123",
         "helm list -A",
         "vault kv get secret/app",
         "curl -sS https://api.example.com/v1/items",
@@ -232,6 +242,110 @@ def test_script_content_is_classified(tmp_path: Path) -> None:
         assert scripts.resolved == frozenset({name})
         d = pol.check("shell_exec", args["command"], scripts=scripts)
         assert d.tier is tier, name
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["python3 job.py", "perl job.py", "python3 < job.py", "bash job.py; python3 job.py"],
+)
+def test_scripts_of_other_languages_stay_opaque(tmp_path: Path, command: str) -> None:
+    # Python text read as shell would look harmless and hide the call from the floor.
+    (tmp_path / "job.py").write_text("import shutil\nshutil.rmtree('/srv/data')\n")
+    scripts = read_scripts("shell_exec", {"command": command, "cwd": str(tmp_path)})
+    assert "job.py" not in scripts.resolved and scripts.texts == ()
+    d = Policy("open").check("shell_exec", command, scripts=scripts)
+    assert d.tier is Tier.STATEFUL and "job.py" in d.basis
+
+
+@pytest.mark.parametrize(
+    ("shebang", "resolved"),
+    [
+        ("#!/usr/bin/env python3", False),
+        ("#!/usr/bin/perl -w", False),
+        ("#!/bin/sh", True),
+        ("#!/usr/bin/env -S bash -e", True),
+        ("#!/usr/bin/env LC_ALL=C sh", True),
+        ("", True),  # no #! line: the shell runs it
+    ],
+)
+def test_a_program_runs_in_the_language_its_shebang_names(
+    tmp_path: Path, shebang: str, resolved: bool
+) -> None:
+    (tmp_path / "tool").write_text(f"{shebang}\necho hi\n")
+    scripts = read_scripts("shell_exec", {"command": "./tool", "cwd": str(tmp_path)})
+    assert (scripts.resolved == frozenset({"./tool"})) is resolved
+
+
+def test_a_fifo_script_never_blocks_the_reader(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "s.sh")
+    out: list[ScriptSources] = []
+    args = {"command": "bash s.sh", "cwd": str(tmp_path)}
+    worker = threading.Thread(target=lambda: out.append(read_scripts("shell_exec", args)))
+    worker.daemon = True
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "reading a FIFO script blocked"
+    assert out == [ScriptSources()]
+
+
+def test_reads_never_pass_the_remaining_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.sh").write_text("#" * 90 + "\n")
+    (tmp_path / "b.sh").write_text("#" * 50_000 + "\n")
+    monkeypatch.setattr(binding_mod, "MAX_SCRIPT_TOTAL", 100)
+    sizes: list[int] = []
+    real_fdopen = os.fdopen
+
+    class _Recorder:
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
+
+        def __enter__(self) -> _Recorder:
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._handle.__exit__(*exc)
+
+        def fileno(self) -> int:
+            return int(self._handle.fileno())
+
+        def read(self, size: int = -1) -> bytes:
+            sizes.append(size)
+            data: bytes = self._handle.read(size)
+            return data
+
+    monkeypatch.setattr(binding_mod.os, "fdopen", lambda *a, **k: _Recorder(real_fdopen(*a, **k)))
+    args = {"command": "bash a.sh; bash b.sh", "cwd": str(tmp_path)}
+    scripts = read_scripts("shell_exec", args)
+    assert scripts.resolved == frozenset({"a.sh"})
+    assert all(size >= 0 for size in sizes), sizes  # read(-1) would read the whole file
+
+
+def test_references_past_the_read_bound_stay_opaque(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(3):
+        (tmp_path / f"s{i}.sh").write_text("echo hi\n")
+    monkeypatch.setattr(binding_mod, "MAX_REFERENCES", 2)
+    command = "bash s0.sh; bash s1.sh; bash s2.sh"
+    refs, complete = code_references(command)
+    assert complete and refs == ["s0.sh", "s1.sh", "s2.sh"]  # all listed, none dropped
+    scripts = read_scripts("shell_exec", {"command": command, "cwd": str(tmp_path)})
+    assert scripts.resolved == frozenset({"s0.sh", "s1.sh"})
+    assert assess("shell_exec", command, scripts=scripts).opaque == (
+        "a script or program it runs (s2.sh)",
+    )
+
+
+@pytest.mark.parametrize("interpreter", ["BASH", " bash ", "Sh"])
+def test_script_interpreter_is_normalized_like_the_executor(
+    tmp_path: Path, interpreter: str
+) -> None:
+    (tmp_path / "hi.sh").write_text("echo hi\n")
+    args = {"script": "bash hi.sh", "interpreter": interpreter, "cwd": str(tmp_path)}
+    assert read_scripts("shell_script", args).resolved == frozenset({"hi.sh"})
 
 
 def test_hidden_code_inside_a_script_is_named(tmp_path: Path) -> None:

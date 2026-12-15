@@ -667,6 +667,12 @@ _CONTROL_PLANE_CLIS = (
     r"|flyctl|heroku|vercel|netlify|firebase|supabase|wrangler|gh|glab|vault|consul|nomad"
     r"|helm"
 )
+# `release` and `run` also name command groups (`gh release view`, `gh run list`): followed
+# by a read subcommand they are not the changing verb.
+_READ_NEXT = (
+    r"(?!\s+(?:list|ls|view|describe|get|show|status|watch|logs?|inspect|info)"
+    r"(?=\s|$|[;&|)]))"
+)
 
 # Substrings that strongly imply an irreversible / high-blast action. Two groups:
 # distinctive tokens matched anywhere, and command names matched only in command
@@ -876,9 +882,10 @@ TIER2_PATTERN = re.compile(
     # (describe, list, get, show, view, status, ...) stay Tier 1.
     r"|(?:" + _CONTROL_PLANE_CLIS + r")(?:\.exe)?(?:\s+[^\s|;&]+){0,8}?\s+"
     r"(?:create|update|put|modify|set|start|stop|reboot|restart|attach|detach|scale|deploy"
-    r"|run|apply|import|associate|disassociate|enable|disable|tag|untag|add|copy|cp|mv|sync"
-    r"|patch|replace|resize|upgrade|rollback|install|merge|close|reopen|edit|archive"
-    r"|transfer|rename|write|revoke|rotate|invoke|publish|release|promote|failover"
+    r"|run" + _READ_NEXT + r"|apply|import|associate|disassociate|enable|disable|tag|untag"
+    r"|add|copy|cp|mv|sync|patch|replace|resize|upgrade|rollback|install|merge|close|reopen"
+    r"|edit|archive|transfer|rename|write|revoke|rotate|invoke|publish"
+    r"|release" + _READ_NEXT + r"|promote|failover"
     r"|reset|seal|unseal|kv\s+put)(?:-[\w-]+)?(?=\s|$|[;&|)]))"
 )
 
