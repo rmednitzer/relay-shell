@@ -599,8 +599,8 @@ not a block, and a call without one is not thereby safe, because the classifier 
 Open mode does not bypass argument validation, SSH host verification, transport
 authentication or resource bounds (`RELAY_SHELL_MAX_INPUT`, session and forward
 caps). Those checks can refuse a request independently of the command's meaning.
-`RELAY_SHELL_MAX_CONCURRENT_CALLS` can delay a one-shot call until a slot is free; it never
-refuses one (ADR 0017).
+`RELAY_SHELL_MAX_CONCURRENT_CALLS` can delay a one-shot call until a slot is free, and
+`RELAY_SHELL_MAX_QUEUED_CALLS` refuses one when that many calls already wait (ADR 0017).
 
 - `open` - full access, every call still classified and audited. The
   default.
@@ -760,8 +760,10 @@ annotated template. Operator-relevant ones not covered above:
   least-recently-used connection not in use when full), `RELAY_SHELL_MAX_CONCURRENT_CALLS`
   (default 32: run-to-completion calls, that is `shell_exec`, `shell_script`, `ssh_exec`,
   `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload` and `ssh_download`, running at once;
-  further calls wait in arrival order and none is refused, while session, listing and
-  diagnostic tools never wait, ADR 0017), `RELAY_SHELL_SESSION_IDLE_TIMEOUT` /
+  further calls wait in arrival order, while session, listing and diagnostic tools never
+  wait, ADR 0017), `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64, 0..4096: calls that may wait
+  for a slot; a call past that is refused `queue_full` without running, and `0` means a
+  call never waits), `RELAY_SHELL_SESSION_IDLE_TIMEOUT` /
   `_SESSION_BUFFER_BYTES` (PTY session reaping, default 1800 s, and the per-session buffer,
   default 262144 bytes),
   `RELAY_SHELL_MAX_INPUT` (default 2097152 characters: the command, stdin, script
@@ -817,7 +819,7 @@ metrics are for dashboards only and reset on restart.
 | `relay_shell_tool_calls_total`               | counter | One per tool call. Labels: `tool`, `tier`, `mode`, `outcome`.       |
 | `relay_shell_seccomp_notify_events_total`    | counter | One per observed syscall when the §6b channel is on. Label: `syscall` (bounded set). |
 | `relay_shell_seccomp_notify_overflow_total`  | counter | One per tool call that hit `RELAY_SHELL_SECCOMP_NOTIFY_CAP`.         |
-| `relay_shell_execution_queued_total`         | counter | One per run-to-completion call that had to wait for an execution slot (ADR 0017). |
+| `relay_shell_execution_queued_total`         | counter | One per run-to-completion call that joined the execution-lane queue, counted on arrival whether it was later admitted or cancelled (ADR 0017). |
 | `relay_shell_active_sessions`                | gauge   | Live local + SSH PTY sessions.                                      |
 | `relay_shell_active_forwards`                | gauge   | Live SSH port forwards.                                             |
 | `relay_shell_audit_degraded`                 | gauge   | 1 if the audit sink is degraded, 0 otherwise. Should always be 0.   |
@@ -827,7 +829,8 @@ metrics are for dashboards only and reset on restart.
 `outcome` is one of `ok` (work returned), `denied` (policy refused),
 `error` (work raised), `cancelled` (the call was cancelled or the client disconnected),
 `cancelled_queued` (cancelled while it waited for an execution slot, so it never started;
-ADR 0017), or `confirm_required` (a Tier-3 call returned a
+ADR 0017), `queue_full` (refused because `RELAY_SHELL_MAX_QUEUED_CALLS` calls already
+waited, so it never started; ADR 0017), or `confirm_required` (a Tier-3 call returned a
 confirmation token instead of running; only emitted when the Tier-3
 confirmation broker is on, §8a). Combine `mode + tier + outcome` for the
 classic "denied tier-3 calls per minute" panel, or alert on a rising

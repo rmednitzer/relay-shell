@@ -150,7 +150,8 @@ server instructions and `operating_guide`, and the MCP tool annotations
   inventory and `ssh_config` aliases are trusted as written.
 - **Resource bounds.** Per-call timeout and output caps, a bounded number of
   concurrent sessions, a bounded number of concurrently running one-shot calls
-  (further calls wait in order; session, listing and diagnostic tools never wait,
+  (further calls wait in order, up to a bounded number of waiters past which a call is
+  refused without running; session, listing and diagnostic tools never wait,
   ADR 0017), bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
   session lifetime). Failure paths return a structured error string, flagged

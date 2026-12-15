@@ -59,8 +59,10 @@ Every tool body is identical in shape (`Relay.run`):
 2b. **Queue** - a run-to-completion call (`shell_exec`, `shell_script`, `ssh_exec`,
    `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) takes one of
    `RELAY_SHELL_MAX_CONCURRENT_CALLS` execution slots, waiting in arrival order when all are
-   held; nothing is refused here. Every other tool skips this step, so it never waits. A call
-   cancelled while waiting is audited `action=cancelled_queued` and never runs. The slot is
+   held. At most `RELAY_SHELL_MAX_QUEUED_CALLS` wait; a call past that is refused
+   (`action=queue_full`) before anything of it is retained. Every other tool skips this step,
+   so it never waits. A call cancelled while waiting is audited `action=cancelled_queued` and
+   never runs. The slot is
    held through step 3 only ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 3. **Execute** - the work coroutine runs. `RelayError` and any other exception
    are converted to a bounded `[ERROR: ...]` string; nothing propagates into
@@ -75,7 +77,7 @@ Every tool body is identical in shape (`Relay.run`):
 5. **Audit** - one JSON line: timestamp, tool, tier, denied flag, redacted and
    length-bounded args, SHA-256 of the final output, output byte length, exit
    code, plus `request_id`, `client_id` and an `action` marker (`intent`, `confirm_plan`,
-   `confirm_execute`, `cancelled`, `cancelled_queued`) when set. The output body is never written. With
+   `confirm_execute`, `cancelled`, `cancelled_queued`, `queue_full`) when set. The output body is never written. With
    `RELAY_SHELL_AUDIT_CHAIN=true` the line additionally carries `seq`/`prev`/`chain`
    for tamper-evidence ([ADR 0007](adr/0007-audit-hash-chain.md)); default off
    keeps the record byte-identical.
@@ -198,7 +200,8 @@ produced.
   live connection. `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
 - `Relay.run()` admits run-to-completion calls through one FIFO execution lane of
   `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32) slots after the policy and confirmation
-  gates; the slot covers `work()` only. Session, listing, diagnostic and confirmation tools
+  gates, with at most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) waiters; the slot covers
+  `work()` only. Session, listing, diagnostic and confirmation tools
   bypass the lane, so they answer while it is full
   ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 - One-shot command tools clamp timeouts and output to the configured limits.

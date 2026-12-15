@@ -52,7 +52,7 @@ _METRICS: tuple[tuple[str, str, str], ...] = (
     (
         EXECUTION_QUEUED_TOTAL,
         "counter",
-        "Total run-to-completion calls that waited for an execution slot.",
+        "Total run-to-completion calls that joined the execution-lane queue.",
     ),
     (ACTIVE_SESSIONS, "gauge", "Current count of live local/SSH PTY sessions."),
     (ACTIVE_FORWARDS, "gauge", "Current count of live SSH port forwards."),
@@ -99,12 +99,13 @@ class Metrics:
         """Bump the per-tool counter.
 
         ``outcome`` is one of ``ok|denied|error|confirm_required|cancelled|
-        cancelled_queued`` - a fixed, bounded label set (``confirm_required`` is
-        the Tier-3 broker's challenge phase, ADR 0009; ``cancelled`` is a call
-        whose caller went away mid-flight; ``cancelled_queued`` one whose caller
-        went away while it waited for an execution slot, so it never started,
-        ADR 0017), never a user-controlled string, so the counter's label
-        cardinality stays bounded.
+        cancelled_queued|queue_full`` - a fixed, bounded label set
+        (``confirm_required`` is the Tier-3 broker's challenge phase, ADR 0009;
+        ``cancelled`` is a call whose caller went away mid-flight;
+        ``cancelled_queued`` one whose caller went away while it waited for an
+        execution slot, so it never started; ``queue_full`` one refused because
+        the lane's queue was full, so it never started either, ADR 0017), never a
+        user-controlled string, so the counter's label cardinality stays bounded.
         """
         labels: _LabelKey = (
             ("mode", mode),
@@ -129,7 +130,7 @@ class Metrics:
             self._counters[SECCOMP_NOTIFY_OVERFLOW_TOTAL][()] += 1
 
     def inc_execution_queued(self) -> None:
-        """Bump the waited-for-an-execution-slot counter (no labels; ADR 0017)."""
+        """Count a call joining the execution-lane queue (no labels; ADR 0017)."""
         with self._lock:
             self._counters[EXECUTION_QUEUED_TOTAL][()] += 1
 

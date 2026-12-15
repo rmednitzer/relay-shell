@@ -22,14 +22,17 @@ and stop work while long calls hold every slot.
 
 ADR 0013 makes the default posture open: no command is refused for what it does, and
 resource bounds are listed honestly. A concurrency bound that refused calls would add a
-refusal no setting explains to the caller; a bound that queues adds none.
+refusal no setting explains to the caller; a bound that queues adds none. A queue is
+itself a resource, though: every waiter holds its arguments (up to `RELAY_SHELL_MAX_INPUT`,
+2 MiB by default), so an unbounded queue moves the exhaustion from running calls to waiting
+ones.
 
 ## Decision
 
 1. **One execution lane for the run-to-completion tools.** At most
    `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32, range 1..1024) of the eight tools above
-   run at once. Further calls wait in arrival order (FIFO). Nothing is refused for being
-   over the limit. The member set is `lanes.EXECUTION_LANE_TOOLS`, pinned by
+   run at once. Further calls wait in arrival order (FIFO); none is refused for being over
+   the concurrency limit. The member set is `lanes.EXECUTION_LANE_TOOLS`, pinned by
    `tests/test_execution_lane.py`.
 2. **Everything else never waits.** Session I/O and `session_kill`, `session_list`,
    forward listing and closing, `ssh_hosts`, `server_info`, `audit_tail` and
@@ -47,16 +50,31 @@ refusal no setting explains to the caller; a bound that queues adds none.
    execution slot]`, and counted with `outcome="cancelled_queued"`. It has no `intent`
    record and no effects. A Tier-3 token it consumed stays consumed: the operation must be
    confirmed again (fails closed).
-5. **Occupancy is reported, not judged.** `server_info.limits.max_concurrent_calls`,
-   `server_info.execution` (`limit`, `in_flight`, `queued`, `queued_total`,
-   `queue_wait_max_s`), the gauges `relay_shell_execution_in_flight` and
-   `relay_shell_execution_queued`, and the counter `relay_shell_execution_queued_total`.
+5. **The queue is bounded.** At most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64, range
+   0..4096) calls wait. A call that would join a full queue is refused before anything of
+   it is retained: one audit record with `action: "queue_full"` and the output
+   `[REFUSED - not started: every execution slot is busy and N calls already wait
+   (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]`, the `isError` flag, and
+   `outcome="queue_full"`. Like a cancelled waiter it never started and has no `intent`
+   record, and a Tier-3 token it consumed stays consumed. `0` means a call never waits.
+   The default is far above what an attended session queues: it bounds what waiting calls
+   can hold (64 × 2 MiB of arguments with the default input limit), not ordinary use.
+6. **Occupancy is reported, not judged.** `server_info.limits.max_concurrent_calls` and
+   `max_queued_calls`, `server_info.execution` (`limit`, `max_queued`, `in_flight`,
+   `queued`, `queued_total`, `refused_total`, `queue_wait_max_s`), the gauges
+   `relay_shell_execution_in_flight` and `relay_shell_execution_queued`, and the counter
+   `relay_shell_execution_queued_total`, which counts a call as it joins the queue, so a
+   waiter that is later cancelled is counted as well.
 
 ## Consequences
 
 - Memory and process growth from parallel run-to-completion calls is bounded by the limit
-  times the per-call caps. `ssh_fanout` counts as one call; its own `concurrency` argument
-  (at most 32) bounds the hosts it dials.
+  times the per-call caps, and what waiting calls hold by the queue bound times the input
+  limit. `ssh_fanout` counts as one call; its own `concurrency` argument (at most 32)
+  bounds the hosts it dials.
+- A burst beyond both bounds is refused with a documented result, not retained. This is a
+  resource bound like the session and forward caps (ADR 0013), not a refusal of what a
+  command does.
 - A call can now wait before it starts. The command's `timeout` measures the command, not
   the wait; a client deadline shorter than wait plus run cancels the call, and a cancel
   while waiting is safe (decision 4). With the default limit an attended session is not expected
@@ -66,8 +84,8 @@ refusal no setting explains to the caller; a bound that queues adds none.
   (`RELAY_SHELL_MAX_TIMEOUT`), except transfers called with `timeout=0`, which run until
   the transfer finishes. Long or unbounded work belongs in `shell_spawn`/`ssh_spawn`,
   which are outside the lane.
-- ADR 0013's list of what can stop or delay a call gains this entry; it delays, it never
-  refuses.
+- ADR 0013's list of what can stop or delay a call gains this entry: it delays a call, and
+  refuses one only when the queue is full.
 
 ## Safety and security analysis
 
@@ -79,7 +97,8 @@ confirmation, audit content and the bounds of a single call are unchanged.
   operator cannot see or stop work in progress.
 - Hazards: **H-1** unbounded concurrent buffering and children (L-2); **H-2** the means to
   observe and stop work are unavailable while work saturates the server (L-3); **H-3** an
-  audit trail that cannot tell whether a cancelled call ran (L-1).
+  audit trail that cannot tell whether a cancelled call ran (L-1); **H-4** unbounded
+  request state retained by waiting calls (L-2).
 - Unsafe control actions and constraints:
   - **UCA-1** (provided unsafely) admitting an unbounded number of concurrent runs →
     **SC-1** at most `max_concurrent_calls` run-to-completion calls hold a slot
@@ -100,20 +119,33 @@ confirmation, audit content and the bounds of a single call are unchanged.
   - **UCA-5** (wrong order) a cancelled waiter recorded like a cancelled run, so the
     operator cannot tell whether it had effects → **SC-5** a distinct `cancelled_queued`
     record and no `intent` record (`test_cancel_while_queued_is_audited_as_never_started`).
+  - **UCA-6** (provided unsafely) retaining every call that arrives while the lane is full
+    → **SC-6** at most `max_queued_calls` wait; a call past that is refused, audited
+    `queue_full` and never run (`test_queue_is_bounded`, `test_zero_queue_bound_never_waits`,
+    `test_call_past_the_queue_bound_is_refused_and_audited`).
+  - **UCA-7** (wrong order) a waiter counted only once it is admitted, so cancelled waiters
+    never reach the Prometheus counter and overload is hidden from dashboards → **SC-7** the
+    queue counter is bumped as the call joins the queue
+    (`test_cancelled_waiters_are_counted_as_queued`).
 - Causal scenarios: **CS-1** a client retries on its own deadline while the first call is
   still queued and then runs: both may run. The first call's cancellation takes it out of
   the queue (SC-5 records that it never started) only if the client cancels it; a client
   that abandons a call without cancelling it can cause a duplicate run, as it can today
   without the lane. **CS-2** a limit set too low makes ordinary attended use queue; the
-  occupancy gauges and `server_info.execution` show it.
+  occupancy gauges and `server_info.execution` show it. **CS-3** a client that retries a
+  `queue_full` refusal at once adds to the burst; the text says to retry later, and the
+  refusal costs no slot and no stored arguments.
 - Residual: the lane bounds the number of calls, not their cost. A single call can still
   use its full timeout and output budget, and transfers with `timeout=0` can hold a slot
   for as long as they run.
 
 ## Rejected alternatives
 
-- **Refuse calls over the limit.** It would add a default-on refusal that ADR 0013 rules
-  out, and a refused mutation invites an immediate retry.
+- **Refuse calls over the concurrency limit.** It would turn ordinary bursts into
+  refusals, and a refused mutation invites an immediate retry. Refusal is kept for a queue
+  that is already far past what ordinary use produces (decision 5).
+- **An unbounded queue.** The first version of this decision; review showed that waiting
+  calls retain their arguments without limit (H-4).
 - **One global lane for every tool.** `session_kill` and `server_info` would wait behind the
   work they are meant to observe or stop (UCA-2).
 - **A lane per tool category with separate limits.** More settings for no measured benefit

@@ -60,7 +60,7 @@ record, and the request is the scope.
    refusal of an unauthenticated non-loopback HTTP listener unless
    `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`. Since ADR 0017,
    `RELAY_SHELL_MAX_CONCURRENT_CALLS` can delay a run-to-completion call until a slot is
-   free; it never refuses one.
+   free, and `RELAY_SHELL_MAX_QUEUED_CALLS` refuses one when that many calls already wait.
 
 Rejected alternatives: **no change** (leaves the posture implicit and the caller uninformed);
 **a warning field in a structured result** (the tools return text, and every client already

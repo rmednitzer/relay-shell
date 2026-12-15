@@ -89,10 +89,13 @@ class Settings(BaseSettings):
     max_conns: int = Field(default=256, ge=1, le=4096)
     # Run-to-completion calls (shell_exec, shell_script, ssh_exec, ssh_fanout,
     # ssh_check, ssh_keyscan, ssh_upload, ssh_download) running at once. Each
-    # buffers up to max_output_hard while it runs; more calls wait in FIFO order,
-    # none is refused. Session, listing, diagnostic and confirmation tools never
-    # wait (ADR 0017).
+    # buffers up to max_output_hard while it runs; more calls wait in FIFO order.
+    # Session, listing, diagnostic and confirmation tools never wait (ADR 0017).
     max_concurrent_calls: int = Field(default=32, ge=1, le=1024)
+    # Calls that may wait for a slot. A waiter holds its arguments (up to max_input),
+    # so a call that would join this many waiters is refused at once instead of being
+    # retained; 0 means a call never waits (ADR 0017).
+    max_queued_calls: int = Field(default=64, ge=0, le=4096)
     session_idle_timeout: int = Field(default=1800, ge=10, le=86_400)
     session_buffer_bytes: int = Field(default=262_144, ge=4096, le=16_777_216)
 

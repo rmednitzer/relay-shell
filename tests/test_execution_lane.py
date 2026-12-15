@@ -9,7 +9,7 @@ import pytest
 
 from helpers import audit_lines, text
 from relay_shell.config import Settings
-from relay_shell.lanes import EXECUTION_LANE_TOOLS, ExecutionLane
+from relay_shell.lanes import EXECUTION_LANE_TOOLS, ExecutionLane, LaneFull
 from relay_shell.metrics import (
     EXECUTION_IN_FLIGHT,
     EXECUTION_QUEUED,
@@ -23,17 +23,21 @@ from relay_shell.util import sha256_hex
 
 def test_limit_must_be_positive() -> None:
     with pytest.raises(ValueError):
-        ExecutionLane(0)
+        ExecutionLane(0, 4)
+    with pytest.raises(ValueError):
+        ExecutionLane(1, -1)
 
 
 async def test_free_slot_is_taken_without_waiting() -> None:
-    lane = ExecutionLane(2)
+    lane = ExecutionLane(2, 4)
     assert await lane.acquire() == 0.0
     assert lane.snapshot() == {
         "limit": 2,
+        "max_queued": 4,
         "in_flight": 1,
         "queued": 0,
         "queued_total": 0,
+        "refused_total": 0,
         "queue_wait_max_s": 0.0,
     }
     lane.release()
@@ -41,7 +45,7 @@ async def test_free_slot_is_taken_without_waiting() -> None:
 
 
 async def test_waiters_are_admitted_in_arrival_order() -> None:
-    lane = ExecutionLane(1)
+    lane = ExecutionLane(1, 4)
     await lane.acquire()
     order: list[int] = []
 
@@ -61,24 +65,55 @@ async def test_waiters_are_admitted_in_arrival_order() -> None:
 
 
 async def test_cancelled_waiter_takes_no_slot() -> None:
-    lane = ExecutionLane(1)
+    lane = ExecutionLane(1, 4)
     await lane.acquire()
-    waiting = asyncio.create_task(lane.acquire())
+    arrivals: list[int] = []
+    waiting = asyncio.create_task(lane.acquire(on_wait=lambda: arrivals.append(1)))
     await asyncio.sleep(0.01)
     assert lane.queued == 1
+    # A waiter is counted when it joins the queue, before it is admitted or cancelled.
+    assert arrivals == [1]
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
-    assert lane.queued == 0 and lane.in_flight == 1
+    assert lane.queued == 0 and lane.in_flight == 1 and lane.queued_total == 1
     lane.release()
     # The slot the cancelled waiter would have had is free again.
     assert await lane.acquire() == 0.0
     lane.release()
 
 
+async def test_queue_is_bounded() -> None:
+    lane = ExecutionLane(1, 1)
+    await lane.acquire()
+    waiting = asyncio.create_task(lane.acquire())
+    await asyncio.sleep(0.01)
+    assert lane.queued == 1
+    # A call that would join a full queue is refused at once and never counted as queued.
+    arrivals: list[int] = []
+    with pytest.raises(LaneFull):
+        await lane.acquire(on_wait=lambda: arrivals.append(1))
+    assert arrivals == [] and lane.refused_total == 1
+    assert lane.queued == 1 and lane.queued_total == 1
+    lane.release()
+    await waiting
+    lane.release()
+    assert lane.in_flight == 0 and lane.queued == 0
+
+
+async def test_zero_queue_bound_never_waits() -> None:
+    lane = ExecutionLane(1, 0)
+    assert await lane.acquire() == 0.0
+    with pytest.raises(LaneFull):
+        await lane.acquire()
+    lane.release()
+    assert await lane.acquire() == 0.0
+    lane.release()
+
+
 def test_release_without_acquire_is_refused() -> None:
     with pytest.raises(RuntimeError):
-        ExecutionLane(1).release()
+        ExecutionLane(1, 4).release()
 
 
 # --- which tools are in the lane -------------------------------------------
@@ -136,6 +171,7 @@ async def test_over_limit_calls_wait_and_control_tools_do_not(
     info = await asyncio.wait_for(mcp.call_tool("server_info", {}), timeout=0.5)
     assert '"in_flight": 1' in text(info.content) and '"queued": 1' in text(info.content)
     assert '"max_concurrent_calls": 1' in text(info.content)
+    assert '"max_queued_calls": 64' in text(info.content)
     listed = await asyncio.wait_for(mcp.call_tool("session_list", {}), timeout=0.5)
     assert listed.is_error is False
 
@@ -194,6 +230,56 @@ async def test_cancel_while_queued_is_audited_as_never_started(
     counters = mcp.relay.metrics.snapshot_counters()  # type: ignore[attr-defined]
     outcomes = {dict(k)["outcome"] for k in counters["relay_shell_tool_calls_total"]}
     assert "cancelled_queued" in outcomes
+
+
+async def test_call_past_the_queue_bound_is_refused_and_audited(
+    settings: Settings, tmp_path: Path
+) -> None:
+    cfg = settings.model_copy(
+        update={"max_concurrent_calls": 1, "max_queued_calls": 0, "audit_intent": True}
+    )
+    mcp = build_server(cfg)
+    lane = mcp.relay.lane  # type: ignore[attr-defined]
+    marker = tmp_path / "must-not-exist"
+    busy = asyncio.create_task(mcp.call_tool("shell_exec", {"command": "sleep 1"}))
+    await _wait_for(lambda: lane.in_flight == 1)
+    refused = await asyncio.wait_for(
+        mcp.call_tool("shell_exec", {"command": f"touch {marker}"}), timeout=0.5
+    )
+    expected = (
+        "[REFUSED - not started: every execution slot is busy and 0 calls already wait "
+        "(RELAY_SHELL_MAX_QUEUED_CALLS); retry later]"
+    )
+    assert text(refused.content) == expected and refused.is_error is True
+    await busy
+    assert not marker.exists()
+    assert lane.queued_total == 0 and lane.refused_total == 1
+
+    records = [r for r in audit_lines(Path(cfg.audit_path)) if r["tool"] == "shell_exec"]
+    touched = [r for r in records if "must-not-exist" in r["args"]["command"]]
+    # One record, marked as never started: no write-ahead intent, no completion.
+    assert [r.get("action") for r in touched] == ["queue_full"]
+    assert touched[0]["output_sha256"] == sha256_hex(expected)
+    counters = mcp.relay.metrics.snapshot_counters()  # type: ignore[attr-defined]
+    outcomes = {dict(k)["outcome"] for k in counters["relay_shell_tool_calls_total"]}
+    assert "queue_full" in outcomes
+
+
+async def test_cancelled_waiters_are_counted_as_queued(settings: Settings) -> None:
+    mcp = build_server(settings.model_copy(update={"max_concurrent_calls": 1}))
+    lane = mcp.relay.lane  # type: ignore[attr-defined]
+    busy = asyncio.create_task(mcp.call_tool("shell_exec", {"command": "sleep 1"}))
+    await _wait_for(lambda: lane.in_flight == 1)
+    queued = asyncio.create_task(mcp.call_tool("shell_exec", {"command": "true"}))
+    await _wait_for(lambda: lane.queued == 1)
+    queued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    await busy
+    # The Prometheus counter and server_info agree: the cancelled waiter joined the queue.
+    exposition = mcp.relay.metrics.render()  # type: ignore[attr-defined]
+    assert lane.queued_total == 1
+    assert f"{EXECUTION_QUEUED_TOTAL} 1" in exposition
 
 
 async def test_slot_is_released_when_the_work_fails(settings: Settings) -> None:
