@@ -339,16 +339,27 @@ returns `[CONFIRM REQUIRED tier 3 (IRREVERSIBLE): … token="…" …]` and is a
 `action=confirm_plan` (no side effect). Pass that token to `operation_confirm`
 to arm it, then **re-issue the exact same call** to execute it (audited with
 `action=confirm_execute`). Tokens are single-use, bound to the exact operation
-(tool + every executor-visible byte) and to the authenticated client that received
+(tool + every executor-visible byte, plus the content of the local files the command runs
+or reads, ADR 0020) and to the authenticated client that received
 them (another OAuth client can neither arm nor consume the token), and expire after
 `RELAY_SHELL_CONFIRM_TTL` seconds. The raw token is never written to the audit
 log (only a short fingerprint). When the broker is disabled, this reports so
 and changes nothing. Tier 0 (it arms ephemeral state and authorizes nothing on
 its own; the retried call is re-classified and re-admitted from scratch).
 
+The plan lists the local files the token is bound to (the script of an interpreter, the
+file of `source`, a program run by path, the `if=` input of `dd`) with a short SHA-256, and
+the references it could not bind with the reason (not found, an expansion such as `$VAR`, on
+the remote host, over a size bound). A bound file that changes before the re-issue needs a new
+confirmation; one that changes while the confirmed call waits for an execution slot refuses
+it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; ...]`
+(`action=confirm_stale`). These records carry a `content` field with the binding
+([ADR 0020](adr/0020-confirmation-content-binding.md)).
+
 With `RELAY_SHELL_CONFIRM_APPROVAL=signature` (ADR 0015) the token alone does not
 arm: the plan response adds a one-line challenge (`relay-shell-confirm v1 {...}`
-naming the tool, the redacted arguments, the operation hash and the expiry), the
+naming the tool, the redacted arguments, the operation hash, the expiry and, when the call
+refers to local files, their binding in a `files` field), the
 operator signs it on their own machine with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and the client passes the
 `.sig` contents as `signature`. Only a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` and

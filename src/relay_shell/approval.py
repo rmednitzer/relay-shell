@@ -75,6 +75,7 @@ def build_challenge(
     op_hash: str,
     expires: str,
     server: str,
+    files: Mapping[str, Any] | None = None,
 ) -> str:
     """The single line the operator signs to approve one planned Tier-3 call.
 
@@ -83,6 +84,10 @@ def build_challenge(
     binding over the un-redacted command and every argument, so a truncated or
     redacted summary still identifies exactly one operation. ASCII-only JSON
     on one line keeps the signed bytes stable across copy and paste.
+    ``files`` is the call's content binding (ADR 0020): the local files it runs
+    or reads, with their hash, and the references that could not be bound. It
+    is added only when non-empty, so a call with no file references signs the
+    same line as before.
     """
     rendered = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
     if len(rendered) > _MAX_ARGS_CHARS:
@@ -95,6 +100,11 @@ def build_challenge(
         "server": server,
         "tool": tool,
     }
+    if files:
+        rendered_files = json.dumps(files, sort_keys=True, separators=(",", ":"))
+        if len(rendered_files) > _MAX_ARGS_CHARS:
+            rendered_files = rendered_files[:_MAX_ARGS_CHARS] + "...[truncated; bound by op]"
+        body["files"] = rendered_files
     return CHALLENGE_PREFIX + json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 

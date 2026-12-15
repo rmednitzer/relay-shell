@@ -663,7 +663,9 @@ passed the deny list and mode check does not run on first request: it returns a
 single-use, TTL-bounded token (audited `action=confirm_plan`, no side effect),
 and the caller must arm it with the `operation_confirm` tool then re-issue the
 exact same call (audited `action=confirm_execute`). Tokens are bound to the
-exact operation and expire after `RELAY_SHELL_CONFIRM_TTL` seconds (default 120,
+exact operation, including the content of the local scripts and input files the command
+names ([ADR 0020](adr/0020-confirmation-content-binding.md)), and expire after
+`RELAY_SHELL_CONFIRM_TTL` seconds (default 120,
 range 5..3600). This is an added safeguard, never a bypass (the deny list and
 mode policy still run first), so it composes with any mode. Default off keeps
 the audit record byte-identical. `server_info.confirm` reports the live posture

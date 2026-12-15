@@ -53,7 +53,9 @@ Every tool body is identical in shape (`Relay.run`):
    admitted call is Tier 3 (IRREVERSIBLE). Without an armed confirmation the
    runner returns a single-use, TTL-bounded token (audited `action=confirm_plan`,
    no execution) and the caller must arm it via `operation_confirm` and re-issue
-   the exact same call from the same authenticated client; a confirmed re-issue proceeds and is tagged
+   the exact same call from the same authenticated client. The token also binds the content of the
+   local files the command runs or reads ([ADR 0020](adr/0020-confirmation-content-binding.md)),
+   which a confirmed call checks again after step 2b; a confirmed re-issue proceeds and is tagged
    `action=confirm_execute` ([ADR 0009](adr/0009-tier3-confirmation-broker.md)).
    Layered *after* the deny/mode check, never a bypass; default off skips the step entirely.
 2b. **Queue** - a run-to-completion call (`shell_exec`, `shell_script`, `ssh_exec`,
@@ -81,7 +83,8 @@ Every tool body is identical in shape (`Relay.run`):
 5. **Audit** - one JSON line: timestamp, tool, tier, denied flag, redacted and
    length-bounded args, SHA-256 of the final output, output byte length, exit
    code, plus `request_id`, `client_id` and an `action` marker (`intent`, `confirm_plan`,
-   `confirm_execute`, `cancelled`, `cancelled_queued`, `queue_full`) when set. The output body is never written. With
+   `confirm_execute`, `confirm_stale`, `cancelled`, `cancelled_queued`, `queue_full`) when
+   set, and the file binding of a confirmed call (`content`, ADR 0020). The output body is never written. With
    `RELAY_SHELL_AUDIT_CHAIN=true` the line additionally carries `seq`/`prev`/`chain`
    for tamper-evidence ([ADR 0007](adr/0007-audit-hash-chain.md)); default off
    keeps the record byte-identical.
@@ -136,6 +139,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `policy` | Tier 0..3 classification with its basis (consumes `patterns`); `open`/`guarded`/`readonly` admission. |
 | `notices` | The `[NOTICE ...]` text for risky admitted calls and the standing `server_info.warnings` list (ADR 0013). |
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
+| `binding` | Finds the local files a Tier-3 command runs or reads, hashes them within bounds and lists the references it cannot bind; the runner folds the result into the confirmation and re-checks it before the call runs ([ADR 0020](adr/0020-confirmation-content-binding.md)). |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter + gauge registry rendered at `GET /metrics` (HTTP only). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
