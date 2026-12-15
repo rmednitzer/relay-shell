@@ -109,7 +109,12 @@ server instructions and `operating_guide`, and the MCP tool annotations
   oldest segments, see its README for what that does and does not detect). A runtime
   write failure marks the audit sink degraded (`server_info.audit.degraded`,
   `relay_shell_audit_degraded`, a 503 from `/readyz`) rather than failing silently; calls
-  keep running, so alert on it. A process crash can leave an execution without a completion
+  keep running, so alert on it. With the chain on, so do a log truncated under a running
+  relay (its next record keeps its `seq`, leaving a visible gap instead of reusing the lost
+  records' numbers) and a partial last line from an interrupted append (ended with a newline
+  before the next record, so it stays one invalid line; ADR 0019). Undecodable file names and
+  other lone surrogates are written as backslash escapes, so every record is valid UTF-8 and
+  its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without a completion
   record; opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
 - **Syscall audit channel (optional).** With `RELAY_SHELL_SECCOMP_NOTIFY=true` and
   `CAP_SYS_ADMIN`, a locally spawned child's `execve`, privilege, namespace, mount, write-`open`

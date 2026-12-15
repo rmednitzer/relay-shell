@@ -474,8 +474,12 @@ against the off-host copy, which has the later records. This split is by design
 `--verify-audit` is **fail-closed**: it exits 0 only when the file exists,
 carries a chained record, verifies clean, and is genesis-anchored; a missing /
 empty / unchained log, a broken chain, or a non-genesis start (head-truncation)
-exits 2. Enable chaining on a **freshly rotated** log so the chain runs from
-genesis. Verify the on-host log or a shipped copy:
+exits 2. A line that is not JSON is a break anywhere in the file, before the
+first chained record too: there it is usually the fragment of a first append cut
+short by a crash or a full disk, whose record is lost. Unchained JSON records
+before the chain are skipped. Enable chaining on a **freshly rotated** log so the
+chain runs from genesis (a log that still holds CEF or LEEF lines before its
+chain fails verification). Verify the on-host log or a shipped copy:
 
 ```bash
 relay-shell --verify-audit                          # uses RELAY_SHELL_AUDIT_PATH

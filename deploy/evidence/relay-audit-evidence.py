@@ -55,12 +55,27 @@ GENESIS = "0" * 64
 ACTIVE_LOG = "audit.jsonl"
 
 
-def canonical_chain(previous: str, row: dict[str, Any]) -> str:
+def _canonical(row: dict[str, Any]) -> str:
     body = {key: value for key, value in row.items() if key != "chain"}
-    canonical = json.dumps(
-        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
-    )
-    return hashlib.sha256((previous + canonical).encode()).hexdigest()
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def canonical_chain(previous: str, row: dict[str, Any]) -> str:
+    """The record's chain hash (ADR 0007): strict UTF-8, so it binds the exact text.
+
+    Raises ``UnicodeEncodeError`` for a record holding a lone surrogate, which
+    relay-shell 0.6.0 and later never write; :func:`verify_segment` reports it.
+    """
+    return hashlib.sha256((previous + _canonical(row)).encode("utf-8")).hexdigest()
+
+
+def lossy_chain(previous: str, row: dict[str, Any]) -> str:
+    """The hash relay-shell before 0.6.0 wrote for a record with a lone surrogate.
+
+    It encoded with ``errors="replace"`` (each lone surrogate as ``?``). Used only to
+    tell such a legacy record from an edited one in the error message.
+    """
+    return hashlib.sha256((previous + _canonical(row)).encode("utf-8", "replace")).hexdigest()
 
 
 def timestamp(value: object) -> datetime | None:
@@ -78,23 +93,20 @@ def normalized_timestamp(value: object) -> str | None:
     return parsed.isoformat() if parsed else None
 
 
-def lines(path: Path) -> Iterator[str]:
-    # Rotated segments are complete and read strictly, so genuine corruption
-    # (incl. a truncated multibyte) surfaces as a read error. The live segment is
-    # appended concurrently by the running server, so a read can race an
-    # in-progress write and see a torn trailing record — decode it `replace` so a
-    # torn multibyte in that tail cannot abort the whole segment; the torn line
-    # then fails JSON parse and is tolerated as the last line (EVID-1). Complete
-    # records are valid UTF-8 either way, so `replace` never masks a finished one.
-    strict = not (path.name == ACTIVE_LOG and path.suffix != ".gz")
+def lines(path: Path) -> Iterator[bytes]:
+    # Raw lines, split on b"\n" only; verify_segment decodes each one strictly, so
+    # a line that is not UTF-8 (corruption, or a torn multibyte in the live
+    # segment's in-progress append) is one invalid line, not a read error that
+    # abandons the rest of the segment (AU-2, EVID-1).
     opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", errors="strict" if strict else "replace") as handle:
+    with opener(path, "rb") as handle:
         yield from handle
 
 
 def chain_epoch(first: dict[str, Any]) -> str:
     material = f"relay-shell-genesis\0{first.get('ts', '')}\0{first.get('chain', '')}"
-    return hashlib.sha256(material.encode()).hexdigest()
+    # surrogatepass only matters for a forged record; a valid one encodes the same.
+    return hashlib.sha256(material.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def load_approvals() -> tuple[
@@ -242,6 +254,12 @@ def verify_segment(
     in-progress append (EVID-1): it is deferred and, if nothing follows it, is
     dropped (``torn_tail=True``) instead of failing the run. A parse failure
     anywhere else — or on any rotated segment — stays a hard error.
+
+    Every problem is reported per line and the walk goes on (AU-2): a record whose
+    hash cannot be computed (a lone surrogate) or a line that is not UTF-8 never
+    abandons the rest of the segment. An invalid line is reported once: the next
+    record's ``seq`` and ``prev`` are not checked against the record before it,
+    since an interrupted append that left the line also lost that record (AU-5).
     """
     first: dict[str, Any] | None = None
     last: dict[str, Any] | None = None
@@ -252,6 +270,8 @@ def verify_segment(
     # final one may be a torn append. Flushed as real the moment another
     # non-empty line follows it.
     deferred: str | None = None
+    # True after an invalid line: the next record's linkage is not checked.
+    after_invalid = False
     try:
         for line_number, raw in enumerate(lines(path), 1):
             if not raw.strip():
@@ -262,13 +282,19 @@ def verify_segment(
                 errors.append(deferred)
                 deferred = None
             try:
-                row = json.loads(raw)
+                row = json.loads(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                message: str | None = f"{path.name}:{line_number}: invalid UTF-8"
             except json.JSONDecodeError as exc:
                 message = f"{path.name}:{line_number}: invalid JSON: {exc.msg}"
+            else:
+                message = None
+            if message is not None:
                 if is_active:
                     deferred = message  # maybe the torn tail; decide at EOF
                 else:
                     errors.append(message)
+                after_invalid = True
                 continue
             if not (
                 isinstance(row, dict)
@@ -279,9 +305,23 @@ def verify_segment(
                 if first is not None:
                     errors.append(f"{path.name}:{line_number}: unchained record in chained region")
                 continue
-            if canonical_chain(row["prev"], row) != row["chain"]:
-                errors.append(f"{path.name}:{line_number}: chain hash mismatch")
-            if last is not None:
+            try:
+                hash_matches = canonical_chain(row["prev"], row) == row["chain"]
+            except UnicodeEncodeError:
+                if lossy_chain(row["prev"], row) == row["chain"]:
+                    detail = (
+                        "relay-shell before 0.6.0 wrote it and hashed it lossily, so its "
+                        "chain hash cannot bind its exact text"
+                    )
+                else:
+                    detail = "its chain hash does not match even the lossy pre-0.6.0 form"
+                errors.append(
+                    f"{path.name}:{line_number}: record contains a lone surrogate; {detail}"
+                )
+            else:
+                if not hash_matches:
+                    errors.append(f"{path.name}:{line_number}: chain hash mismatch")
+            if last is not None and not after_invalid:
                 if row["seq"] != last["seq"] + 1:
                     errors.append(
                         f"{path.name}:{line_number}: sequence {row['seq']} follows {last['seq']}"
@@ -291,7 +331,8 @@ def verify_segment(
             first = first or row
             last = row
             count += 1
-    except (OSError, UnicodeError) as exc:
+            after_invalid = False
+    except (OSError, EOFError) as exc:
         errors.append(f"{path.name}: read error: {exc}")
     # A deferred error that survived to EOF was the last non-empty line of the
     # live segment: tolerate it as a torn in-progress append.

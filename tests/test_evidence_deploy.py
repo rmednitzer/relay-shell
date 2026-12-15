@@ -745,3 +745,112 @@ def test_rsync_runs_unprivileged_on_the_destination_by_default(tmp_path: Path) -
     _result, log, _count = _run_sync(tmp_path, remote_check="off", local_anchor=_anchor(5))
     flags = [a for call in _calls(log) for a in call if a.startswith("--rsync-path=")]
     assert flags and set(flags) == {"--rsync-path=rsync"}
+
+
+# --- AU-2 / AU-3 / AU-5: per-record errors, relay-written records ---------------
+
+
+def test_verifier_accepts_a_relay_record_with_an_undecodable_file_name(tmp_path: Path) -> None:
+    """AU-2: a Tier-3 content binding that resolved a non-UTF-8 file name used to write a
+    lone surrogate, which the strict verifier could not encode: a read error that failed
+    every run until the segment aged out. The relay now escapes it at record time."""
+    from relay_shell.audit import AuditLogger
+
+    log = AuditLogger(str(tmp_path / "audit.jsonl"), chain=True)
+    log.record(tool="shell_exec", args={"command": "id"}, output="", exit_code=0, tier=0)
+    log.record(
+        tool="shell_exec",
+        args={"command": "bash /srv/data/s.sh"},
+        output="",
+        exit_code=None,
+        tier=3,
+        action="confirm_plan",
+        content={"bound": {os.fsdecode(b"/srv/data/s\xff"): "sha256:" + "0" * 64}},
+    )
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert evidence is not None and evidence["valid"] is True and evidence["records"] == 2
+
+
+def test_verifier_reports_a_legacy_surrogate_record_and_keeps_going(tmp_path: Path) -> None:
+    """AU-2: a record a relay before 0.6.0 wrote with a lone surrogate is one error; the
+    rest of the segment is still verified (here: a later hash mismatch is found)."""
+    r0 = _record(0, GENESIS, "2026-08-04T10:00:00+00:00")
+    r1: dict[str, Any] = {"ts": "2026-08-04T10:01:00+00:00", "tool": "shell_exec"}
+    r1.update(args={"command": "cat s\udcff"}, seq=1, prev=r0["chain"])
+    r1["chain"] = _VERIFIER_MOD.lossy_chain(r0["chain"], r1)  # the pre-0.6.0 hash
+    r2 = _record(2, r1["chain"], "2026-08-04T10:02:00+00:00")
+    r3 = _record(3, r2["chain"], "2026-08-04T10:03:00+00:00")
+    r3["tool"] = "edited"
+    lines = [json.dumps(r) for r in (r0, r1, r2, r3)]  # ensure_ascii: "\udcff" escape
+    (tmp_path / "audit.jsonl-20260804").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None
+    errors = evidence["errors"]
+    assert not any("read error" in e for e in errors)
+    assert len(errors) == 2, errors
+    assert "audit.jsonl-20260804:2: record contains a lone surrogate" in errors[0]
+    assert "before 0.6.0" in errors[0]
+    assert errors[1] == "audit.jsonl-20260804:4: chain hash mismatch"
+    assert evidence["records"] == 4
+
+
+def test_verifier_reports_invalid_utf8_per_line(tmp_path: Path) -> None:
+    """A line that is not UTF-8 in a rotated segment is one error, not a read error that
+    abandons the segment."""
+    rows = _chain(3)
+    body = b"".join(json.dumps(r).encode() + b"\n" for r in rows)
+    lines = body.splitlines(keepends=True)
+    damaged = lines[0] + b'{"tool": "\xff"}\n' + lines[1] + lines[2]
+    (tmp_path / "audit.jsonl-20260101").write_bytes(damaged)
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None
+    assert evidence["errors"] == ["audit.jsonl-20260101:2: invalid UTF-8"]
+    assert evidence["records"] == 3
+
+
+def test_verifier_reports_a_torn_line_once(tmp_path: Path) -> None:
+    """AU-5: the fragment an interrupted append left is one invalid line. The record it
+    lost is not reported again as a sequence and previous-hash break after it."""
+    r0, r1, r2, r3 = _chain(4)
+    body = (
+        json.dumps(r0)
+        + "\n"
+        + json.dumps(r1)[:40]  # seq 1 cut short, terminated by the next append
+        + "\n"
+        + json.dumps(r2)
+        + "\n"
+        + json.dumps(r3)
+        + "\n"
+    )
+    (tmp_path / "audit.jsonl").write_text(body, encoding="utf-8")
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None
+    assert len(evidence["errors"]) == 1, evidence["errors"]
+    assert evidence["errors"][0].startswith("audit.jsonl:2: invalid JSON")
+
+
+def test_verifier_rejects_a_record_lost_in_a_copytruncate_window(tmp_path: Path) -> None:
+    """AU-3: a record written between logrotate's copy and its truncate is lost. The relay
+    keeps its anchor, so the seam between the copy and the active log shows it."""
+    from relay_shell.audit import AuditLogger
+
+    active = tmp_path / "audit.jsonl"
+    log = AuditLogger(str(active), chain=True)
+    for command in ("id", "ls"):
+        log.record(tool="shell_exec", args={"command": command}, output="", exit_code=0, tier=0)
+    (tmp_path / "audit.jsonl-20261214").write_bytes(active.read_bytes())
+    log.record(tool="shell_exec", args={"command": "rm"}, output="", exit_code=0, tier=0)
+    os.truncate(active, 0)
+    log.record(tool="shell_exec", args={"command": "uptime"}, output="", exit_code=0, tier=0)
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None
+    assert any("broken rotation seam after seq 1" in e for e in evidence["errors"])

@@ -139,6 +139,38 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Audit records never contain a lone surrogate (AU-2, ADR 0007). A Tier-3 content binding
+  that resolved a non-UTF-8 file name, or a client argument with a lone `\udcff` escape,
+  used to write a record the relay's `--verify-audit` accepted but the off-host evidence
+  verifier could not read, so every evidence run failed until that segment was pruned. Such
+  characters are now written as backslash escapes (an undecodable byte as `\xNN`, any
+  other lone surrogate as `\uDXXX`); in such a record every backslash is also written as
+  `\\`, so a file named with the literal text `\xff` stays a different entry from one whose
+  name ends in the undecodable byte, and the record carries `"escaped": true`. The chain
+  hash is computed over strict UTF-8, so it binds the exact text. Records without a lone
+  surrogate, and their chain hashes, are unchanged byte for byte. A record an older relay
+  wrote this way is named as such by both verifiers.
+- The evidence verifier reports each bad line (not UTF-8, not JSON, a hash it cannot
+  compute) and keeps checking the segment instead of stopping with a read error; a torn
+  line is reported once, not followed by a sequence and a previous-hash break.
+- With `RELAY_SHELL_AUDIT_CHAIN=true`, truncating the audit log under a running relay, or a
+  record written between logrotate's copy and truncate, no longer goes unnoticed (AU-3,
+  ADR 0019). The relay used to continue from the shorter log and reuse the lost records'
+  `seq` values, so both verifiers passed. It now keeps its own position, so verification
+  shows the gap, and marks the audit sink degraded (`audit log truncated`). Other relay
+  processes and a normal rotation are unaffected.
+- With the chain on, an append cut short by a crash or a full disk no longer swallows the
+  next record (AU-5). Before the next record the relay ends the partial line with a newline
+  and marks the audit sink degraded; after a restart it continues the chain from the last
+  complete record, so the fragment is one invalid line rather than a genesis reset.
+  `--verify-audit` fails on a line that is not JSON anywhere in the log, before the first
+  chained record too, so a first append cut short on a fresh log (after which the chain
+  starts at genesis) is reported instead of being skipped as history from before the
+  chain. Unchained JSON records before the chain are still accepted; a log with CEF or LEEF
+  lines before its chain now fails and is verified from its next rotation segment.
+- `audit_tail` over large records is no longer quadratic: 32 records of 1 MB took about
+  26 s (AU-4). One call now reads at most the last 8 MiB of the log; when the requested
+  records do not fit, it returns the newest whole records that do.
 - With the opt-in Tier-3 confirmation on, the notice on a confirmed Tier-3 call said it
   "ran with no confirmation step". It now says it ran after its Tier-3 confirmation.
 - With `RELAY_SHELL_AUDIT_CHAIN=true`, several relay processes appending to one audit log

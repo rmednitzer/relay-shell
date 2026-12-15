@@ -109,7 +109,9 @@ adds `content` (the file binding) to those records when the command names local 
 `cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while
 the call waited for an execution slot (ADR 0017); `intent` appears only under the
 opt-in write-ahead record `RELAY_SHELL_AUDIT_INTENT`. The default-off broker
-keeps the record byte-identical (no `action` field).
+keeps the record byte-identical (no `action` field). `escaped: true` marks a record
+that held a lone surrogate (an undecodable file name): its backslashes are written as
+`\\` and the surrogates as `\xNN` / `\uDXXX` ([ADR 0007](adr/0007-audit-hash-chain.md)).
 
 Grep for the canonical "must never appear" markers:
 
@@ -127,8 +129,9 @@ chain, on the live log and on a shipped off-host copy:
 relay-shell --verify-audit --json
 # fail-closed: exit 0 only for a clean, genesis-anchored chain. exit 2 for a
 # missing/empty log, a record edited / reordered / inserted / deleted from the
-# interior, or a non-genesis start (head-truncation). Pass --segment to verify
-# a mid-stream rotation segment. server_info reports whether the chain is even
+# interior, a line that is not JSON (also before the first chained record: a
+# torn first append), or a non-genesis start (head-truncation). Pass --segment
+# to verify a mid-stream rotation segment. server_info reports whether the chain is even
 # on:  .audit.chain == true  and  .audit.format == "jsonl"
 # and whether the cross-process chain lock is held:  .audit.chain_lock == true
 ```

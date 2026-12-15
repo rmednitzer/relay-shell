@@ -40,6 +40,16 @@ one chain.
    write that failed: the in-memory anchor already counts the lost record, so it is kept, and
    that append breaks the chain where the record went missing instead of continuing another
    writer's records or a rotated file's tail over the gap.
+   *Amended 2026-12-15 (AU-3):* the re-read anchor is taken only if it moves the chain
+   forward. Another writer and a rotation (create or copytruncate) only add records, so their
+   tail is ahead of, or equal to, the in-memory anchor. A tail behind it, one that diverges
+   from it at the same `seq`, or an unreadable tail in a file whose inode is unchanged but
+   which is now smaller than this process left it, means records it wrote are gone: the log
+   was truncated, or a record landed between logrotate's copy and its truncate. The logger
+   then keeps its anchor, so its next record leaves a seam where they went missing instead
+   of reusing their `seq` values, and marks the sink degraded (`audit log truncated`). A
+   truncation followed by `seq` values that continue the lost records made both verifiers
+   pass before.
 3. **The lock file's name never matches `audit.jsonl*`.** The leading dot keeps it out of
    rotated-sibling discovery, the evidence shipper's `--include='audit.jsonl*'` and the
    verifier's `glob("audit.jsonl*")`.
@@ -93,6 +103,15 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
     record (H-3).
   - UCA-6 (not provided): every discarded logger keeps its lock descriptor open until the
     process runs out of descriptors and audit writes fail (H-2).
+  - UCA-7 (provided unsafely, 2026-12-15): after the log was truncated, or lost a record in a
+    copytruncate window, the next append re-reads the anchor from the shorter tail and
+    reuses the lost records' `seq` values, so the chain verifies without them (H-3).
+  - UCA-8 (provided unsafely, 2026-12-15): an append is written onto the partial last line
+    an interrupted append left, so both records are lost to a parser and a restart begins a
+    genesis seam that cannot be approved (H-1, H-3). When the torn append was the first
+    record of a fresh log, the repair has no complete record to continue from and the next
+    record starts at genesis after the fragment; a verifier that skips the fragment as
+    legacy history passes the log as complete (H-3).
 - **Constraints.**
   - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
     Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
@@ -113,6 +132,24 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
   - SC-6 (UCA-6): a finalizer and `close()` release the descriptor. Verified by
     `test_discarded_loggers_release_the_lock_descriptor` and
     `test_close_releases_the_lock_descriptor`.
+  - SC-7 (UCA-7): `_sync_chain` never moves the anchor backwards or onto a diverging tail,
+    and marks the sink degraded when it keeps it. Verified in
+    `tests/test_audit_integrity.py` by `test_truncation_under_a_running_logger_leaves_a_seam`,
+    `test_truncation_to_empty_without_a_rotated_file_leaves_a_seam` and
+    `test_a_record_lost_in_a_copytruncate_window_leaves_a_seam`, and off-host by
+    `tests/test_evidence_deploy.py::test_verifier_rejects_a_record_lost_in_a_copytruncate_window`.
+    Writers and rotation are unaffected: `test_other_writers_and_rotation_do_not_degrade`,
+    `test_a_clean_copytruncate_continues_and_does_not_degrade` and the SC-1 tests.
+  - SC-8 (UCA-8): under both locks, an append first ends a partial last line with a newline
+    and marks the sink degraded; a restart continues from the last complete record before
+    such a fragment (ADR 0007, "Lone surrogates, truncation and torn appends"). Both
+    verifiers report a line that is not JSON wherever it is, before the first chained record
+    too, so a fragment with no complete record before it still fails verification. Verified
+    by `test_a_torn_append_is_terminated_after_a_restart`,
+    `test_a_torn_append_in_a_running_logger_stays_one_invalid_line`,
+    `test_a_complete_last_record_without_a_newline_is_continued`,
+    `test_a_torn_first_append_is_reported_by_both_verifiers` and
+    `tests/test_evidence_deploy.py::test_verifier_reports_a_torn_line_once`.
 - **Causal scenarios.** CS-1: an operator runs two MCP clients against one host; both start
   relay-shell over stdio with the chain on; their interleaved records fork the chain, and the
   weekly verification report shows a break that is ignored, as is the next one, which is real
@@ -120,7 +157,11 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
   drops the lock with the process and the next writer continues (UCA-2, prevented by SC-2).
 - **Residuals.** A process that is stopped (`SIGSTOP`, a debugger) while holding the lock
   stalls the other processes' chained appends until it continues. An unchained writer, or any
-  non-relay writer, still breaks the chain.
+  non-relay writer, still breaks the chain. SC-7 protects the records a running process
+  knows about: a truncation while no relay process runs, or one a process that never wrote
+  to the log cannot see, is still caught only by the off-host copy (ADR 0007). A torn line or
+  a truncation seam fails every evidence run until logrotate prunes its segment; there is no
+  ledger entry that approves it.
 
 ## Alternatives considered
 
