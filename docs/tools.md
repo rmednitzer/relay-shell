@@ -348,11 +348,13 @@ Optional read-only triage filters narrow *within* that window (widen `lines` to 
 back): `tool` (exact tool name, e.g. `shell_exec`; empty = any), `tier` (`0`..`3`; `-1` =
 any), and `denied` (`true`/`false`; unset = any). Returns the empty string if the audit file
 does not exist, is empty, or nothing in the window matches. It opens a fresh fd, so the
-writer's append-only handle is untouched. Tier 0. Chain *verification* stays off the tool
+writer's append-only handle is untouched. One call reads at most the last 8 MiB of the log
+(`audit.TAIL_MAX_BYTES`): if the window's records do not fit, it scans the newest whole
+records that do, so fewer than `lines`. Tier 0. Chain *verification* stays off the tool
 surface: it is the CLI `relay-shell --verify-audit`, an operator/forensic action (see
 [ADR 0007](adr/0007-audit-hash-chain.md)).
 
-Tests: `tests/test_audit_tail_tool.py`.
+Tests: `tests/test_audit_tail_tool.py`, `tests/test_audit_integrity.py`.
 
 ### `operation_confirm`
 Second step of the **opt-in Tier-3 confirmation flow** (ADR 0009; off unless

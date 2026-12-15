@@ -25,9 +25,11 @@ import contextlib
 import errno
 import fcntl
 import gzip
+import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import threading
@@ -38,7 +40,7 @@ from dataclasses import dataclass
 from io import TextIOWrapper
 from logging.handlers import WatchedFileHandler
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .util import now_iso, sha256_hex
 
@@ -47,6 +49,54 @@ __all__ = ["AuditLogger", "ChainResult", "verify_chain"]
 
 _U64_MASK = (1 << 64) - 1
 _I64_SIGN_BIT = 1 << 63
+
+# A lone UTF-16 surrogate: what `os.fsdecode` makes of an undecodable byte of a file
+# name (U+DC80..U+DCFF) and what a client's JSON `\ud800` escape decodes to. It has no
+# UTF-8 encoding, so a record holding one cannot be hashed or shipped exactly (AU-2).
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _surrogate_escape(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    if 0xDC80 <= code <= 0xDCFF:
+        # The undecodable byte itself, as `os.fsencode(name).decode("utf-8",
+        # "backslashreplace")` writes it: "s\udcff" becomes "s\\xff".
+        return f"\\x{code - 0xDC00:02x}"
+    return f"\\u{code:04x}"
+
+
+def _escape_surrogates(text: str) -> str:
+    """Return ``text`` with every lone surrogate written as a backslash escape (AU-2)."""
+    if text.isascii() or _SURROGATE.search(text) is None:
+        return text
+    return _SURROGATE.sub(_surrogate_escape, text)
+
+
+def _clean_record(value: Any) -> Any:
+    """Return ``value`` with no lone surrogate in any string, key or ``str()`` fallback.
+
+    Records are written as UTF-8 and the chain hashes their UTF-8 form, so a lone
+    surrogate (an undecodable file name the content binding resolved, or a ``\\udcff``
+    escape a client sent) must not reach either: it was written as a JSON escape that
+    decodes back to the surrogate, hashed lossily as ``?`` and rejected by the strict
+    off-host verifier. A value without one is returned unchanged, so every other record
+    is byte-identical (ADR 0007, "Lone surrogates").
+    """
+    if isinstance(value, str):
+        return _escape_surrogates(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, dict):
+        return {
+            (_escape_surrogates(k) if isinstance(k, str) else k): _clean_record(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_clean_record(v) for v in value]
+    # json.dumps(default=str) writes str(value); clean that text if it needs it.
+    text = str(value)
+    cleaned = _escape_surrogates(text)
+    return value if cleaned is text else cleaned
 
 
 def _format_jsonl(entry: dict[str, Any]) -> str:
@@ -142,8 +192,53 @@ def _open_regular_fd(path: str | os.PathLike[str], flags: int) -> int:
         raise
 
 
-def _tail_path(path: Path, lines: int) -> str:
-    """Return the last non-empty lines from a plain or gzip-compressed file."""
+_TAIL_CHUNK = 65536
+# The most bytes one `audit_tail` call reads back from the end of the active log (AU-4).
+# A window of records larger than this returns the newest whole records that fit, so a
+# log of very large records cannot make one read-only call read without bound.
+TAIL_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _tail_bytes(fh: IO[bytes], lines: int, max_bytes: int | None) -> bytes:
+    """Return the whole lines at the end of ``fh`` that hold its last ``lines`` lines.
+
+    Reads backward in chunks, keeping them in a list with a running newline count, so
+    the cost is linear in the bytes read (re-joining the buffer on every step made a
+    window of 1 MB records quadratic, AU-4). It stops once it holds ``lines + 1``
+    newlines, at the start of the file, or after ``max_bytes``. A partial leading line
+    is dropped unless the read reached the start of the file.
+    """
+    fh.seek(0, os.SEEK_END)
+    offset = fh.tell()
+    chunks: list[bytes] = []
+    newlines = 0
+    total = 0
+    while offset > 0 and newlines <= lines:
+        step = min(_TAIL_CHUNK, offset)
+        if max_bytes is not None:
+            step = min(step, max_bytes - total)
+            if step <= 0:
+                break
+        offset -= step
+        fh.seek(offset)
+        chunk = fh.read(step)
+        chunks.append(chunk)
+        newlines += chunk.count(b"\n")
+        total += len(chunk)
+    chunks.reverse()
+    data = b"".join(chunks)
+    if offset > 0:
+        cut = data.find(b"\n")
+        data = data[cut + 1 :] if cut != -1 else b""
+    return data
+
+
+def _tail_path(path: Path, lines: int, max_bytes: int | None = None) -> str:
+    """Return the last non-empty lines from a plain or gzip-compressed file.
+
+    ``max_bytes`` bounds how far back a plain file is read (``audit_tail`` passes
+    :data:`TAIL_MAX_BYTES`); the chain anchor reads without it.
+    """
     if lines <= 0:
         return ""
 
@@ -155,24 +250,46 @@ def _tail_path(path: Path, lines: int) -> str:
                     if raw.strip():
                         compressed_records.append(raw.rstrip("\r\n"))
             return "\n".join(compressed_records)
-
-        fh.seek(0, os.SEEK_END)
-        size = fh.tell()
-        if size == 0:
-            return ""
-
-        chunk_size = 8192
-        data = b""
-        offset = size
-        while offset > 0 and data.count(b"\n") <= lines:
-            read = min(chunk_size, offset)
-            offset -= read
-            fh.seek(offset)
-            data = fh.read(read) + data
+        data = _tail_bytes(fh, lines, max_bytes)
 
     text = data.decode("utf-8", errors="replace")
     text_records = [line for line in text.split("\n") if line.strip()]
     return "\n".join(text_records[-lines:])
+
+
+def _active_tail(path: Path) -> tuple[str, str, int]:
+    """Return ``(last complete line, unterminated tail, file size)`` of the active log.
+
+    The unterminated tail is what follows the last newline: empty for a log that ends
+    with one, the fragment of an interrupted append (a crash or a full disk mid-write)
+    otherwise. Both are stripped; the complete line is the last non-empty one.
+    """
+    with os.fdopen(_open_regular_fd(path, os.O_RDONLY), "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        data = _tail_bytes(fh, 1, None) if size else b""
+    head, _, fragment = data.rpartition(b"\n")
+    complete = [line for line in head.split(b"\n") if line.strip()]
+    last = complete[-1] if complete else b""
+    return (
+        last.decode("utf-8", errors="replace").strip(),
+        fragment.decode("utf-8", errors="replace").strip(),
+        size,
+    )
+
+
+def _ends_mid_line(path: Path) -> bool:
+    """True if the log at ``path`` is non-empty and its last byte is not a newline."""
+    try:
+        fd = _open_regular_fd(path, os.O_RDONLY)
+    except (OSError, ValueError):
+        return False
+    try:
+        size = os.fstat(fd).st_size
+        return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+    except OSError:
+        return False
+    finally:
+        _close_quietly(fd)
 
 
 def _latest_rotated_path(target: Path) -> Path | None:
@@ -202,15 +319,43 @@ def _chain_value(prev: str, entry_without_chain: dict[str, Any]) -> str:
     recomputation or the ``prev`` linkage downstream. (Head/tail truncation
     of the file is a separate concern handled by the genesis anchor and the
     off-host copy — see :func:`verify_chain` and ADR 0007.)
+
+    The input is encoded as strict UTF-8, so the hash binds the exact text. A body
+    holding a lone surrogate has no UTF-8 form and raises ``UnicodeEncodeError``;
+    the logger never writes one (:func:`_clean_record`), and a verifier reports one
+    as a break (ADR 0007, "Lone surrogates").
     """
-    canonical = json.dumps(
+    return hashlib.sha256((prev + _canonical(entry_without_chain)).encode("utf-8")).hexdigest()
+
+
+def _canonical(entry_without_chain: dict[str, Any]) -> str:
+    return json.dumps(
         entry_without_chain,
         sort_keys=True,
         separators=(",", ":"),
         default=str,
         ensure_ascii=False,
     )
-    return sha256_hex(prev + canonical)
+
+
+def _lossy_chain_value(prev: str, entry_without_chain: dict[str, Any]) -> str:
+    """The hash relay-shell before 0.6.0 wrote for a record with a lone surrogate.
+
+    It encoded with ``errors="replace"``, so every lone surrogate hashed as ``?``.
+    Used only to tell such a legacy record from an edited one in a verifier message.
+    """
+    return sha256_hex(prev + _canonical(entry_without_chain))
+
+
+def _surrogate_break(lineno: int, matches_lossy: bool) -> str:
+    if matches_lossy:
+        detail = (
+            "relay-shell before 0.6.0 wrote it and hashed it lossily (as '?'), so its "
+            "chain hash cannot bind its exact text"
+        )
+    else:
+        detail = "its chain hash does not match even the lossy pre-0.6.0 form (tampered)"
+    return f"line {lineno}: record contains a lone surrogate; {detail}"
 
 
 def _is_chained(rec: Any) -> bool:
@@ -347,7 +492,19 @@ def verify_chain(path: str) -> ChainResult:
                         f"line {lineno}: prev does not match the previous record's chain",
                     )
                 body = {k: v for k, v in rec.items() if k != "chain"}
-                if _chain_value(rec["prev"], body) != rec["chain"]:
+                try:
+                    computed = _chain_value(rec["prev"], body)
+                except UnicodeEncodeError:
+                    lossy = _lossy_chain_value(rec["prev"], body) == rec["chain"]
+                    return ChainResult(
+                        False,
+                        records,
+                        start_seq,
+                        start_prev,
+                        lineno,
+                        _surrogate_break(lineno, lossy),
+                    )
+                if computed != rec["chain"]:
                     return ChainResult(
                         False,
                         records,
@@ -413,6 +570,22 @@ class _AuditFileHandler(WatchedFileHandler):
             # Surface a rejected rotation target without breaking the tool call.
             self.handleError(record)
 
+    def end_partial_line(self) -> None:
+        """Write one newline to the log, ending a record an interrupted append left open.
+
+        Goes through the same reopen check and stream as a record, so it lands in the
+        file the next record is written to. Raises ``OSError`` if the write fails.
+        """
+        self.acquire()
+        try:
+            self.reopenIfNeeded()
+            if self.stream is None:
+                self.stream = self._open()
+            self.stream.write("\n")
+            self.stream.flush()
+        finally:
+            self.release()
+
     def handleError(self, record: logging.LogRecord) -> None:
         if self.owner is not None:
             self.owner.note_write_failure()
@@ -458,6 +631,10 @@ class AuditLogger:
         # (st_dev, st_ino, st_size) of the active log after this process's last
         # chained write; a different value means another writer or a rotation.
         self._seen: tuple[int, int, int] | None = None
+        # True while the log is known to end with this process's last, complete record,
+        # so the check for a partial last line (AU-5) can be skipped.
+        self._ends_clean = False
+        self._file_sink: _AuditFileHandler | None = None
         # Makes "first degraded reason wins" atomic across supervisor threads.
         self._degrade_lock = threading.Lock()
         self._seq = 0
@@ -479,6 +656,7 @@ class AuditLogger:
             target.parent.mkdir(parents=True, exist_ok=True)
             sink = _AuditFileHandler(str(target), encoding="utf-8", errors="backslashreplace")
             sink.owner = self
+            self._file_sink = sink
         except (OSError, ValueError, RuntimeError) as exc:  # invalid/unwritable path -> degrade
             self.degraded = True
             self.degraded_reason = str(exc)
@@ -494,6 +672,7 @@ class AuditLogger:
         if self.chain and not self.degraded:
             self._open_chain_lock()
             with self._chain_lock, self._process_lock():
+                # A partial last line is ended, if at all, by the first append.
                 self._resume_chain()
                 self._seen = self._stat_active()
 
@@ -545,11 +724,12 @@ class AuditLogger:
         self._append_failed = True
 
     @contextlib.contextmanager
-    def _process_lock(self) -> Iterator[None]:
+    def _process_lock(self) -> Iterator[bool]:
         """Hold the cross-process chain lock, if there is one, for one append.
 
-        A failed ``flock`` writes the record anyway: audit must never break a
-        caller, and the chain then behaves as it did with one writer.
+        Yields whether the lock is held. A failed ``flock`` writes the record
+        anyway: audit must never break a caller, and the chain then behaves as it
+        did with one writer.
         """
         fd = self._lock_fd
         locked = False
@@ -558,7 +738,7 @@ class AuditLogger:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 locked = True
         try:
-            yield
+            yield locked
         finally:
             if locked and fd is not None:
                 with contextlib.suppress(OSError):
@@ -571,14 +751,22 @@ class AuditLogger:
             return None
         return (st.st_dev, st.st_ino, st.st_size)
 
-    def _sync_chain(self) -> None:
+    def _sync_chain(self, current: tuple[int, int, int] | None) -> None:
         """Pick up records another process appended since this one last wrote.
 
-        Called under both locks before each chained append. If the active log is
-        the file this process last wrote and has the size it left, nobody else
-        wrote and the in-memory anchor is current. Otherwise (another writer, a
-        rotation, a truncation) the anchor is re-read from the tail exactly as at
-        startup; a tail that is not a chained record leaves the anchor as it is.
+        Called under both locks before each chained append, with the active log's
+        current ``(device, inode, size)``. If the active log is the file this
+        process last wrote and has the size it left, nobody else wrote and the
+        in-memory anchor is current. Otherwise the anchor is re-read from the tail
+        exactly as at startup, and taken only if it moves the chain forward:
+        another writer's records and a rotation (create or copytruncate) only add
+        to it. A tail behind the in-memory anchor, or one that diverges from it at
+        the same ``seq``, means records this process wrote are gone (the log was
+        truncated, or a record was written in a copytruncate window); so does an
+        unreadable tail in a file that shrank. The anchor then stays where it is,
+        so the next record leaves a visible seam where the records went missing
+        instead of reusing their ``seq`` values, and the logger is marked degraded
+        (AU-3). A tail that is not a chained record leaves the anchor as it is.
 
         After a failed append it does nothing: the anchor already counts the lost
         record, and re-reading the tail would cover the gap with another writer's
@@ -587,38 +775,97 @@ class AuditLogger:
         """
         if self._append_failed:
             return
-        current = self._stat_active()
         if current is not None and current == self._seen:
             return
-        self._resume_chain()
+        shrank = (
+            current is not None
+            and self._seen is not None
+            and current[:2] == self._seen[:2]
+            and current[2] < self._seen[2]
+        )
+        anchor = self._read_anchor()
+        if anchor == (self._seq, self._prev):
+            return
+        if anchor is not None and anchor[0] > self._seq:
+            self._seq, self._prev = anchor
+            return
+        if anchor is None and not shrank:
+            return
+        self.mark_degraded(
+            "audit log truncated: records this process wrote are no longer in the log; "
+            "the chain keeps its anchor, so verification shows the gap"
+        )
 
-    def _resume_chain(self) -> None:
-        """Continue an existing chain across restarts and log rotation.
+    def _read_anchor(self) -> tuple[int, str] | None:
+        """Return the ``(seq, prev)`` the next record continues from the log, if any.
 
-        Reads the last on-disk record and resumes from its ``seq`` + ``chain``
-        so a restart does not reset the chain to genesis mid-stream. If the
-        active log is empty, as it is after logrotate creates a fresh file,
-        the newest rotated sibling supplies the anchor. A non-empty malformed
-        active tail never falls back to older history: it starts a visible
-        genesis seam rather than masking possible corruption.
+        Reads the last on-disk record of the active log. If the active log is empty,
+        as it is after logrotate creates a fresh file, the newest rotated sibling
+        supplies it. A non-empty malformed active tail never falls back to older
+        history: it gives no anchor, rather than masking possible corruption.
 
-        Best-effort: a missing / unchained / unparseable tail leaves the chain
-        at genesis (seq 0). That produces a *visible seam* a verifier reports,
-        never a silent gap. Construction of the audit logger must not fail.
+        The one exception is an interrupted append: a last line with no newline that
+        does not parse. That is the fragment of a record a crash or a full disk cut
+        short, and the anchor is the last complete record before it, so the next record
+        continues the chain (the fragment stays in the log as one invalid line, which
+        both verifiers report; AU-5). A last line that parses but lacks its newline
+        is a complete record and is used as such. Never raises.
         """
-        with contextlib.suppress(Exception):
+        try:
             target = Path(self.path).expanduser()
-            last = _tail_path(target, 1).strip()
-            if not last and target.stat().st_size == 0:
+            last, fragment, size = _active_tail(target)
+            if fragment:
+                try:
+                    json.loads(fragment)
+                except ValueError:
+                    pass  # an interrupted append: continue from the record before it
+                else:
+                    last = fragment
+            if not last and size == 0:
                 rotated = _latest_rotated_path(target)
                 if rotated is not None:
                     last = _tail_path(rotated, 1).strip()
             if not last:
-                return
+                return None
             rec = json.loads(last)
             if _is_chained(rec):
-                self._seq = int(rec["seq"]) + 1
-                self._prev = str(rec["chain"])
+                return int(rec["seq"]) + 1, str(rec["chain"])
+        except Exception:  # noqa: BLE001 - a bad tail gives no anchor, never an error
+            return None
+        return None
+
+    def _resume_chain(self) -> None:
+        """Continue an existing chain across restarts and log rotation.
+
+        Resumes from the anchor :meth:`_read_anchor` finds, so a restart does not
+        reset the chain to genesis mid-stream. Best-effort: a missing / unchained /
+        unparseable tail leaves the chain at genesis (seq 0). That produces a
+        *visible seam* a verifier reports, never a silent gap. Construction of the
+        audit logger must not fail.
+        """
+        anchor = self._read_anchor()
+        if anchor is not None:
+            self._seq, self._prev = anchor
+
+    def _end_partial_line(self) -> None:
+        """Terminate a partial last line before the next record is appended (AU-5).
+
+        An append cut short (a crash, a full disk) leaves a record without its
+        newline; the next record would be written onto it and both would be lost
+        to a parser. A newline first keeps the fragment one invalid line. Called
+        only under both chain locks, so the fragment cannot be another relay
+        process's append in progress. Marks the logger degraded: a record is lost.
+        """
+        sink = self._file_sink
+        if sink is None or not _ends_mid_line(Path(self.path).expanduser()):
+            return
+        self.mark_degraded(
+            "audit log ended in a partial record (an interrupted append, or a write "
+            "that was not the relay's); a newline was added so the next record starts "
+            "on its own line"
+        )
+        with contextlib.suppress(OSError):
+            sink.end_partial_line()
 
     def record(
         self,
@@ -753,9 +1000,15 @@ class AuditLogger:
         """
         with contextlib.suppress(Exception):
             formatter = _FORMATTERS.get(self.format, _format_jsonl)
+            # No lone surrogate reaches the log or the chain hash (AU-2).
+            entry = _clean_record(entry)
             if self.chain:
-                with self._chain_lock, self._process_lock():
-                    self._sync_chain()
+                with self._chain_lock, self._process_lock() as locked:
+                    current = self._stat_active()
+                    unchanged = self._ends_clean and current is not None and current == self._seen
+                    self._sync_chain(current)
+                    if locked and not unchanged:
+                        self._end_partial_line()
                     entry["seq"] = self._seq
                     entry["prev"] = self._prev
                     chain = _chain_value(self._prev, entry)
@@ -765,6 +1018,7 @@ class AuditLogger:
                     self._log.info(formatter(entry))
                     self._seq += 1
                     self._prev = chain
+                    self._ends_clean = not self._append_failed
                     self._seen = self._stat_active()
             else:
                 self._log.info(formatter(entry))
@@ -783,18 +1037,20 @@ class AuditLogger:
         execution. ``WatchedFileHandler`` line-buffers each emit, so any
         record returned here is structurally complete.
 
-        Implementation reads backward from end-of-file in 8 KiB chunks
+        Implementation reads backward from end-of-file in 64 KiB chunks
         and stops as soon as it has ``lines + 1`` newlines (the +1
-        catches a partial leading line). Worst-case memory is bounded
-        by ``lines * record_size + chunk_size``, not by file size, so
-        the bounded-execution invariant holds even when the audit log
-        has not rotated in a long time.
+        catches a partial leading line), in time linear in the bytes read.
+        It never reads more than :data:`TAIL_MAX_BYTES` (8 MiB): when the
+        requested records do not fit, it returns the newest whole records
+        that do, so fewer than ``lines``. Memory is bounded by that ceiling,
+        not by file size, so the bounded-execution invariant holds even when
+        the audit log has not rotated in a long time.
         """
         if lines <= 0:
             return ""
         # Broad except: any failure (odd OSError, ValueError from an embedded
         # NUL, decode error) must collapse to "" for the diagnostic tool.
         try:
-            return _tail_path(Path(self.path).expanduser(), lines)
+            return _tail_path(Path(self.path).expanduser(), lines, TAIL_MAX_BYTES)
         except Exception:  # noqa: BLE001 - contract is "never raise"
             return ""

@@ -153,6 +153,25 @@ A valid anchor requires:
 - a beginning for the retained history that is either genesis-anchored or a verified
   continuation after logrotate pruned older segments (see "Retention and pruning").
 
+Problems are reported per line and the verifier keeps checking the rest of the segment: a
+line that is not UTF-8 or not JSON, a hash mismatch, a sequence or `prev` break. Two cases
+have their own message:
+
+- **A torn line.** An append cut short (a crash, a full disk) leaves a fragment. Since
+  0.6.0 the relay ends it with a newline before its next record, marks its audit sink
+  degraded, and continues the chain, so the fragment is one `invalid JSON` error. The next
+  record's sequence and `prev` are not checked against the record before the fragment:
+  the record it lost is reported once, not as three breaks. The run still fails, because a
+  record is missing. Only the last line of the live `audit.jsonl` is tolerated as an append
+  in progress (`torn_tails` in the evidence).
+- **A lone surrogate.** A relay before 0.6.0 wrote an undecodable file name (from a Tier-3
+  content binding) or a client's lone `\udcff` escape as a JSON escape and hashed it
+  lossily. The chain hash is strict UTF-8 (ADR 0007, "Lone surrogates"), so such a record is
+  reported as `record contains a lone surrogate`, saying whether it matches the lossy
+  pre-0.6.0 hash (written by an old relay) or not (edited). It used to be a `read error`
+  that abandoned the whole segment. Since 0.6.0 the relay escapes these characters, so new
+  records never carry one; an old record keeps failing the run until its segment is pruned.
+
 
 The verifier writes:
 

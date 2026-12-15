@@ -38,7 +38,13 @@ A shipper that meets the project's audit posture must:
 2. **Preserve content.** No JSON re-encoding that drops fields, no
    field-level redaction beyond what `redaction.py` already did, no
    truncation. Records are already bounded by the relay
-   (`output_sha256` + `output_len`, never the body).
+   (`output_sha256` + `output_len`, never the body). Every record is valid
+   UTF-8: since 0.6.0 the relay writes an undecodable file-name byte as the
+   text `\xNN` and any other lone surrogate as `\uDXXX`
+   ([ADR 0007](adr/0007-audit-hash-chain.md)), so a strict UTF-8 pipeline
+   neither rejects nor rewrites a record, and a re-verified chain hash matches.
+   A line that does not parse in the middle of the file is the fragment of an
+   interrupted append; ship it as it is, the off-host verifier reports it.
 3. **Survive log rotation.** The shipper must reopen the file after
    `logrotate` moves it. Vector and Fluent Bit use inode tracking
    (the source of truth across a rotation); the `tail -F`-based
