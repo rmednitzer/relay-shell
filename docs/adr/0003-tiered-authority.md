@@ -9,6 +9,7 @@
 - Amended by ADR 0022 (2026-12-14): rules for cloud and platform CLIs and HTTP methods, and
   an opaque floor (`RELAY_SHELL_POLICY_OPAQUE_TIER`, default Tier 2) for a command whose
   effect its text does not show; local scripts a command runs are read and classified.
+- 2026-12-15: audit corrections (patterns version 19), see the note at the end.
 - See also ADR 0009, ADR 0015 and ADR 0020 (the opt-in Tier-3 confirmation that acts on
   Tier 3) and ADR 0016 (a `[DENIED ...]` result also sets the MCP `isError` flag).
 
@@ -182,3 +183,40 @@ ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
 and Tier-2 scans. Inputs containing any non-ASCII character retain the original
 Unicode regexes; replacing a published table disables its optimized variant.
 Differential tests cover both paths.
+
+## 2026-12-15: audit corrections (patterns version 19)
+
+The 0.6.0 pre-release audit reproduced both drift directions again against version 18; the
+control-plane and HTTP cases are recorded in [ADR 0022](0022-classifier-modern-surface.md).
+This note extends the 2026-10-14 STPA trace; the IDs are reused.
+
+- **UCA-4 (too late), new instance.** `_CMD` read an assignment word before a command as
+  `\w+=\S*\s+`. In a long word of `;a=;a=...` every `;` started a command position whose
+  `\S*` ran to the end of the word: quadratic (2.6 s for 24 KB, x4 per doubling, with the
+  default 2 MiB input) in about six command-position rules, holding the GIL in the worker
+  thread so the event loop stalled. CS-4 now also covers repeated separators inside one
+  word. SC-4 holds again: the value is taken possessively and may contain at most four
+  separator characters, so each part of a word is scanned by a bounded number of starts.
+  Verified by `tests/test_classifier_v18.py::test_new_patterns_stay_linear` (new `;a=`,
+  `&&a=`, `|a=`, `(a=`, `$(a=`, backtick and newline units) and
+  `tests/test_classifier_v19.py::test_assignment_runs_are_linear`.
+- **UCA-1 (not provided), new instances.** `rm -v -rf`, `rm --verbose -r`, `rm -vr` (the
+  rule wanted the r/f flag first); `su -c 'reboot'`, `run0 reboot`, `runuser -u x --
+  reboot` (not wrappers, not privilege); `git branch -D`, `git checkout -- .`, `git stash
+  clear`, `chmod 000 -R`, `ufw reset`; `terraform state rm`, `rsync --delete`, `psql -c
+  'DELETE FROM ...'`. SC-1 now covers them: an `rm` short-option cluster holding r/R/f, or
+  a long form, anywhere in its first 17 words of the same command; `su`, `run0`, `runuser`
+  and `machinectl shell` are privilege escalation in command position, and what they (and
+  `pkexec`, `ssh host`, `kubectl exec ... --`, `docker exec`, `watch`, `nsenter`,
+  `unshare`, `systemd-run`, `strace`, `parallel`, `chroot DIR`, `flock FILE`, `find -exec`)
+  run is in command position, as is a command after `then`, `do`, `else`, `!` or `{`, or
+  after an assignment whose quoted value holds spaces (`A="x y" cmd`). Verified by the Tier-3 and Tier-2 groups of
+  `tests/test_classifier_v19.py`.
+- **UCA-2 (provided unsafely), new instances.** A `su` that is only a file name (`cat
+  /etc/pam.d/su`) must not escalate, so the new privilege names count in command position
+  only (SC-2; `test_privilege_wrapper_names_as_data_stay_tier1`).
+- **Residuals.** A recursive `rm` named in quoted text (`git log -- 'rm -rf'`) is still
+  Tier 3: the same text is a command after `ssh host` or in `sh -c`, and the rule cannot
+  tell which. An assignment value with more than four separator characters is not skipped,
+  so the command after it is not in command position. Wrappers outside the listed ones
+  (`sg`, `script -c`, `firejail`, `busybox`) are not followed.

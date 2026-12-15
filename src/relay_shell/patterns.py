@@ -234,6 +234,26 @@ __all__ = [
 #      `?key=`/`&key=`, `Signature=<64 hex>`, netrc `password`, `nmcli ... password|psk`,
 #      `smbclient -U user%PW`, `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`,
 #      `az login -p`, Vault `hvs.`/`hvb.`/`hvr.` tokens and Discord webhook URLs.
+# v19: 0.6.0 pre-release audit, classification (every case reproduced against v18).
+#      Linear: an assignment word before a command (`;a=;a=...`) no longer makes the
+#      command-position rules quadratic. Tier 3: `rm` with r/R/f after another flag
+#      (`rm -v -rf`, `rm --verbose -r`, `rm -vr`); `terraform|tofu apply -destroy`, `state
+#      rm`, `workspace delete`; `pulumi stack rm`, `state delete`; `rsync --delete*`;
+#      `DELETE FROM` / `TRUNCATE` through a SQL client or at a statement start; mongo
+#      `.drop()` / `.deleteMany()` / ...; `git push --delete|-d|:ref`. Tier 2: `git branch
+#      -D|-d`, `git stash clear|drop`, `git checkout -- / -f / .`, `git switch -f`, `git
+#      restore` (not `--staged` alone), `chmod MODE -R`, `ufw reset|delete|insert|...`, `gh
+#      pr checkout --force`. Privilege: `su`, `run0`, `runuser`, `machinectl shell` in
+#      command position. Command position also after `su -c '...'`, `runuser`, `run0`,
+#      `pkexec`, `ssh host`, `kubectl exec ... --`, `docker|podman exec ctr`, `watch`,
+#      `nsenter`, `unshare`, `systemd-run`, `strace`, `ltrace`, `parallel`, `chroot DIR`,
+#      `flock FILE`, `find -exec`, the keywords `then|do|else|elif|if|while|until|!|{`, and
+#      an assignment with a quoted value holding spaces (`A="x y" cmd`).
+#      Over-classification closed: a name after a read subcommand of a control-plane CLI
+#      (`gh pr view add-login-page`, `helm status uninstall-hook`) or as the value of a name
+#      option (`--function-name delete-old`); `gh pr checkout` and `gh repo clone` are
+#      local; `| python3 -m json.tool`; `curl -G` with data; a `gh api graphql` query; the
+#      HTTP rules (curl, xh, httpie, wget, `gh api`) count only in command position.
 PATTERNS_VERSION = "19"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
@@ -764,16 +784,47 @@ MYSQL_COMPACT_PASSWORD_PATTERN = re.compile(r"(?<![A-Za-z0-9-])(?P<prefix>-p)(?!
 # subshell opener, after a privilege / wrapper command with its flags and VAR=val
 # words, or at the start of a `sh -c '...'` string; an absolute path to the binary
 # is allowed. The gaps are bounded or character-class limited, so it stays linear.
+#
+# An assignment word before a command (`LANG=C cmd`, `A="x y" cmd`, `A="x;y" cmd`). The
+# value is taken possessively; a quoted part may hold spaces but no separator, and the
+# whole value at most four separator characters (v19): with an unbounded `\S*`, every
+# `;` of a word like `;a=;a=;a=...` rescanned the rest of the word, which made each
+# command-position rule quadratic (2.6 s for 24 KB; a call may be 2 MiB). Each part of a
+# word is now scanned from a bounded number of separators.
+_VALUE = r"(?:[^\s;&|(`\"']++|\"[^\"\n;&|(`]*+\"|'[^'\n;&|(`]*+'|[\"'])*+"
+_ASSIGN = r"\w+=" + _VALUE + r"(?:[;&|(`]" + _VALUE + r"){0,4}+\s+"
+# Shell keywords after which a command starts (`if true; then reboot; fi`, `! cmd`).
+_KEYWORDS = r"(?:(?:then|do|else|elif|if|while|until|!|\{)\s+){0,3}"
 _CMD = (
-    r"(?:(?:^|[;&|(`\n]|\$\()[^\S\n]*(?:\w+=\S*\s+){0,6}"
-    r"|\b(?:sudo|doas)\s+(?:-[ugCphrtUT]\s+\S+\s+|-\S+\s+|\w+=\S*\s+){0,6}"
-    r"|\b(?:exec|xargs|nohup|time|command|env)\s+(?:-\S+\s+|\w+=\S*\s+){0,6}"
+    r"(?:(?:^|[;&|(`\n]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
+    # Privilege wrappers (v19: pkexec, run0, runuser): their own flags, the valued ones
+    # with their value, and VAR=val words, then the command they run.
+    r"|\b(?:sudo|doas|pkexec|run0|runuser)\s+(?:-[ugCphrtUT]\s+\S+\s+"
+    r"|--(?:user|group|chdir|setenv|machine|unit|slice|description|property|nice)\s+\S+\s+"
+    r"|-\S+\s+|\w+=\S*+\s+){0,6}"
+    r"|\b(?:exec|xargs|nohup|time|command|env)\s+(?:-\S+\s+|\w+=\S*+\s+){0,6}"
     # Wrappers that take arguments (v16) count only where they start a command: `echo
     # timeout 5 reboot` and `man nice -n 10 reboot` do not run `timeout` or `reboot`.
-    r"|(?:^|[;&|(`\n]|\$\()[^\S\n]*(?:\w+=\S*\s+){0,6}(?:/[\w./-]*/)?"
-    r"(?:nice|ionice|timeout|setsid|stdbuf|chrt|taskset)\s+"
-    r"(?:-\S+\s+|\d[\w.:,-]*\s+|\w+=\S*\s+){0,6}"
+    # v19: also watch, nsenter, unshare, systemd-run, strace, ltrace, parallel, and
+    # chroot / flock with their directory or lock file.
+    r"|(?:^|[;&|(`\n]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
+    r"(?:/[\w./-]*/)?"
+    r"(?:(?:nice|ionice|timeout|setsid|stdbuf|chrt|taskset|watch|nsenter|unshare|systemd-run"
+    r"|strace|ltrace|parallel)\s+|(?:chroot|flock)\s+(?:-\S+\s+){0,4}[^\s;&|-][^\s;&|]*\s+)"
+    r"(?:-\S+\s+|\d[\w.:,-]*\s+|\w+=\S*+\s+){0,6}"
     r"|\b(?:sh|bash|zsh|dash|ksh)\s+-\w*c\s+[\"']\s*"
+    # `su -c 'cmd'` and `runuser -l app -c 'cmd'` run their string like `sh -c` (v19).
+    r"|\b(?:su|runuser)\s+(?:[^\s;&|]+\s+){0,4}?(?:-\w*c\s+|--command(?:=|\s+))[\"']?\s*"
+    r"|\bmachinectl\s+shell\s+(?:-\S+\s+){0,4}(?:[^\s;&|-][^\s;&|]*\s+)?"
+    # The remote command of `ssh [options] host cmd`, a container's command after
+    # `kubectl exec ... --` or `docker|podman exec [options] ctr`, and `find -exec cmd`
+    # (v19): the HTTP rules are command-position rules, so these must stay positions.
+    r"|\bssh\s+(?:(?-i:-[BbcDEeFIiJLlmOopQRSWw])\s*\S+\s+|(?-i:-[46AaCfGgKkMNnqsTtVvXxYy]+)\s+)"
+    r"{0,8}[^\s;&|-][^\s;&|]*\s+[\"']?\s*"
+    r"|\bkubectl(?:\s+[^\s|;&]+){0,8}?\s+exec\s[^|;&\n]{0,256}?\s--\s+"
+    r"|\b(?:docker|podman)\s+exec\s+(?:(?-i:-[ewu])\s+\S+\s+"
+    r"|--(?:env|env-file|user|workdir|detach-keys)\s+\S+\s+|-\S+\s+){0,8}[^\s;&|-][^\s;&|]*\s+"
+    r"|\s-(?:exec|execdir|ok|okdir)\s+"
     r")(?:/[\w./-]*/)?"
 )
 
@@ -818,11 +869,34 @@ _CONTROL_PLANE_CLIS = (
     r"|flyctl|heroku|vercel|netlify|firebase|supabase|wrangler|gh|glab|vault|consul|nomad"
     r"|helm"
 )
-# `release` and `run` also name command groups (`gh release view`, `gh run list`): followed
-# by a read subcommand they are not the changing verb.
+# `release` and `run` also name command groups (`gh release view`, `gh run list`, `gcloud
+# run services describe`): followed by a read subcommand, directly or after one group
+# word (v19), they are not the changing verb.
 _READ_NEXT = (
-    r"(?!\s+(?:list|ls|view|describe|get|show|status|watch|logs?|inspect|info)"
+    r"(?!\s+(?:[\w-]+\s+)?(?:list|ls|view|describe|get|show|status|watch|logs?|inspect|info)"
     r"(?=\s|$|[;&|)]))"
+)
+# Read and local subcommands (v19). The verb is looked for only before the first of these,
+# so a name after one is not taken as the verb: `gh pr view add-login-page`, `helm status
+# uninstall-hook`, `aws lambda get-function --function-name delete-old`. `checkout` and
+# `clone` change only the local checkout (`gh pr checkout`, `gh repo clone`); `gh pr
+# checkout --force` is Tier 2 (it resets the local branch). `logs` and `search` are not
+# here: they are also service names (`aws logs delete-log-group`, `az search`).
+_CP_READ = (
+    r"(?:list|ls|view|describe|get|show|status|watch|inspect|info|diff|checks|browse|history"
+    r"|wait|download|template|lint|cat|read|explain|checkout|clone)(?:-[\w-]+)?(?![^\s|;&])"
+)
+# Options whose value is a name (`--function-name delete-old`, `--label remove`, `-R
+# owner/repo`): the value is consumed with the option and is never the verb (v19).
+_CP_NAMED = (
+    r"(?:--(?:[\w-]+-)?names?|--labels?|--repo|(?-i:-R)|--title|--branch|--description"
+    r"|--query)(?![^\s|;&])"
+)
+# The words between a control-plane CLI and its verb: at most eight, none a read
+# subcommand, a name option taken with its value.
+_CP_WORDS = (
+    r"(?:\s+(?:" + _CP_NAMED + r"\s+[^\s|;&]+"
+    r"|(?!" + _CP_READ + r"|" + _CP_NAMED + r")[^\s|;&]+)){0,8}?\s+"
 )
 
 # Substrings that strongly imply an irreversible / high-blast action. Two groups:
@@ -849,13 +923,18 @@ _TIER3_COMMON_PATTERN = re.compile(
     # Power / run level via systemctl, and a sysrq write.
     r"systemctl\s+(?:reboot|poweroff|halt|kexec)\b|>\s*/proc/sysrq-trigger|"
     r"drop\s+database|drop\s+table|drop\s+schema|truncate\s+table|dropdatabase\s*\(|"
-    # HTTP DELETE (v18): an API call that removes a resource. The method is matched
-    # case-sensitively where the flag letter is overloaded (`-X` request, `-x` proxy).
-    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?delete\b|"
-    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
-    r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
+    # Rows and collections removed through a database client (v19): the client may be
+    # run inside a container (`docker exec db psql -c '...'`), so it is matched anywhere.
+    r"(?:psql|mysql|mariadb|sqlite3?|sqlcmd|duckdb|clickhouse(?:-client)?|cockroach|cqlsh"
+    r"|usql|pgcli|mycli|litecli|snowsql|trino|sqlplus)\b[^\n]{0,512}?"
+    r"\b(?:delete\s+from|truncate\s+(?:table\s+)?(?:only\s+)?(?!-)[\w\"`\[])|"
+    r"mongo(?:sh)?\b[^\n]{0,512}?\.(?:drop|deletemany|deleteone|remove|findoneanddelete)\s*\(|"
+    # The Windows cmdlets are often assigned (`$r = Invoke-RestMethod ...`), which is not
+    # a command position; their names are distinctive enough to match anywhere.
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?delete\b|"
     r"git\s+push\s+(?:\S+\s+){0,8}?(?:--force\b|-f\b|\+\S)|git\s+reset\s+--hard|"
+    # Deleting a remote branch or tag (v19): `--delete`, `-d`, or an empty source `:ref`.
+    r"git\s+push\s+(?:\S+\s+){0,8}?(?:--delete\b|-d\b|:[^\s:])|"
     r"userdel|deluser|gpasswd|"
     r"iptables\s+-F|nft\s+flush|"
     # `ip link ... down` only as a state change: `ip link show | grep down` is a read.
@@ -875,9 +954,27 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"passwd\s+\S|"
     # Cache wipe (v16), in command position like the other command names.
     r"redis-cli\b[^|;&\n]{0,128}?\bflush(?:all|db)\b|"
-    # Cloud and platform CLIs (v18): a delete-family verb within the first eight words.
-    r"(?:" + _CONTROL_PLANE_CLIS + r")(?:\.exe)?(?:\s+[^\s|;&]+){0,8}?\s+"
-    r"(?:delete|destroy|terminate|purge|drop|uninstall|deregister|deprovision|decommission"
+    # HTTP DELETE (v18): an API call that removes a resource. The method is matched
+    # case-sensitively where the flag letter is overloaded (`-X` request, `-x` proxy).
+    # Command position since v19: `grep -rn 'curl -X DELETE' docs/` only names one.
+    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?delete\b|"
+    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
+    r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
+    # IaC state and stacks removed without `destroy` (v19).
+    r"(?:terraform|tofu)(?:\s+[^\s|;&]+){0,4}?\s+(?:apply\b[^|;&\n]{0,256}?\s-destroy\b"
+    r"|state\s+rm\b|workspace\s+delete\b)|"
+    r"pulumi(?:\s+[^\s|;&]+){0,4}?\s+(?:stack\s+(?:rm|remove)\b|state\s+delete\b)|"
+    # rsync removing destination files that are not in the source (v19).
+    r"rsync\b[^|;&\n]{0,512}?\s--del(?:ete(?:-[\w-]+)?)?(?![\w-])|"
+    # A SQL statement that starts a line or follows `;` (a here-document, a batch).
+    r"(?:delete\s+from|truncate\s+(?:table\s+)?(?:only\s+)?(?!-)[\w\"`\[])|"
+    # Cloud and platform CLIs (v18): a delete-family verb within the first eight words,
+    # before any read subcommand and not as the value of a name option (v19).
+    r"(?:"
+    + _CONTROL_PLANE_CLIS
+    + r")(?:\.exe)?"
+    + _CP_WORDS
+    + r"(?:delete|destroy|terminate|purge|drop|uninstall|deregister|deprovision|decommission"
     r"|wipe|remove|rm|rb)(?:-[\w-]+)?(?=\s|$|[;&|)])|"
     # kubectl (v18): deleting what does not come back by itself. `kubectl delete pod`
     # (recreated by its controller) stays Tier 2.
@@ -895,9 +992,12 @@ _TIER3_COMMON_PATTERN = re.compile(
 # Keep the bounded intervening-token counts: an unbounded gap retries at every
 # repeated verb and can make matching quadratic when a flag does occur elsewhere.
 # Bare single-file deletes and Format-Table remain outside these Tier-3 rules.
+# `rm`: any short-option cluster holding r, R or f, or a long form, within the first 17
+# words (v19: also after another flag or an operand, `rm -v -rf`, `rm --verbose -r x`;
+# GNU rm reads options after operands too). Words stop at a separator, so the flag of a
+# later command (`rm -v x; grep -r y`) is not taken.
 _TIER3_FLAG_SOURCE = (
-    r"rm\s+-[rf]|rm\s+-[a-z]*f|"
-    r"rm\s+(?:\S+\s+){0,16}?--(?:recursive|force|no-preserve-root)\b|"
+    r"rm\s+(?:[^\s;&|]+\s+){0,16}?(?:-[a-z]*[rf]|--(?:recursive|force|no-preserve-root)\b)|"
     r"remove-item\b(?:\s+\S+){0,16}?\s+-(?:recurse|force)\b|"
     r"(?:del|erase|rd|rmdir)\b(?:\s+\S+){0,8}?\s+/[sq]\b"
 )
@@ -952,6 +1052,15 @@ _SENSITIVE_DEST = (
     r")"
 )
 
+# A `gh api graphql` read (v19): an inline `query=` field whose document starts with
+# `query` or `{`, with no `mutation` in the next 1024 characters and no `--input` body.
+# Its fields are sent in a POST, but a GraphQL query changes nothing. Bounded scans.
+_GH_GRAPHQL_READ = (
+    r"(?=[^|;&\n]{0,256}?\sgraphql(?=\s|$))(?![^|;&\n]{0,256}?\s--input\b)"
+    r"[^|;&\n]{0,256}?\s(?:(?-i:-f|-F)|--(?:raw-)?field)[=\s]+[\"']?query=[\"']?\s*"
+    r"(?:query\b|\{)(?![\s\S]{0,1024}?mutation)"
+)
+
 # Substrings that imply a stateful, visible change.
 TIER2_PATTERN = re.compile(
     r"(?imx)(?:(?<![\w])("
@@ -978,21 +1087,13 @@ TIER2_PATTERN = re.compile(
     r"(?:docker|podman)\s+(?:system|volume|image|container|network)\s+(?:prune|rm)\b|"
     r"(?:terraform|tofu)\s+apply|pulumi\s+up|git\s+clean\s+-\w*f|setenforce\b|"
     r"helm\s+(?:-\S+\s+){0,4}(?:install|upgrade|rollback)\b|"
-    # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body.
-    r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b|"
-    r"curl\b[^|;&\n]{0,256}?\s(?:(?-i:-d|-F|-T)(?![\w-])|--data(?:-[\w-]+)?\b|--json\b"
-    r"|--form(?:-string)?\b|--upload-file\b)|"
-    r"(?:https?|xh)\s+(?:-\S+\s+){0,6}(?:post|put|patch)(?=\s)|"
-    r"wget\b[^|;&\n]{0,256}?--(?:post-data|post-file|body-data|body-file"
-    r"|method[=\s]+[\"']?(?:post|put|patch)\b)|"
+    # The HTTP rules (v18) are in the command-position group below (v19); the Windows
+    # cmdlets stay here (see the Tier-3 table).
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?(?:post|put|patch)\b|"
-    r"gh\s+api\b[^|;&\n]{0,256}?(?:(?:-X|--method)[=\s]+[\"']?(?:post|put|patch)\b"
-    r"|\s(?-i:-f|-F)\s|--(?:raw-)?field\b)|"
-    # Remote content piped into an interpreter: unknowable, stateful at best.
-    r"(?:curl|wget)\b[^|\n]{0,512}\|\s*(?:sudo\s+(?:-\S+\s+)*)?"
-    r"(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|ruby|node)\b|"
     r"(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
     r"chown|chmod\s+-R|chmod\s+[0-7]{3,4}\s+/|"
+    # A recursive chmod with the flag after the mode (`chmod 000 -R /srv`, v19).
+    r"chmod\b[^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*R)|--recursive)(?![\w-])|"
     # `crontab -l` only lists (v16); installing, editing or removing a crontab is Tier 2.
     r"crontab\b(?!(?:\s+-u\s+\S+)?\s+-l\b)|ln\s+-s|mv\s+/|cp\s+-[a-z]*\s+/|sed\s+-i|tee\s+/etc/|"
     # Writes to persistence and system locations other than /etc (v16): a redirect or
@@ -1000,7 +1101,17 @@ TIER2_PATTERN = re.compile(
     # /root, /boot, /usr, /bin, /sbin, /lib*, /opt, /srv, /sys, /var/{spool,lib,www}.
     r">>?\s*" + _SENSITIVE_DEST + r"|tee\s+(?:-\w+\s+)*" + _SENSITIVE_DEST + r"|"
     r"git\s+(push|commit|merge|rebase)|"
-    r"ufw\s+(allow|deny|enable|disable)|"
+    # Local work discarded (v19): a deleted branch, a dropped stash, a checkout or
+    # restore over uncommitted changes. `git restore --staged` alone only unstages.
+    r"git\s+branch\s+(?:[^\s;&|]+\s+){0,4}?(?:--delete\b|-[a-z]*d\b)|"
+    r"git\s+stash\s+(?:clear|drop)\b|"
+    r"git\s+checkout\s+(?:[^\s;&|]+\s+){0,4}?(?:--(?=\s|$)|-f\b|--force\b"
+    r"|\.(?=\s|$|[;&|)]))|"
+    r"git\s+switch\b[^|;&\n]{0,256}?\s(?:-f|--force|--discard-changes)(?![\w-])|"
+    r"git\s+restore\b(?![^|;&\n]{0,256}?\s(?:--staged|(?-i:-[a-zA-Z]*S))(?![\w-]))|"
+    r"git\s+restore\b[^|;&\n]{0,256}?\s(?:--worktree|(?-i:-[a-zA-Z]*W))(?![\w-])|"
+    r"ufw\s+(?:--?[\w-]+\s+){0,2}(?:allow|deny|reject|limit|enable|disable|reset|delete"
+    r"|insert|prepend|route|default|reload|logging)\b|"
     r"ssh-copy-id|>\s*/etc/|>>\s*/etc/|"
     # --- Windows / PowerShell 7 (ADR 0011, WIN-1) ---
     # Service control (pwsh cmdlets + sc/net verbs), package install, firewall
@@ -1029,10 +1140,34 @@ TIER2_PATTERN = re.compile(
     r"|complete-reload\b|runtime-to-permanent\b|panic-(?:on|off)\b|lockdown-(?:on|off)\b)"
     r"|redis-cli\b[^|;&\n]{0,128}?\b(?:shutdown|config\s+set|replicaof|slaveof|debug"
     r"|script\s+flush|acl\s+(?:setuser|deluser))\b"
+    # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body. In
+    # command position since v19. `curl -G` sends its data in the URL of a GET.
+    r"|(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b"
+    r"|curl\b(?![^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*G)|--get)(?![\w-]))"
+    r"[^|;&\n]{0,256}?\s(?:(?-i:-d)(?![\w-])|--data(?:-[\w-]+)?\b)"
+    r"|curl\b[^|;&\n]{0,256}?\s(?:(?-i:-F|-T)(?![\w-])|--json\b|--form(?:-string)?\b"
+    r"|--upload-file\b)"
+    r"|(?:https?|xh)\s+(?:-\S+\s+){0,6}(?:post|put|patch)(?=\s)"
+    r"|wget\b[^|;&\n]{0,256}?--(?:post-data|post-file|body-data|body-file"
+    r"|method[=\s]+[\"']?(?:post|put|patch)\b)"
+    r"|gh\s+api\b[^|;&\n]{0,256}?(?:-X|--method)[=\s]+[\"']?(?:post|put|patch)\b"
+    r"|gh\s+api\b(?!" + _GH_GRAPHQL_READ + r")"
+    r"[^|;&\n]{0,256}?(?:\s(?-i:-f|-F)\s|--(?:raw-)?field\b)"
+    # Remote content piped into an interpreter: unknowable, stateful at best. Pretty-
+    # printing JSON with `python3 -m json.tool` runs no remote code (v19).
+    r"|(?:curl|wget)\b[^|\n]{0,512}\|\s*(?:sudo\s+(?:-\S+\s+)*)?"
+    r"(?:(?:ba|z|da|k)?sh\b|python[\d.]*+(?![\w.])(?!\s+-m\s+json\.tool(?![\w.-]))"
+    r"|perl\b|ruby\b|node\b)"
+    # `gh pr checkout --force` resets the local branch to the pull request (v19).
+    r"|gh\s+pr\s+checkout\b[^|;&\n]{0,256}?\s(?:-f|--force)(?![\w-])"
     # Cloud and platform CLIs (v18): a verb that creates or changes something. Read verbs
-    # (describe, list, get, show, view, status, ...) stay Tier 1.
-    r"|(?:" + _CONTROL_PLANE_CLIS + r")(?:\.exe)?(?:\s+[^\s|;&]+){0,8}?\s+"
-    r"(?:create|update|put|modify|set|start|stop|reboot|restart|attach|detach|scale|deploy"
+    # (describe, list, get, show, view, status, ...) stay Tier 1, and so does a name after
+    # one (v19).
+    r"|(?:"
+    + _CONTROL_PLANE_CLIS
+    + r")(?:\.exe)?"
+    + _CP_WORDS
+    + r"(?:create|update|put|modify|set|start|stop|reboot|restart|attach|detach|scale|deploy"
     r"|run" + _READ_NEXT + r"|apply|import|associate|disassociate|enable|disable|tag|untag"
     r"|add|copy|cp|mv|sync|patch|replace|resize|upgrade|rollback|install|merge|close|reopen"
     r"|edit|archive|transfer|rename|write|revoke|rotate|invoke|publish"
@@ -1060,7 +1195,13 @@ def matches_tier2(text: str) -> bool:
 # `runas` covers both `runas /user:Administrator …` and PowerShell's
 # `Start-Process … -Verb RunAs` (the `RunAs` verb token matches `\brunas\b`
 # case-insensitively) — the Windows analogue of sudo/doas/pkexec (ADR 0011).
-PRIV_ESC_PATTERN = re.compile(r"(?ix)\b(sudo|doas|pkexec|runas)\b")
+#
+# `su`, `run0`, `runuser` and `machinectl shell` (v19) count in command position only:
+# `cat /etc/pam.d/su` or a file called `su` is not a privilege change.
+PRIV_ESC_PATTERN = re.compile(
+    r"(?imx)\b(sudo|doas|pkexec|runas)\b"
+    r"|" + _CMD + r"(?:su|run0|runuser|machinectl\s+shell)(?![\w.-])"
+)
 
 # Commands whose effect the text does not show (v18, ADR 0022). The tier tables above see
 # command names and arguments; these name the ways a command hides what it runs, so the

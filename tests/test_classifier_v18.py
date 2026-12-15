@@ -495,6 +495,14 @@ def test_opaque_tier_setting_is_bounded() -> None:
         "gh api ",
         "eval ",
         "bash <( ",
+        # An assignment word repeated in one long word (v19, CL-1): quadratic in v18.
+        ";a=",
+        "&&a=",
+        "|a=",
+        "(a=",
+        "$(a=",
+        "`a=",
+        "\na=",
     ],
 )
 def test_new_patterns_stay_linear(unit: str) -> None:
@@ -507,6 +515,5 @@ def test_new_patterns_stay_linear(unit: str) -> None:
     assert elapsed < 3.0, f"{unit!r}: {elapsed:.1f}s, possible ReDoS regression"
 
 
-def test_patterns_version_is_18() -> None:
-    # At least 18: later releases bump it again (19: structure-preserving redaction).
+def test_patterns_version_is_at_least_18() -> None:
     assert int(patterns.PATTERNS_VERSION) >= 18
