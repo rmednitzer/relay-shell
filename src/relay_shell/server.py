@@ -2517,8 +2517,10 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         the scanned window, so widen ``lines`` to reach further back. Read-only,
         Tier 0: triage the audit trail (only denied calls, only one tool)
         without shelling into the host. The filters parse JSONL records (the
-        default ``RELAY_SHELL_AUDIT_FORMAT``). Returns the empty string if the log
-        is absent/empty or nothing in the window matches.
+        default ``RELAY_SHELL_AUDIT_FORMAT``). At most 8 MiB of the log is read per
+        call: when the requested records do not fit, the newest whole records that
+        do are scanned. Returns the empty string if the log is absent/empty or
+        nothing in the window matches.
         """
         # Clamp so a misconfigured client cannot ask for the whole log; the
         # wrapper's output budget is the second line of defence (even 1000

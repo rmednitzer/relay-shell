@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+A pre-1.0 minor release with behaviour changes (see Changed and Security): `guarded` refuses
+more destructive commands and more hidden code, a failed call sets the MCP `isError` flag,
+run-to-completion calls share a bounded execution lane, and redaction never hides shell
+structure. It includes every fix of the 2026-12-15 pre-release audit
+([audit pack](audit/2026-12-15-engagement.md)). 0.5.x receives no further fixes.
+Decisions in this release:
+
+- [ADR 0015](docs/adr/0015-signed-operator-approval.md): signed operator approval
+- [ADR 0016](docs/adr/0016-protocol-error-flag.md): the MCP error flag
+- [ADR 0017](docs/adr/0017-bounded-execution-lane.md): the bounded execution lane
+- [ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md): failure output and unknown outcomes
+- [ADR 0019](docs/adr/0019-shared-audit-chain.md): the shared audit chain
+- [ADR 0020](docs/adr/0020-confirmation-content-binding.md): confirmation content binding
+- [ADR 0021](docs/adr/0021-readiness-and-call-latency.md): readiness and call latency
+- [ADR 0022](docs/adr/0022-classifier-modern-surface.md): the classifier's modern surface
+
 ### Added
 
 - Redaction of more secret shapes: `*_PASS=`, `pass=` and `"pass":` (also in
@@ -2215,7 +2233,8 @@ All notable changes to this project are documented here. The format follows
   bundled logrotate config drops and restores the append-only attribute
   across rotation. See `docs/deployment.md` §6.
 
-[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/rmednitzer/relay-shell/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/rmednitzer/relay-shell/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rmednitzer/relay-shell/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rmednitzer/relay-shell/compare/v0.5.0...v0.5.1

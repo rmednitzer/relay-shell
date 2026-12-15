@@ -14,6 +14,17 @@ ongoing queue. When an item here is actioned, close it where its kind is tracked
 
 Severity order within each section: low before info; smaller effort first.
 
+## 2026-12-15 audit pass
+
+Pre-release audit for 0.6.0 ([`audit/2026-12-15-engagement.md`](audit/2026-12-15-engagement.md)).
+The reproduced findings were fixed in the pass (listed there). Everything below was **not**
+fixed, with the reason. `[V]` = reproduced by running code, `[R]` = verified by reading.
+
+| ID | Sev | Item | Effort | Why deferred / approach | Owner role |
+|----|-----|------|--------|-------------------------|------------|
+| SC-4 | MED | The documentation site is built from an unhashed `requirements-docs.txt` install `[V]` | S | A hash lock needs network access to generate; the exception, blast radius and follow-up are runbook backlog row L8. Approach: generate `requirements-docs.lock` with hashes, add it to Renovate and `pip-audit`, install with `--only-binary=:all: --require-hashes`. | maintainer |
+| AU-6r | LOW | Positional secrets are not redacted: `htpasswd -b`, `echo PW \| sudo -S`, `chpasswd`, `wpa_passphrase`, `curl -b` `[V]` | M | Outside the reproduced shapes; positional values need per-command rules that do not over-redact ordinary arguments. Approach: command-scoped rules as for `ssh-keygen -N`, each with near-miss tests. | maintainer |
+
 ## 2026-10-14 audit pass
 
 Full audit and streamlining pass ([`audit/2026-10-14-engagement.md`](audit/2026-10-14-engagement.md),
