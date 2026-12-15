@@ -248,11 +248,17 @@ __all__ = [
 #      `pkexec`, `ssh host`, `kubectl exec ... --`, `docker|podman exec ctr`, `watch`,
 #      `nsenter`, `unshare`, `systemd-run`, `strace`, `ltrace`, `parallel`, `chroot DIR`,
 #      `flock FILE`, `find -exec`, the keywords `then|do|else|elif|if|while|until|!|{`, and
-#      an assignment with a quoted value holding spaces (`A="x y" cmd`).
+#      an assignment with a quoted value holding spaces (`A="x y" cmd`). `ssh host` and the
+#      container `exec` forms count only where they run themselves: at a command start,
+#      after a wrapper, or within the first eight words of a command that is not a reader
+#      (`echo ssh host reboot` is data; `firejail ssh host reboot` is not). The `rm`, `git
+#      push --delete`, `git branch` and `git checkout` argument scans stop at an unescaped
+#      newline; a newline costs no more than `;` (it was one command start twice over).
 #      Over-classification closed: a name after a read subcommand of a control-plane CLI
 #      (`gh pr view add-login-page`, `helm status uninstall-hook`) or as the value of a name
 #      option (`--function-name delete-old`); `gh pr checkout` and `gh repo clone` are
-#      local; `| python3 -m json.tool`; `curl -G` with data; a `gh api graphql` query.
+#      local; `| python3 -m json.tool`; `curl -G` with data (not with `--next`/`-:`, which
+#      starts another transfer); a `gh api graphql` query.
 #      The HTTP rules still match anywhere: quoted text that names an HTTP write
 #      (`grep -rn 'curl -X DELETE' docs/`) stays over-classified rather than miss a write
 #      run by an unlisted wrapper (`sg -c`, `script -qc`, `firejail`, `busybox`).
@@ -793,40 +799,83 @@ MYSQL_COMPACT_PASSWORD_PATTERN = re.compile(r"(?<![A-Za-z0-9-])(?P<prefix>-p)(?!
 # `;` of a word like `;a=;a=;a=...` rescanned the rest of the word, which made each
 # command-position rule quadratic (2.6 s for 24 KB; a call may be 2 MiB). Each part of a
 # word is now scanned from a bounded number of separators.
+#
+# The whitespace after an assignment does not cross a newline (v19 review): `a=` at the end
+# of a line is a statement of its own, and the next line is a command start anyway (`^`).
+# Crossing it let every line start rescan the next six lines of `a=` (C4).
 _VALUE = r"(?:[^\s;&|(`\"']++|\"[^\"\n;&|(`]*+\"|'[^'\n;&|(`]*+'|[\"'])*+"
-_ASSIGN = r"\w+=" + _VALUE + r"(?:[;&|(`]" + _VALUE + r"){0,4}+\s+"
+_ASSIGN = r"\w+=" + _VALUE + r"(?:[;&|(`]" + _VALUE + r"){0,4}+[^\S\n]+"
 # Shell keywords after which a command starts (`if true; then reboot; fi`, `! cmd`).
 _KEYWORDS = r"(?:(?:then|do|else|elif|if|while|until|!|\{)\s+){0,3}"
+# Blanks or an escaped newline between the words of one command, never a bare newline (v19
+# review, C3). The class holds no literal space, so it also works in verbose patterns.
+_SP = r"(?:[^\S\n]|\\\r?\n)+"
+# One argument word and the blanks after it (C3), for the argument scans of `rm`, `git
+# push`, `git branch` and `git checkout`.
+_ARG = r"(?:[^\s;&|]+" + _SP + r")"
+# Where a command starts: the start of a line, a separator or a subshell opener, then
+# keywords and assignment words. Every pattern that uses `_CMD` is compiled with
+# MULTILINE, so `^` already matches after each newline; a newline in the class as well
+# made every line two starting points, each scanning the same assignments (v19 review, C4).
+_START = r"(?:^|[;&|(`]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
+# Commands whose words are data when they lead a segment (`echo ssh host reboot`, `grep -n
+# 'ssh host reboot' notes.md`), as in PRIV_ESC_READER_SEGMENT; see `_LEAD_WORDS`. Not when
+# the reader's output is piped into something that runs it (`echo 'ssh host reboot' | sh`,
+# `| at now`, `| xargs`): there the words are a program. The pipe is looked for up to the
+# first separator, `(`, `)` or backtick, so two such scans never read the same text.
+_READER = (
+    r"(?:/[\w./-]*/)?(?:grep|egrep|fgrep|zgrep|rg|ag|man|which|whereis|type|apropos|echo"
+    r"|printf|journalctl|locate)(?![\w.-])"
+    r"(?![^\n;&|(`)]{0,256}+\|\s*(?:\S*/)?(?:sudo\s+(?:-\S+\s+){0,4})?"
+    r"(?:(?:ba|z|da|k|mk|c|tc|fi)?sh|python[\d.]*|perl|ruby|node|php|xargs|source|eval|at"
+    r"|batch)(?![\w.-]))"
+)
+# Up to eight words of a command that is not a reader: the program that runs a remote or
+# container command may be any of them (`firejail ssh`, `torsocks ssh`, `sshpass -e ssh`,
+# `sg grp -c 'ssh`, `script -qc 'ssh`, `tmux new -d 'ssh`, `ssh jump ssh`), and no list of
+# such programs is complete. The words stop at a separator, `(`, `)` and a backtick.
+_LEAD_WORDS = r"(?!" + _READER + r")(?:[^\s;&|()`]+[^\S\n]+){1,8}?"
+# The remote command of `ssh [options] host cmd` and a container's command after `kubectl
+# exec ... --` or `docker|podman exec [options] ctr` (v19): the command-position rules apply
+# to what these run. The wrapper must itself be run (v19 review, C2): right after a command
+# start or a wrapper of `_CMD`, or after `_LEAD_WORDS` at a command start. Before, it
+# matched after any word, so `echo ssh host reboot` was Tier 3. `kubectl` takes the first
+# `exec` word as its subcommand, so a run of `exec` words is scanned once. Whitespace is
+# taken only after a quote: what precedes `_REMOTE` already ends in its own whitespace
+# run, and two adjacent runs would split a long run of blanks every possible way.
+_REMOTE = (
+    r"(?:[\"']\s*)?(?:/[\w./-]*/)?"
+    r"(?:ssh\s+(?:(?-i:-[BbcDEeFIiJLlmOopQRSWw])\s*\S+\s+|(?-i:-[46AaCfGgKkMNnqsTtVvXxYy]+)\s+)"
+    r"{0,8}[^\s;&|-][^\s;&|]*\s+[\"']?\s*"
+    r"|kubectl(?:\s+(?!exec\s)[^\s|;&]+){0,8}+\s+exec\s[^|;&\n]{0,256}?\s--\s+"
+    r"|(?:docker|podman)\s+exec\s+(?:(?-i:-[ewu])\s+\S+\s+"
+    r"|--(?:env|env-file|user|workdir|detach-keys)\s+\S+\s+|-\S+\s+){0,8}[^\s;&|-][^\s;&|]*\s+)"
+)
 _CMD = (
-    r"(?:(?:^|[;&|(`\n]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
-    # Privilege wrappers (v19: pkexec, run0, runuser): their own flags, the valued ones
-    # with their value, and VAR=val words, then the command they run.
-    r"|\b(?:sudo|doas|pkexec|run0|runuser)\s+(?:-[ugCphrtUT]\s+\S+\s+"
-    r"|--(?:user|group|chdir|setenv|machine|unit|slice|description|property|nice)\s+\S+\s+"
-    r"|-\S+\s+|\w+=\S*+\s+){0,6}"
-    r"|\b(?:exec|xargs|nohup|time|command|env)\s+(?:-\S+\s+|\w+=\S*+\s+){0,6}"
+    r"(?:"
+    + _START
     # Wrappers that take arguments (v16) count only where they start a command: `echo
     # timeout 5 reboot` and `man nice -n 10 reboot` do not run `timeout` or `reboot`.
     # v19: also watch, nsenter, unshare, systemd-run, strace, ltrace, parallel, and
     # chroot / flock with their directory or lock file.
-    r"|(?:^|[;&|(`\n]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
-    r"(?:/[\w./-]*/)?"
+    + r"(?:(?:/[\w./-]*/)?"
     r"(?:(?:nice|ionice|timeout|setsid|stdbuf|chrt|taskset|watch|nsenter|unshare|systemd-run"
     r"|strace|ltrace|parallel)\s+|(?:chroot|flock)\s+(?:-\S+\s+){0,4}[^\s;&|-][^\s;&|]*\s+)"
-    r"(?:-\S+\s+|\d[\w.:,-]*\s+|\w+=\S*+\s+){0,6}"
+    r"(?:-\S+\s+|\d[\w.:,-]*\s+|\w+=\S*+\s+){0,6})?"
+    r"(?:(?:" + _LEAD_WORDS + r")?" + _REMOTE + r")?"
+    # Privilege wrappers (v19: pkexec, run0, runuser): their own flags, the valued ones
+    # with their value, and VAR=val words, then the command they run.
+    r"|(?:\b(?:sudo|doas|pkexec|run0|runuser)\s+(?:-[ugCphrtUT]\s+\S+\s+"
+    r"|--(?:user|group|chdir|setenv|machine|unit|slice|description|property|nice)\s+\S+\s+"
+    r"|-\S+\s+|\w+=\S*+\s+){0,6}"
+    r"|\b(?:exec|xargs|nohup|time|command|env)\s+(?:-\S+\s+|\w+=\S*+\s+){0,6}"
     r"|\b(?:sh|bash|zsh|dash|ksh)\s+-\w*c\s+[\"']\s*"
     # `su -c 'cmd'` and `runuser -l app -c 'cmd'` run their string like `sh -c` (v19).
     r"|\b(?:su|runuser)\s+(?:[^\s;&|]+\s+){0,4}?(?:-\w*c\s+|--command(?:=|\s+))[\"']?\s*"
     r"|\bmachinectl\s+shell\s+(?:-\S+\s+){0,4}(?:[^\s;&|-][^\s;&|]*\s+)?"
-    # The remote command of `ssh [options] host cmd`, a container's command after
-    # `kubectl exec ... --` or `docker|podman exec [options] ctr`, and `find -exec cmd`
-    # (v19): the command-position rules apply to what these run.
-    r"|\bssh\s+(?:(?-i:-[BbcDEeFIiJLlmOopQRSWw])\s*\S+\s+|(?-i:-[46AaCfGgKkMNnqsTtVvXxYy]+)\s+)"
-    r"{0,8}[^\s;&|-][^\s;&|]*\s+[\"']?\s*"
-    r"|\bkubectl(?:\s+[^\s|;&]+){0,8}?\s+exec\s[^|;&\n]{0,256}?\s--\s+"
-    r"|\b(?:docker|podman)\s+exec\s+(?:(?-i:-[ewu])\s+\S+\s+"
-    r"|--(?:env|env-file|user|workdir|detach-keys)\s+\S+\s+|-\S+\s+){0,8}[^\s;&|-][^\s;&|]*\s+"
+    # `find -exec cmd` (v19).
     r"|\s-(?:exec|execdir|ok|okdir)\s+"
+    r")(?:" + _REMOTE + r")?"
     r")(?:/[\w./-]*/)?"
 )
 
@@ -943,7 +992,7 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?delete\b|"
     r"git\s+push\s+(?:\S+\s+){0,8}?(?:--force\b|-f\b|\+\S)|git\s+reset\s+--hard|"
     # Deleting a remote branch or tag (v19): `--delete`, `-d`, or an empty source `:ref`.
-    r"git\s+push\s+(?:\S+\s+){0,8}?(?:--delete\b|-d\b|:[^\s:])|"
+    r"git\s+push" + _SP + _ARG + r"{0,8}?(?:--delete\b|-d\b|:[^\s:])|"
     r"userdel|deluser|gpasswd|"
     r"iptables\s+-F|nft\s+flush|"
     # `ip link ... down` only as a state change: `ip link show | grep down` is a read.
@@ -999,8 +1048,15 @@ _TIER3_COMMON_PATTERN = re.compile(
 # words (v19: also after another flag or an operand, `rm -v -rf`, `rm --verbose -r x`;
 # GNU rm reads options after operands too). Words stop at a separator, so the flag of a
 # later command (`rm -v x; grep -r y`) is not taken.
+#
+# The words are separated by blanks or an escaped newline, never a bare newline (v19
+# review, C3): `rm -v x<newline>ls -f` is two commands. The version-18 forms (the flag
+# right after `rm`, and a long option within 16 words) are kept as they were, so no command
+# is classified lower than in version 18.
 _TIER3_FLAG_SOURCE = (
-    r"rm\s+(?:[^\s;&|]+\s+){0,16}?(?:-[a-z]*[rf]|--(?:recursive|force|no-preserve-root)\b)|"
+    r"rm\s+-[a-z]*[rf]|"
+    r"rm\s+" + _ARG + r"{1,16}?(?:-[a-z]*[rf]|--(?:recursive|force|no-preserve-root)\b)|"
+    r"rm\s+(?:\S+\s+){0,16}?--(?:recursive|force|no-preserve-root)\b|"
     r"remove-item\b(?:\s+\S+){0,16}?\s+-(?:recurse|force)\b|"
     r"(?:del|erase|rd|rmdir)\b(?:\s+\S+){0,8}?\s+/[sq]\b"
 )
@@ -1092,9 +1148,12 @@ TIER2_PATTERN = re.compile(
     r"helm\s+(?:-\S+\s+){0,4}(?:install|upgrade|rollback)\b|"
     # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body.
     # Matched anywhere, like the Tier-3 HTTP rules (see there). `curl -G` sends its data
-    # in the URL of a GET (v19).
+    # in the URL of a GET (v19), unless the command has more than one transfer: `--next`
+    # (`-:`) starts a transfer with options of its own, so `curl -G URL --next -d x URL`
+    # POSTs. With a transfer separator, data is Tier 2 wherever `-G` is (v19 review, C1).
     r"(?:curl|xh)\b[^|;&\n]{0,256}?(?:(?-i:-X)\s*|--request[=\s]+)[\"']?(?:post|put|patch)\b|"
-    r"curl\b(?![^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*G)|--get)(?![\w-]))"
+    r"curl\b(?!(?![^|;&\n]{0,256}?\s(?:--next|(?-i:-[a-zA-Z]*:))(?![^\s|;&]))"
+    r"[^|;&\n]{0,256}?\s(?:(?-i:-[a-zA-Z]*G)|--get)(?![\w-]))"
     r"[^|;&\n]{0,256}?\s(?:(?-i:-d)(?![\w-])|--data(?:-[\w-]+)?\b)|"
     r"curl\b[^|;&\n]{0,256}?\s(?:(?-i:-F|-T)(?![\w-])|--json\b|--form(?:-string)?\b"
     r"|--upload-file\b)|"
@@ -1123,9 +1182,9 @@ TIER2_PATTERN = re.compile(
     r"git\s+(push|commit|merge|rebase)|"
     # Local work discarded (v19): a deleted branch, a dropped stash, a checkout or
     # restore over uncommitted changes. `git restore --staged` alone only unstages.
-    r"git\s+branch\s+(?:[^\s;&|]+\s+){0,4}?(?:--delete\b|-[a-z]*d\b)|"
+    r"git" + _SP + r"branch" + _SP + _ARG + r"{0,4}?(?:--delete\b|-[a-z]*d\b)|"
     r"git\s+stash\s+(?:clear|drop)\b|"
-    r"git\s+checkout\s+(?:[^\s;&|]+\s+){0,4}?(?:--(?=\s|$)|-f\b|--force\b"
+    r"git" + _SP + r"checkout" + _SP + _ARG + r"{0,4}?(?:--(?=\s|$)|-f\b|--force\b"
     r"|\.(?=\s|$|[;&|)]))|"
     r"git\s+switch\b[^|;&\n]{0,256}?\s(?:-f|--force|--discard-changes)(?![\w-])|"
     r"git\s+restore\b(?![^|;&\n]{0,256}?\s(?:--staged|(?-i:-[a-zA-Z]*S))(?![\w-]))|"

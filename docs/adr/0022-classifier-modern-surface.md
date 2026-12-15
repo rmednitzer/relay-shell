@@ -256,7 +256,10 @@ heuristic over text.
 - **HTTP reads** (UCA-3): `| python3 -m json.tool` after curl or wget is no longer a
   program piped into an interpreter (this decision already listed it as benign for the
   opaque floor; the Tier-2 pipe rule did not follow). `curl -G` / `--get` sends `-d` and
-  `--data*` in the URL of a GET; `-T`, `-F` and `--json` still count. A `gh api graphql`
+  `--data*` in the URL of a GET; `-T`, `-F` and `--json` still count. The exemption does
+  not apply when the command has a transfer separator (`--next` or `-:`): each transfer
+  has its own options, so `curl -G URL --next -d x URL` POSTs and is Tier 2 (review; it
+  was Tier 1, below version 18). A `gh api graphql`
   call is a read when an inline `query=` field starts with `query` or `{`, the next 1024
   characters hold no `mutation`, and no `--input` body is given; a `-F query=@file` is not
   read and stays Tier 2.
@@ -275,6 +278,17 @@ heuristic over text.
   `nsenter`, `unshare`, `systemd-run`, `strace`, `parallel`, `chroot DIR`, `flock FILE`,
   `pkexec`, `run0`, `runuser`, `su -c`, the keywords `then`, `do`, `else`, `!` and `{`,
   and an assignment with a quoted value (`A="x y" cmd`). These only raise tiers.
+  `ssh host` and the container `exec` forms are followed only where they run themselves
+  (review): at a command start, after one of the wrappers above, or within the first
+  eight words of a command that does not only read or print (`echo`, `printf`, `grep`,
+  `man`, ...), unless that reader's output is piped into a shell, an interpreter, `xargs`
+  or `at`. So `echo ssh host reboot` and `grep -n 'ssh host reboot' docs/runbook.md` are
+  Tier 1 (version 18: 1), while under any other leading program (`sg grp -c '...'`,
+  `script -qc '...'`, `firejail`, `busybox`, `torsocks`, `sshpass -e`, `tmux new -d
+  '...'`) `ssh host reboot` stays Tier 3. Every command of the version-18 fixture keeps
+  its tier. The argument scans of `rm`, `git push --delete`, `git branch` and `git
+  checkout` no longer cross a bare newline (`git branch --list<newline>ls -d .` is Tier 1);
+  an escaped newline still joins the words.
 - **Trace.** SC-1: `tests/test_classifier_v19.py::test_irreversible_forms_are_tier3`,
   `test_local_discards_and_firewall_resets_are_tier2`, `test_changing_verbs_keep_their_tier`,
   `test_http_writes_keep_their_tier`. SC-5: `test_read_subcommands_with_verb_like_names_stay_tier1`,
@@ -284,10 +298,17 @@ heuristic over text.
   (2,132 wrapper x command combinations, the test suite's string literals the redactor
   leaves alone, the CL-13/CL-14 cases) with their version-18 tiers vendored in
   `tests/fixtures/classifier_v18_tiers.json`; only 19 listed reads are lower. Also
-  `test_quoted_write_text_is_an_accepted_over_classification`. SC-8:
-  `test_new_rules_stay_linear` (every new rule on 200 KB of repeated units).
+  `test_quoted_write_text_is_an_accepted_over_classification`,
+  `test_curl_get_exempts_no_data_of_another_transfer`,
+  `test_wrapped_remote_commands_keep_their_tier` (31 wrappers x 3 remote forms),
+  `test_remote_wrappers_named_by_a_reader_are_data`, `test_argument_scans_stop_at_a_newline`.
+  SC-8: `test_new_rules_stay_linear` (every new rule on 200 KB of repeated units) and
+  `test_a_newline_costs_no_more_than_a_semicolon` (a newline-separated input cost three
+  times a `;`-separated one: each line was two command starts).
 - **Residuals.** A GraphQL document longer than 1024 characters before its `mutation`
   reads as a query. A SQL statement in a file (`psql -f cleanup.sql`, `mysql < x.sql`) is
   not read. Quoted text that names an HTTP write (`grep`, `echo`, `man`, `git log --`)
   is over-classified as the write (accepted, see above). A read stop word used as a group name (none known among the listed CLIs)
-  would hide the verb after it.
+  would hide the verb after it. An `ssh host` more than eight words into a command led by
+  an unlisted wrapper is not followed. With `--next` in a curl command, a `-G` transfer's
+  data is Tier 2 too (accepted over-classification).

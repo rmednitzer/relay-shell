@@ -199,22 +199,45 @@ This note extends the 2026-10-14 STPA trace; the IDs are reused.
   separator characters, so each part of a word is scanned by a bounded number of starts.
   Verified by `tests/test_classifier_v18.py::test_new_patterns_stay_linear` (new `;a=`,
   `&&a=`, `|a=`, `(a=`, `$(a=`, backtick and newline units) and
-  `tests/test_classifier_v19.py::test_assignment_runs_are_linear`.
+  `tests/test_classifier_v19.py::test_assignment_runs_are_linear`. A newline cost three
+  times a `;` (`\na=` 1.9 s for 200 KB against 0.6 s, over the 3 s bound on CI): `^`
+  under MULTILINE and a newline in the separator class made every line two command
+  starts, and the whitespace after an assignment ran into the next line, so each start
+  scanned six lines. A newline is now one start (`^`) and an assignment's whitespace stays
+  on its line, with no tier change (0.4 s;
+  `test_a_newline_costs_no_more_than_a_semicolon`).
 - **UCA-1 (not provided), new instances.** `rm -v -rf`, `rm --verbose -r`, `rm -vr` (the
   rule wanted the r/f flag first); `su -c 'reboot'`, `run0 reboot`, `runuser -u x --
   reboot` (not wrappers, not privilege); `git branch -D`, `git checkout -- .`, `git stash
   clear`, `chmod 000 -R`, `ufw reset`; `terraform state rm`, `rsync --delete`, `psql -c
   'DELETE FROM ...'`. SC-1 now covers them: an `rm` short-option cluster holding r/R/f, or
-  a long form, anywhere in its first 17 words of the same command; `su`, `run0`, `runuser`
+  a long form, anywhere in its first 17 words of the same command (words separated by
+  blanks or an escaped newline, not by a bare newline); `su`, `run0`, `runuser`
   and `machinectl shell` are privilege escalation in command position, and what they (and
   `pkexec`, `ssh host`, `kubectl exec ... --`, `docker exec`, `watch`, `nsenter`,
   `unshare`, `systemd-run`, `strace`, `parallel`, `chroot DIR`, `flock FILE`, `find -exec`)
   run is in command position, as is a command after `then`, `do`, `else`, `!` or `{`, or
   after an assignment whose quoted value holds spaces (`A="x y" cmd`). Verified by the Tier-3 and Tier-2 groups of
-  `tests/test_classifier_v19.py`.
+  `tests/test_classifier_v19.py`. Review: the `curl -G` read exemption covered the data of
+  every transfer in the command, so `curl -G URL --next -d x URL` (a POST) was Tier 1;
+  with `--next` or `-:` in the command it no longer applies
+  (`test_curl_get_exempts_no_data_of_another_transfer`).
 - **UCA-2 (provided unsafely), new instances.** A `su` that is only a file name (`cat
   /etc/pam.d/su`) must not escalate, so the new privilege names count in command position
-  only (SC-2; `test_privilege_wrapper_names_as_data_stay_tier1`).
+  only (SC-2; `test_privilege_wrapper_names_as_data_stay_tier1`). Review: `ssh host`,
+  `kubectl exec ... --` and `docker|podman exec ctr` matched after any word, so `echo ssh
+  host reboot` and `grep -n 'ssh host reboot' docs/runbook.md` were Tier 3. They now count
+  where they run themselves: at a command start, after a wrapper of the command-position
+  rule, or within the first eight words of a command that does not only read or print
+  (`echo`, `printf`, `grep`, `man`, ... as in the privilege reader rule). Any other leading
+  program counts, so the forms no list holds keep their tier (`firejail`, `busybox`,
+  `torsocks`, `sshpass -e`, `sg grp -c '...'`, `script -qc '...'`, `tmux new -d '...'`),
+  and a reader piped into something that runs its output (`echo '...' | sh`, `| at now`,
+  `| xargs`) is not data (`test_wrapped_remote_commands_keep_their_tier`,
+  `test_remote_wrappers_named_by_a_reader_are_data`). The argument scans of `git branch`,
+  `git checkout` and `git push --delete` crossed a newline into the next command (`git
+  branch --list<newline>ls -d .` was Tier 2); they stop at an unescaped newline
+  (`test_argument_scans_stop_at_a_newline`).
 - **Residuals.** A recursive `rm` or an HTTP write named in quoted text (`git log --
   'rm -rf'`, `grep -rn 'curl -X DELETE' docs/`) is still Tier 2 or 3, an accepted
   over-classification (H-2): the same text is a command under a wrapper the classifier
@@ -222,4 +245,10 @@ This note extends the 2026-10-14 STPA trace; the IDs are reused.
   toward the higher tier. A correction never lowers a write that version 18 caught
   (`tests/test_classifier_v19.py::test_no_tier_is_lower_than_v18_except_the_listed_reads`). An assignment value with more than four separator characters is not skipped,
   so the command after it is not in command position. Wrappers outside the listed ones
-  (`sg`, `script -c`, `firejail`, `busybox`) are not followed by the command-name rules.
+  (`sg`, `script -c`, `firejail`, `busybox`) are not followed by the command-name rules,
+  except into `ssh host` or a container `exec`. An `ssh host` more than eight words into a
+  command led by an unlisted wrapper is not followed. A reader's quoted text that names
+  `ssh host reboot` and is run by other means than a pipe from that reader (`at now <<<
+  '...'`) is data to the classifier. `find -exec` still counts after any word (`echo find
+  . -exec reboot` is Tier 3, accepted). The version-18 `rm` long-option scan is kept as it
+  was, so `rm x; ls --force` stays Tier 3 (accepted, SC-10).

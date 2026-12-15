@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from relay_shell import patterns
-from relay_shell.policy import BASIS_PRIVILEGE, Policy, Tier
+from relay_shell.policy import BASIS_PRIVILEGE, Policy, Tier, assess
 
 _GUARDED = Policy("guarded")
 
@@ -452,3 +452,147 @@ def test_no_tier_is_lower_than_v18_except_the_listed_reads() -> None:
         if now < v18:
             lowered[command] = now
     assert lowered == _LOWERED_ON_PURPOSE
+
+
+# --- review: curl transfers, remote wrappers named as data, newlines, newline cost -----
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -G https://example.com/a --next -d x https://example.com/b",
+        "curl -G https://example.com/a -: -d x https://example.com/b",
+        "curl -sG https://example.com/a -d q=1 --next -G https://example.com/b -d y",
+        "curl -d x https://example.com/a --next -G https://example.com/b",
+    ],
+)
+def test_curl_get_exempts_no_data_of_another_transfer(command: str) -> None:
+    # C1: `--next` (`-:`) starts a transfer with its own options, so a `-G` of one
+    # transfer does not make the data of another a GET query.
+    assert tier(command) is Tier.STATEFUL
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ssh host reboot",
+        "grep -n 'ssh host reboot' docs/runbook.md",
+        "echo 'ssh host reboot'",
+        "printf '%s\\n' 'ssh -p 2222 host.example.com shutdown -h now'",
+        "man ssh host reboot",
+        "echo docker exec ctr reboot",
+        "grep -c 'podman exec -it ctr useradd bob' notes.md",
+        "echo ssh host useradd bob",
+    ],
+)
+def test_remote_wrappers_named_by_a_reader_are_data(command: str) -> None:
+    # C2: `ssh host` and `docker|podman exec ctr` lead a command only where they run.
+    assert tier(command) is Tier.REVERSIBLE
+
+
+_REMOTE_PREFIXES = [
+    ("", ""),
+    ("sudo ", ""),
+    ("sudo -u root ", ""),
+    ("env ", ""),
+    ("env -i ", ""),
+    ("nice -n 10 ", ""),
+    ("timeout 5 ", ""),
+    ("sg docker -c '", "'"),
+    ("script -qc '", "' /dev/null"),
+    ("su -c '", "'"),
+    ("runuser -u app -- ", ""),
+    ("runuser -l app -c '", "'"),
+    ("firejail ", ""),
+    ("busybox ", ""),
+    ("bash -c '", "'"),
+    ("sudo sh -c '", "'"),
+    ("ssh jump.example.com '", "'"),
+    ("ssh jump.example.com ", ""),
+    ("cd /tmp && ", ""),
+    ("if true; then ", "; fi"),
+    ("A=1 ", ""),
+    ("xargs -I{} ", ""),
+    ("watch '", "'"),
+    ("torsocks ", ""),
+    ("proxychains4 -q ", ""),
+    ("sshpass -e ", ""),
+    ("faketime '2020-01-01 10:00' ", ""),
+    ("eval '", "'"),
+    ("tmux new -d '", "'"),
+    ("echo '", "' | sh"),
+    ("echo '", "' | at now"),
+]
+
+
+@pytest.mark.parametrize(("prefix", "suffix"), _REMOTE_PREFIXES)
+@pytest.mark.parametrize(
+    "inner",
+    [
+        "ssh host.example.com reboot",
+        "docker exec ctr reboot",
+        "kubectl exec -n prod api-0 -- reboot",
+    ],
+)
+def test_wrapped_remote_commands_keep_their_tier(prefix: str, suffix: str, inner: str) -> None:
+    # C2: what runs the remote or container command is a command, under any wrapper.
+    assert tier(f"{prefix}{inner}{suffix}") is Tier.IRREVERSIBLE
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch --list\nls -d .",
+        "git checkout main\nls -f .",
+        "git checkout main\necho .",
+        "rm -v ./x\nls -f",
+    ],
+)
+def test_argument_scans_stop_at_a_newline(command: str) -> None:
+    # C3: a newline ends the command; the next line's flags are not its arguments.
+    assert tier(command) is Tier.REVERSIBLE
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("git push origin main\nls -d .", Tier.STATEFUL),
+        ("git branch --list \\\n -d feature", Tier.STATEFUL),
+        ("git checkout main \\\n -- src/app.py", Tier.STATEFUL),
+        ("rm -v ./x \\\n -rf", Tier.IRREVERSIBLE),
+        # The version-18 `rm` forms are kept, so neither is lower than in version 18.
+        ("rm\n-rf /srv/data", Tier.IRREVERSIBLE),
+        ("rm ./x; ls --force", Tier.IRREVERSIBLE),
+    ],
+)
+def test_a_newline_ends_a_command_and_a_continuation_does_not(command: str, expected: Tier) -> None:
+    assert tier(command) is expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["git branch --list \\\n -d feature", "git checkout main\\\n-- src/app.py"],
+)
+def test_patterns_read_an_escaped_newline_as_a_blank(text: str) -> None:
+    # The policy removes line continuations first; the patterns alone accept them too.
+    assert patterns.matches_tier2(text)
+
+
+def _cost(unit: str) -> float:
+    payload = unit * (100_000 // len(unit))
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        assess("shell_exec", payload)
+        for _name, pattern in patterns.OPAQUE_PATTERNS:
+            pattern.search(payload)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def test_a_newline_costs_no_more_than_a_semicolon() -> None:
+    # C4: `^` (MULTILINE) and a newline in the separator class both started a command at
+    # every line, and the whitespace after an assignment crossed into the next line, so
+    # `\na=` cost three times `;a=`. A ratio, so the check does not depend on the machine.
+    newline, semicolon = _cost("\na="), _cost(";a=")
+    assert newline < 1.5 * semicolon, f"\\n: {newline:.2f}s, ;: {semicolon:.2f}s"
