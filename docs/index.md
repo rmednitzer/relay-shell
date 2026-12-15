@@ -21,7 +21,9 @@ settings no command is refused for what it does. What it adds is a record and a 
   heuristic: a call without a notice is not thereby safe.
 - **Refusal is opt-in:** `guarded` and `readonly` modes, a deny list and a Tier-3
   confirmation step are available and all off by default.
-- **Resource bounds:** configured input/output caps, session/forward limits and
+- **Resource bounds:** configured input/output caps, session/forward limits,
+  a cap on concurrently running one-shot calls (further calls wait, up to a bounded
+  queue past which a call is refused without running) and
   one-shot command timeouts. Persistent sessions have no maximum lifetime; SFTP
   transfers default to no per-call deadline. The SSH cache cap can be exceeded
   temporarily when every connection is in use. See the [resource model](architecture.md#concurrency-and-resource-model).

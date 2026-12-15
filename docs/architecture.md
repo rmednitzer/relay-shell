@@ -16,6 +16,7 @@ MCP client (Claude / Inspector / SDK)
         v
    Relay.run()  ── policy.check ──> tier + admit/deny      (size gate, then deny list)
         |        ── redaction ───> audit args
+        |        ── lane ────────> wait for an execution slot (run-to-completion tools only)
         |        ── work() ──────> the actual operation
         |        ── truncate ────> output budget
         |        ── audit.record > one JSONL line (hash of output, never body)
@@ -55,6 +56,14 @@ Every tool body is identical in shape (`Relay.run`):
    the exact same call from the same authenticated client; a confirmed re-issue proceeds and is tagged
    `action=confirm_execute` ([ADR 0009](adr/0009-tier3-confirmation-broker.md)).
    Layered *after* the deny/mode check, never a bypass; default off skips the step entirely.
+2b. **Queue** - a run-to-completion call (`shell_exec`, `shell_script`, `ssh_exec`,
+   `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) takes one of
+   `RELAY_SHELL_MAX_CONCURRENT_CALLS` execution slots, waiting in arrival order when all are
+   held. At most `RELAY_SHELL_MAX_QUEUED_CALLS` wait; a call past that is refused
+   (`action=queue_full`) before anything of it is retained. Every other tool skips this step,
+   so it never waits. A call cancelled while waiting is audited `action=cancelled_queued` and
+   never runs. The slot is
+   held through step 3 only ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 3. **Execute** - the work coroutine runs. `RelayError` and any other exception
    are converted to a bounded `[ERROR: ...]` string; nothing propagates into
    the transport.
@@ -68,7 +77,7 @@ Every tool body is identical in shape (`Relay.run`):
 5. **Audit** - one JSON line: timestamp, tool, tier, denied flag, redacted and
    length-bounded args, SHA-256 of the final output, output byte length, exit
    code, plus `request_id`, `client_id` and an `action` marker (`intent`, `confirm_plan`,
-   `confirm_execute`, `cancelled`) when set. The output body is never written. With
+   `confirm_execute`, `cancelled`, `cancelled_queued`, `queue_full`) when set. The output body is never written. With
    `RELAY_SHELL_AUDIT_CHAIN=true` the line additionally carries `seq`/`prev`/`chain`
    for tamper-evidence ([ADR 0007](adr/0007-audit-hash-chain.md)); default off
    keeps the record byte-identical.
@@ -125,6 +134,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter + gauge registry rendered at `GET /metrics` (HTTP only). |
+| `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
 | `seccomp` | Opt-in, audit-only seccomp-notify channel: a version-pinned BPF filter + per-spawn supervisor that appends `syscall_notify` lines for a spawned child's syscalls, never blocking. Covers one-shot executors and local PTY sessions (the transport adopts the monitor for the session's lifetime). `CAP_SYS_ADMIN`-gated, Linux/`x86_64` ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)). |
 | `errors` | Error types and the uniform `[ERROR: ...]` formatter. |
 | `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
@@ -154,6 +164,7 @@ The main `Relay.run` steps above correspond to specific call sites in
 |------|-------|
 | 1 Identify | `_ctx_ids(ctx)` (`request_id` from `Context`, `client_id` from `get_access_token()`). |
 | 2 Classify + admit | the `max_input` length check, then `self.policy.check(tool, policy_text, min_tier)` from `policy.Policy.check`. |
+| 2b Queue | `await lane.acquire()` (from `lanes.ExecutionLane`) when `tool in EXECUTION_LANE_TOOLS`; `lane.release()` in the `finally` around step 3. |
 | 3 Execute | `await work()` - the per-tool coroutine captured by the wrapper. |
 | 4 Bound | `truncate(body, self.clamp_output(max_output))` from `util.truncate`. |
 | 5 Audit | `self.audit.record(...)` from `audit.AuditLogger.record`. |
@@ -187,6 +198,12 @@ produced.
   connection evicts the least-recently-used entry not in use, and a cache whose entries are
   all in use (sessions, forwards, running calls) exceeds the cap briefly rather than drop a
   live connection. `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
+- `Relay.run()` admits run-to-completion calls through one FIFO execution lane of
+  `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32) slots after the policy and confirmation
+  gates, with at most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) waiters; the slot covers
+  `work()` only. Session, listing, diagnostic and confirmation tools
+  bypass the lane, so they answer while it is full
+  ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 - One-shot command tools clamp timeouts and output to the configured limits.
   SFTP transfers default to `timeout=0` (no per-call deadline); positive transfer
   timeouts are clamped. Persistent PTY lifetime is governed by explicit closure

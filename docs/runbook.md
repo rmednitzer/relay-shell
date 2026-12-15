@@ -216,6 +216,8 @@ RELAY_SHELL_MAX_TIMEOUT=900 \
 RELAY_SHELL_MAX_OUTPUT_HARD=1048576 \
 RELAY_SHELL_MAX_SESSIONS=64 \
 RELAY_SHELL_MAX_FORWARDS=64 \
+RELAY_SHELL_MAX_CONCURRENT_CALLS=32 \
+RELAY_SHELL_MAX_QUEUED_CALLS=64 \
 python -c "
 import asyncio
 from relay_shell.config import Settings
@@ -334,6 +336,7 @@ Use for every PR, your own or external.
 | Module               | First thing to check                                                                              |
 |----------------------|---------------------------------------------------------------------------------------------------|
 | `server.py`          | Every new tool goes through `Relay.run()`. No tool ever raises into the transport.                |
+| `lanes.py`           | `EXECUTION_LANE_TOOLS` holds only run-to-completion tools; nothing that inspects or stops work (`session_*`, `server_info`, `audit_tail`, `operation_confirm`, forward close) joins it. In `Relay.run()` admission stays after every policy and confirmation gate, and `release()` stays in the `finally` around `work()` (ADR 0017). |
 | `outcome.py`         | Every `Relay.run()` path that refuses, plans a confirmation, contains a failure or returns a documented failure string marks the call failed, and no completed call does; `RelayMCPServer.call_tool` only flips `is_error`, never the content (ADR 0016). |
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
 | `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. |

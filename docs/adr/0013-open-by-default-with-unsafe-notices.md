@@ -58,7 +58,9 @@ record, and the request is the scope.
    long work belongs in `shell_spawn`/`ssh_spawn`), `RELAY_SHELL_MAX_SESSIONS` and
    `RELAY_SHELL_MAX_FORWARDS`, the output cap (truncation, not refusal), and the startup
    refusal of an unauthenticated non-loopback HTTP listener unless
-   `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`.
+   `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true`. Since ADR 0017,
+   `RELAY_SHELL_MAX_CONCURRENT_CALLS` can delay a run-to-completion call until a slot is
+   free, and `RELAY_SHELL_MAX_QUEUED_CALLS` refuses one when that many calls already wait.
 
 Rejected alternatives: **no change** (leaves the posture implicit and the caller uninformed);
 **a warning field in a structured result** (the tools return text, and every client already

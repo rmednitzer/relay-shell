@@ -42,7 +42,15 @@ from .broker import ConfirmationBroker
 from .config import Settings, get_settings
 from .errors import RelayError, fmt_exc
 from .inventory import Inventory
-from .metrics import ACTIVE_FORWARDS, ACTIVE_SESSIONS, AUDIT_DEGRADED, Metrics
+from .lanes import EXECUTION_LANE_TOOLS, ExecutionLane, LaneFull
+from .metrics import (
+    ACTIVE_FORWARDS,
+    ACTIVE_SESSIONS,
+    AUDIT_DEGRADED,
+    EXECUTION_IN_FLIGHT,
+    EXECUTION_QUEUED,
+    Metrics,
+)
 from .notices import (
     attach_notices,
     call_notices,
@@ -488,6 +496,19 @@ def _policy_text_ssh_keyscan(hosts: str) -> str:
     return _augment_probe_with_ips(hosts)
 
 
+# Audit output of a call whose caller went away while it waited for an execution
+# slot (ADR 0017): it never started, so it has no effects.
+_CANCELLED_QUEUED = "[CANCELLED - not started: queued for an execution slot]"
+
+
+def _queue_full_text(max_queued: int) -> str:
+    """Result of a call refused because the execution lane's queue is full (ADR 0017)."""
+    return (
+        f"[REFUSED - not started: every execution slot is busy and {max_queued} calls "
+        "already wait (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]"
+    )
+
+
 class Relay:
     """Holds shared state and runs every tool through the audited path."""
 
@@ -530,6 +551,10 @@ class Relay:
         self.metrics.register_gauge(ACTIVE_SESSIONS, lambda: float(self.sessions.count()))
         self.metrics.register_gauge(ACTIVE_FORWARDS, lambda: float(self.ssh.forward_count()))
         self.metrics.register_gauge(AUDIT_DEGRADED, lambda: 1.0 if self.audit.degraded else 0.0)
+        # Run-to-completion calls share one bounded, FIFO execution lane (ADR 0017).
+        self.lane = ExecutionLane(settings.max_concurrent_calls, settings.max_queued_calls)
+        self.metrics.register_gauge(EXECUTION_IN_FLIGHT, lambda: float(self.lane.in_flight))
+        self.metrics.register_gauge(EXECUTION_QUEUED, lambda: float(self.lane.queued))
         # Announce the seccomp-notify channel status once, so an operator who set
         # RELAY_SHELL_SECCOMP_NOTIFY learns whether it engaged (or why it no-ops).
         if settings.seccomp_notify:
@@ -683,58 +708,108 @@ class Relay:
                 mark_failed()
                 return body
 
-        if self.settings.audit_intent:
-            # Write-ahead record (opt-in): the executed-command trail survives a
-            # relay crash or SIGKILL between here and the completion record.
-            self.audit.record(
-                tool=tool,
-                args=red,
-                output="",
-                exit_code=None,
-                tier=int(decision.tier),
-                request_id=request_id,
-                client_id=client_id,
-                action="intent",
-            )
-
-        errored = False
-        # Activate the per-call seccomp-notify monitor (ADR 0006) for work(). None
-        # unless the channel is enabled and supported; executors consult it when
-        # they spawn a child. A ContextVar isolates concurrent calls without
-        # threading the monitor through every work closure. Whoever arms the
-        # monitor stops it: the one-shot executor (shelltools) when the child is
-        # reaped, a PTY transport (sessions) at session close (B-026).
-        monitor = self._seccomp_monitor(request_id)
-        token = seccomp.set_active(monitor)
+        # Execution lane (ADR 0017): a run-to-completion call waits here, after every
+        # policy and confirmation gate, until fewer than RELAY_SHELL_MAX_CONCURRENT_CALLS
+        # such calls run. Other tools never wait. A waiter holds its arguments, so at
+        # most RELAY_SHELL_MAX_QUEUED_CALLS may wait; a call past that is refused before
+        # anything is retained. The waiter is counted as it joins the queue.
+        lane = self.lane if tool in EXECUTION_LANE_TOOLS else None
+        if lane is not None:
+            try:
+                await lane.acquire(on_wait=self.metrics.inc_execution_queued)
+            except LaneFull:
+                # Nothing ran. A confirmation token consumed above stays consumed
+                # (fails closed), as for a call cancelled while it waited.
+                body = _queue_full_text(lane.max_queued)
+                self.audit.record(
+                    tool=tool,
+                    args=red,
+                    output=body,
+                    exit_code=None,
+                    tier=int(decision.tier),
+                    request_id=request_id,
+                    client_id=client_id,
+                    action="queue_full",
+                )
+                self.metrics.inc_tool_call(
+                    tool=tool, tier=int(decision.tier), mode=mode, outcome="queue_full"
+                )
+                mark_failed()
+                return body
+            except asyncio.CancelledError:
+                # The caller went away before the call started: nothing ran. A
+                # confirmation token consumed above stays consumed (fails closed).
+                self.audit.record(
+                    tool=tool,
+                    args=red,
+                    output=_CANCELLED_QUEUED,
+                    exit_code=None,
+                    tier=int(decision.tier),
+                    request_id=request_id,
+                    client_id=client_id,
+                    action="cancelled_queued",
+                )
+                self.metrics.inc_tool_call(
+                    tool=tool, tier=int(decision.tier), mode=mode, outcome="cancelled_queued"
+                )
+                raise
         try:
-            body, exit_code = await work()
-        except asyncio.CancelledError:
-            # A client disconnect, an MCP cancellation or a transport timeout
-            # cancels the call mid-flight. The executors tear their child down
-            # on cancellation, but the call must still leave an audit record
-            # (the work may already have had effects), then propagate.
-            self.audit.record(
-                tool=tool,
-                args=red,
-                output="[CANCELLED]",
-                exit_code=None,
-                tier=int(decision.tier),
-                request_id=request_id,
-                client_id=client_id,
-                action="cancelled",
-            )
-            self.metrics.inc_tool_call(
-                tool=tool, tier=int(decision.tier), mode=mode, outcome="cancelled"
-            )
-            raise
-        except RelayError as exc:
-            body, exit_code = fmt_exc(exc), None
-            errored = True
-        except Exception as exc:  # noqa: BLE001
-            body, exit_code = fmt_exc(exc), None
-            errored = True
+            if self.settings.audit_intent:
+                # Write-ahead record (opt-in): the executed-command trail survives a
+                # relay crash or SIGKILL between here and the completion record.
+                self.audit.record(
+                    tool=tool,
+                    args=red,
+                    output="",
+                    exit_code=None,
+                    tier=int(decision.tier),
+                    request_id=request_id,
+                    client_id=client_id,
+                    action="intent",
+                )
+
+            errored = False
+            # Activate the per-call seccomp-notify monitor (ADR 0006) for work(). None
+            # unless the channel is enabled and supported; executors consult it when
+            # they spawn a child. A ContextVar isolates concurrent calls without
+            # threading the monitor through every work closure. Whoever arms the
+            # monitor stops it: the one-shot executor (shelltools) when the child is
+            # reaped, a PTY transport (sessions) at session close (B-026).
+            monitor = self._seccomp_monitor(request_id)
+            token = seccomp.set_active(monitor)
+            try:
+                body, exit_code = await work()
+            except asyncio.CancelledError:
+                # A client disconnect, an MCP cancellation or a transport timeout
+                # cancels the call mid-flight. The executors tear their child down
+                # on cancellation, but the call must still leave an audit record
+                # (the work may already have had effects), then propagate.
+                self.audit.record(
+                    tool=tool,
+                    args=red,
+                    output="[CANCELLED]",
+                    exit_code=None,
+                    tier=int(decision.tier),
+                    request_id=request_id,
+                    client_id=client_id,
+                    action="cancelled",
+                )
+                self.metrics.inc_tool_call(
+                    tool=tool, tier=int(decision.tier), mode=mode, outcome="cancelled"
+                )
+                raise
+            except RelayError as exc:
+                body, exit_code = fmt_exc(exc), None
+                errored = True
+            except Exception as exc:  # noqa: BLE001
+                body, exit_code = fmt_exc(exc), None
+                errored = True
+            finally:
+                seccomp.clear_active(token)
         finally:
-            seccomp.clear_active(token)
+            # The slot covers the work only; auditing and truncation run outside it.
+            if lane is not None:
+                lane.release()
 
         # A contained failure or a timeout reaches the client with the protocol's
         # isError flag as well as its documented text (ADR 0016). The check runs on
@@ -1809,7 +1884,11 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                     "max_forwards": cfg.max_forwards,
                     "max_conns": cfg.max_conns,
                     "max_input": cfg.max_input,
+                    "max_concurrent_calls": cfg.max_concurrent_calls,
+                    "max_queued_calls": cfg.max_queued_calls,
                 },
+                # Execution-lane occupancy (ADR 0017): live counters, not a health verdict.
+                "execution": app.lane.snapshot(),
                 "audit": {
                     "path": app.audit.path,
                     "session_input": cfg.audit_session_input,
@@ -2172,8 +2251,16 @@ Choosing a tool:
   ssh_check; run one command across many hosts with ssh_fanout; seed
   known_hosts with ssh_keyscan.
 
-Diagnostics: server_info reports limits and policy mode; audit_tail returns
-recent audit records as JSONL, optionally filtered by tool / tier / denied.
+Diagnostics: server_info reports limits, policy mode and how many one-shot
+calls are running or waiting; audit_tail returns recent audit records as
+JSONL, optionally filtered by tool / tier / denied.
+
+Concurrency: at most a configured number of one-shot calls (shell_exec,
+shell_script, ssh_exec, ssh_fanout, ssh_check, ssh_keyscan, ssh_upload,
+ssh_download) run at once; further calls wait their turn. When a configured
+number already wait, a call returns [REFUSED - not started: ...]: it did not
+run, so retry it later. A call's timeout starts when it starts running. Session, listing and
+diagnostic tools never wait, so you can always inspect and stop work.
 
 Every call is tier-classified, bounded (timeout + output caps), and appended
 to an append-only audit log (output is hashed, never stored). When the
@@ -2282,6 +2369,8 @@ What a result can look like
 - [DENIED tier N (NAME): reason]          refused by policy (depends on
                                           RELAY_SHELL_POLICY_MODE and the
                                           deny/allow lists).
+- [REFUSED - not started: ...]            every execution slot was busy and
+                                          the queue full: it did not run.
 - [NOTICE ...]                            trailing line on a call that ran as
                                           Tier 2/3 or with host-key checking off:
                                           what is unsafe about it. The classifier is a
@@ -2293,7 +2382,7 @@ What a result can look like
 - [ERROR: ExcType: message]               any other failure, contained.
 - [TRUNCATED - N bytes total, M shown]    output exceeded the budget.
 
-A DENIED, CONFIRM REQUIRED, TIMEOUT or ERROR result is also flagged isError.
+A DENIED, CONFIRM REQUIRED, REFUSED, TIMEOUT or ERROR result is also flagged isError.
 session_recv output is the program's own text and is never read as one.
 The flag means the call did not do what was asked, not that it had no effect:
 after a timeout or an error, check the state before retrying a change.

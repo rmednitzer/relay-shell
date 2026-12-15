@@ -15,6 +15,21 @@ All notable changes to this project are documented here. The format follows
   record and metrics. A completed call never sets it, whatever the command's exit
   status, and the output a `session_recv` passes through is never read as a failure
   string. The flag does not mean "no effect": verify state before retrying a mutation.
+- At most `RELAY_SHELL_MAX_CONCURRENT_CALLS` (new, default 32, range 1..1024)
+  run-to-completion calls run at once (ADR 0017): `shell_exec`, `shell_script`, `ssh_exec`,
+  `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload` and `ssh_download`. Further calls
+  wait in arrival order after the policy and confirmation gates, up to
+  `RELAY_SHELL_MAX_QUEUED_CALLS` (new, default 64, range 0..4096) of them; a call past that
+  is refused without running (`[REFUSED - not started: ...]`, audited
+  `action: "queue_full"`, `outcome="queue_full"`), because a waiter holds its arguments.
+  Before, nothing bounded how many such calls (each buffering up to
+  `RELAY_SHELL_MAX_OUTPUT_HARD`) ran in parallel. Session, listing, diagnostic and
+  confirmation tools never wait. A call cancelled while waiting is audited once with
+  `action: "cancelled_queued"` and counted with `outcome="cancelled_queued"`; it never ran.
+  `server_info` adds `limits.max_concurrent_calls`, `limits.max_queued_calls` and
+  `execution`; `/metrics` adds `relay_shell_execution_in_flight`,
+  `relay_shell_execution_queued` and `relay_shell_execution_queued_total` (counted as a call
+  joins the queue).
 
 ### Added
 

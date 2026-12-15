@@ -124,6 +124,21 @@ and in each tool's description:
 - **Across many hosts** → `ssh_fanout` (and `ssh_check` / `ssh_hosts` to
   discover and probe first).
 
+## Concurrency
+
+At most `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32) run-to-completion calls run at
+once: `shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`,
+`ssh_upload` and `ssh_download` ([ADR 0017](adr/0017-bounded-execution-lane.md)). A further
+call waits for a free slot, in arrival order, after the policy and confirmation gates have
+admitted it. At most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) calls wait; a call past
+that returns `[REFUSED - not started: every execution slot is busy and N calls already wait
+(RELAY_SHELL_MAX_QUEUED_CALLS); retry later]` with the `isError` flag, never runs, and is
+audited as `queue_full`. The command's `timeout` starts when the call starts, not while it
+waits. A call cancelled while waiting never runs and is audited as `cancelled_queued`. Every other tool (session I/O and `session_kill`, listings,
+`server_info`, `audit_tail`, `operation_confirm`, spawns and forwards) never waits, so the
+server can always be inspected and work stopped. `server_info.execution` and the
+`relay_shell_execution_*` metrics show occupancy.
+
 ## Local shell
 
 ### `shell_exec`
@@ -287,7 +302,9 @@ Tests: `tests/test_sessions.py`, `tests/test_tool_wrappers.py`.
 ### `server_info`
 Version, transport, policy mode, `warnings` (the permissive settings in effect, ADR 0013),
 `runtime` (`uid`, `euid`, `user`, `is_root`, `sudo_binary`), effective `limits` (including
-`max_conns` and `max_input`), audit path / `session_input` mode / degraded flag / format /
+`max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls`), `execution`
+(execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`,
+`refused_total`, `queue_wait_max_s`; ADR 0017), audit path / `session_input` mode / degraded flag / format /
 chain (the tamper-evident hash chain state, ADR 0007) / `intent` (write-ahead records),
 seccomp-notify state (`notify` enabled, `supported` + `reason`, the per-call
 `cap`, the `filter_version`; ADR 0006), the Tier-3 confirmation-broker state
@@ -425,6 +442,9 @@ Failures are bounded strings, never exceptions:
   refused before classification.
 - `[CONFIRM REQUIRED tier 3 (IRREVERSIBLE): ...]` - only with `RELAY_SHELL_CONFIRM_TIER3=true`;
   see `operation_confirm`.
+- `[REFUSED - not started: every execution slot is busy and N calls already wait
+  (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]` - the execution lane's queue was full
+  (ADR 0017); the call did not run.
 - `[TIMEOUT after Ns]` - exceeded the (clamped) timeout. For SSH commands and SFTP
   transfers the string continues `outcome unknown: ...`: the client gave up, but the remote
   side may still be running, may have completed, or may have applied part of the change.
@@ -433,7 +453,7 @@ Failures are bounded strings, never exceptions:
 - `[ERROR: ExcType: message]` - any other failure.
 - `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget.
 
-The result of a `DENIED`, `CONFIRM REQUIRED`, `TIMEOUT` or `ERROR` call also carries the
+The result of a `DENIED`, `CONFIRM REQUIRED`, `REFUSED`, `TIMEOUT` or `ERROR` call also carries the
 MCP `isError: true` flag ([ADR 0016](adr/0016-protocol-error-flag.md)); the text is the
 same. A completed call does not, whatever the command's exit status (`[exit 3]` is a
 result, not a tool failure), and neither does a completed `ssh_fanout` / `ssh_check` with
