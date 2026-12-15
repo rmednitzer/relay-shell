@@ -15,7 +15,9 @@ All notable changes to this project are documented here. The format follows
   and the references that could not be bound (with the reason), the signed challenge adds a
   `files` field when there are any, and a confirmed call whose bound file changed while it
   waited for an execution slot is refused (`action: "confirm_stale"`). The plan, execute and
-  stale records carry a `content` field. With the broker off nothing changes.
+  stale records carry a `content` field, whose names are redacted like the audited arguments.
+  Files are opened non-blocking and read only to their admitted size. With the broker off
+  nothing changes.
 - Opt-in operator approval for Tier-3 confirmations (ADR 0015):
   `RELAY_SHELL_CONFIRM_APPROVAL=signature` with `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS`.
   A plan returns a one-line challenge naming the tool, the redacted arguments, the

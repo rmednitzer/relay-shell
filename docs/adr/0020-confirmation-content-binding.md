@@ -35,7 +35,8 @@ approver sees them, and re-checks the hashes just before launch.
 ## Decision
 
 1. **The binding.** For a Tier-3 call gated by the broker, `binding.bind_content` scans the
-   command (`shell_exec`, `shell_spawn`, and a `shell_script` whose interpreter is a shell),
+   command (`shell_exec`, `shell_spawn`, and a `shell_script` whose interpreter is a shell,
+   compared as the executor compares it: trimmed and case-insensitive),
    segment by segment after environment assignments and wrappers (`sudo`, `doas`, `env`,
    `nice`, `ionice`, `timeout`, `stdbuf`, `nohup`, `exec`, `command`, `time`, `setsid`,
    `chrt`), for:
@@ -47,10 +48,13 @@ approver sees them, and re-checks the hashes just before launch.
 
    Each reference is resolved against the call's `cwd` (or the relay's working directory),
    symlinks followed to the real path, and hashed with SHA-256 if it is a regular file within
-   the bounds (256 MiB per file, 512 MiB and 32 references per call). Anything else is listed
-   as **unbound** with the reason: not found, not a regular file, contains an expansion
-   (`$VAR`, a glob, a brace), over a bound, or, for `ssh_exec` / `ssh_spawn` / `ssh_fanout`,
-   on the remote host.
+   the bounds (256 MiB per file, 512 MiB and 32 references per call). The file is opened
+   non-blocking and its type checked on the descriptor, so a FIFO swapped in after the check
+   cannot stall the read, and exactly the admitted size is read: a file that grows or shrinks
+   meanwhile is reported as changed, never read to its end. Anything else is listed as
+   **unbound** with the reason: not found, not a regular file, a path that cannot be resolved
+   (a symlink loop), contains an expansion (`$VAR`, a glob, a brace), over a bound, changed
+   while hashing, or, for `ssh_exec` / `ssh_spawn` / `ssh_fanout`, on the remote host.
 2. **The token binds it.** When the binding is not empty its canonical form is appended to
    `op_key`, so the operation hash covers the bound files' content. A file that changed
    between plan and re-issue (or was created, removed or re-pointed) gives a different hash:
@@ -66,7 +70,10 @@ approver sees them, and re-checks the hashes just before launch.
    The consumed token stays consumed.
 5. **The audit trail records it.** `confirm_plan`, `confirm_execute` and `confirm_stale`
    records carry an additive `content` field (`bound`: path to SHA-256, `unbound`: reference
-   to reason) when the binding is not empty. No file content is logged.
+   to reason) when the binding is not empty. No file content is logged, and the paths,
+   references and reasons pass through the same redaction as the audited arguments, in the
+   records and in the signed challenge alike: a secret-shaped file name is scrubbed there as
+   it is in `args`. The raw names stay in the operation key, which is only hashed.
 
 Nothing changes with the broker off (the default): no binding is computed and records are
 byte-identical. Classification, the deny list and the modes are unchanged.
@@ -103,7 +110,12 @@ Feedback: the plan text, the challenge, the audit records.
   - UCA-3: the operator signs a challenge that does not show which files are, and which are
     not, covered (H-2).
   - UCA-4: the binding breaks a call or the event loop (a parse error, a huge file read
-    synchronously).
+    synchronously, a FIFO that blocks the read, a path that cannot be resolved, a file that
+    keeps growing while it is read).
+  - UCA-5: the binding writes a secret-shaped file name to the audit trail or the signed
+    challenge, where the same name is redacted from `args` (→ L-2).
+  - UCA-6: a `shell_script` interpreter written `BASH` or ` bash ` runs as bash but is not
+    bound, so an armed token runs changed content (H-1).
 - **Constraints.**
   - SC-1 (UCA-1): bound content is part of the operation hash. Verified by
     `tests/test_confirm_content_binding.py::test_a_file_changed_after_arming_needs_a_new_confirmation`.
@@ -116,8 +128,15 @@ Feedback: the plan text, the challenge, the audit records.
     `test_plan_lists_and_audits_the_bound_file` and `test_a_file_changed_while_queued_is_refused`.
   - SC-5 (UCA-4): parsing failures are reported, never raised; files are hashed in a worker
     thread within size and count bounds; nothing runs with the broker off. Verified by
-    `test_unparsable_line_is_reported_not_raised`, `test_size_and_count_bounds` and
-    `test_broker_off_records_carry_no_content`.
+    `test_unparsable_line_is_reported_not_raised`, `test_size_and_count_bounds`,
+    `test_a_fifo_is_never_opened_blocking`, `test_a_symlink_loop_is_unbound_not_raised`,
+    `test_a_growing_file_is_not_read_past_its_admitted_size` and
+    `test_broker_off_records_carry_no_content`. References are de-duplicated in constant time
+    (`test_references_are_deduplicated_in_order`), so the scan stays linear in the command.
+  - SC-6 (UCA-5): `audit_view` redacts names and reasons. Verified by
+    `test_audit_view_redacts_secret_shaped_names`.
+  - SC-7 (UCA-6): the interpreter is normalized as the executor normalizes it. Verified by
+    `test_script_interpreter_is_normalized_like_the_executor`.
 - **Causal scenarios.** CS-1: a model plans `bash ./fix.sh && rm -rf /srv/old`, the operator
   reviews `fix.sh` and signs; the model then edits `fix.sh` and re-issues (UCA-1, prevented by
   SC-1). CS-2: the confirmed call waits behind 32 long calls; meanwhile a deploy job replaces

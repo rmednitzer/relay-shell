@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .redaction import redact
+
 __all__ = ["ContentBinding", "Reference", "bind_content", "find_references"]
 
 # Bounds: the files a binding hashes and the bytes it reads, so a plan cannot be
@@ -120,10 +122,15 @@ class ContentBinding:
         return json.dumps({"parsed": self.parsed, "refs": items}, separators=(",", ":"))
 
     def audit_view(self) -> dict[str, Any]:
-        """The binding as the audit record and the plan show it (no file content)."""
+        """The binding as the audit record and the signed challenge show it.
+
+        No file content, and the names pass through the same redaction as the audited
+        arguments: a secret-shaped path or reference is scrubbed here as it is in
+        ``args``. The raw names stay in :meth:`key`, which is only hashed.
+        """
         view: dict[str, Any] = {}
-        bound = {r.path: r.digest for r in self.refs if r.digest}
-        unbound = {r.ref: r.reason for r in self.refs if not r.digest}
+        bound = {redact(r.path): r.digest for r in self.refs if r.digest}
+        unbound = {redact(r.ref): redact(r.reason) for r in self.refs if not r.digest}
         if bound:
             view["bound"] = bound
         if unbound:
@@ -248,6 +255,7 @@ def _segment_references(segment: list[str]) -> list[tuple[str, str]]:
 def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
     """``(kind, reference)`` pairs in shell ``text`` and whether every line parsed."""
     found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()  # constant-time de-duplication, order kept
     parsed = True
     for line in text.splitlines():
         if not line.strip():
@@ -259,20 +267,35 @@ def find_references(text: str) -> tuple[list[tuple[str, str]], bool]:
             continue
         for segment in segments:
             for item in _segment_references(segment):
-                if item not in found:
+                if item not in seen:
+                    seen.add(item)
                     found.append(item)
     return found, parsed
 
 
 def _hash_file(path: str, size: int) -> str:
+    """Hash exactly the ``size`` bytes admitted for ``path``.
+
+    ``O_NONBLOCK`` keeps a FIFO swapped in after the ``stat`` from blocking the open; the
+    descriptor's type is checked before anything is read. A file that grows or shrinks
+    while it is read is reported as changed instead of read to its end, so the per-call
+    budget bounds the bytes actually read.
+    """
     digest = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         st = os.fstat(handle.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size != size:
             raise OSError("changed while hashing")
-        while chunk := handle.read(_CHUNK):
+        remaining = size
+        while remaining > 0:
+            chunk = handle.read(min(_CHUNK, remaining))
+            if not chunk:
+                raise OSError("changed while hashing")
             digest.update(chunk)
+            remaining -= len(chunk)
+        if handle.read(1):
+            raise OSError("changed while hashing")
     return "sha256:" + digest.hexdigest()
 
 
@@ -283,7 +306,10 @@ def _bind_local(kind: str, ref: str, base: str, budget: list[int]) -> Reference:
         path = Path(ref).expanduser()
     except RuntimeError:  # no home directory to expand ~ against
         return Reference(ref, kind, reason="unresolvable ~")
-    real = str((Path(base) / path).resolve())  # an absolute `path` replaces `base`
+    try:
+        real = str((Path(base) / path).resolve())  # an absolute `path` replaces `base`
+    except (OSError, RuntimeError) as exc:  # a symlink loop raises RuntimeError on 3.12
+        return Reference(ref, kind, reason=f"unresolvable ({exc.__class__.__name__})")
     try:
         st = Path(real).stat()
     except FileNotFoundError:
@@ -304,6 +330,11 @@ def _bind_local(kind: str, ref: str, base: str, budget: list[int]) -> Reference:
     return Reference(ref, kind, real, digest=digest)
 
 
+def _interpreter(args: Mapping[str, Any]) -> str:
+    """``shell_script``'s interpreter as the executor reads it (``strip().lower()``)."""
+    return str(args.get("interpreter", "bash")).strip().lower()
+
+
 def bind_content(tool: str, args: Mapping[str, Any]) -> ContentBinding:
     """Bind the files ``tool``'s command refers to. Synchronous; never raises.
 
@@ -313,7 +344,7 @@ def bind_content(tool: str, args: Mapping[str, Any]) -> ContentBinding:
     """
     if tool in _LOCAL_TOOLS:
         field, local = _LOCAL_TOOLS[tool], True
-        if tool == "shell_script" and str(args.get("interpreter", "")) not in _SHELL_INTERPRETERS:
+        if tool == "shell_script" and _interpreter(args) not in _SHELL_INTERPRETERS:
             return ContentBinding()
     elif tool in _REMOTE_TOOLS:
         field, local = _REMOTE_TOOLS[tool], False

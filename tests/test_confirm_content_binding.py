@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,73 @@ def test_tools_without_a_shell_command_have_no_binding() -> None:
     assert not bind_content("shell_script", {"script": "import os", "interpreter": "python3"})
     assert not bind_content("session_send", {"input": "./x.sh"})
     assert ContentBinding().key() == ""
+
+
+_TOKEN_NAME = "ghp_" + "a1B2" * 9  # a GitHub-token-shaped name (synthetic)
+
+
+def test_audit_view_redacts_secret_shaped_names(tmp_path: Path) -> None:
+    (tmp_path / f"{_TOKEN_NAME}.sh").write_text("echo hi\n")
+    cmd = f"bash ./{_TOKEN_NAME}.sh; bash ./missing-{_TOKEN_NAME}.sh; rm -rf ./absent"
+    b = bind_content("shell_exec", {"command": cmd, "cwd": str(tmp_path)})
+    view = json.dumps(b.audit_view())
+    # The audit record and the signed challenge never carry the raw name ...
+    assert _TOKEN_NAME not in view and "[REDACTED]" in view
+    # ... while the token binding still tells the two files apart by their real names.
+    assert _TOKEN_NAME in b.key()
+
+
+def test_a_symlink_loop_is_unbound_not_raised(tmp_path: Path) -> None:
+    (tmp_path / "loop").symlink_to("loop")
+    b = bind_content(
+        "shell_exec", {"command": "bash ./loop; rm -rf ./absent", "cwd": str(tmp_path)}
+    )
+    assert "./loop" in b.audit_view()["unbound"]
+
+
+def test_a_fifo_is_never_opened_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    # A FIFO swapped in after the stat check: the open must not wait for a writer.
+    with pytest.raises(OSError, match="changed while hashing"):
+        binding_mod._hash_file(str(fifo), 0)
+
+
+def test_a_growing_file_is_not_read_past_its_admitted_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "grows.img"
+    target.write_bytes(b"x" * 33)
+    real_fstat = os.fstat
+
+    def fstat(fd: int) -> os.stat_result:  # the file had 8 bytes when it was admitted
+        st = real_fstat(fd)
+        return os.stat_result((*st[:6], 8, *st[7:10]))
+
+    monkeypatch.setattr(binding_mod.os, "fstat", fstat)
+    with pytest.raises(OSError, match="changed while hashing"):
+        binding_mod._hash_file(str(target), 8)
+
+
+@pytest.mark.parametrize("interpreter", ["BASH", " bash ", "Sh"])
+def test_script_interpreter_is_normalized_like_the_executor(
+    tmp_path: Path, interpreter: str
+) -> None:
+    (tmp_path / "step.sh").write_text("echo hi\n")
+    args = {
+        "script": "bash ./step.sh; rm -rf ./absent",
+        "interpreter": interpreter,
+        "cwd": str(tmp_path),
+    }
+    assert bind_content("shell_script", args).audit_view() == {
+        "bound": {str(tmp_path / "step.sh"): _sha(b"echo hi\n")}
+    }
+
+
+def test_references_are_deduplicated_in_order() -> None:
+    found, parsed = find_references("./b; ./a; ./b; bash ./a; ./c; ./a")
+    assert parsed
+    assert found == [("program", "./b"), ("program", "./a"), ("script", "./a"), ("program", "./c")]
 
 
 def test_changed_names_the_file(tmp_path: Path) -> None:
