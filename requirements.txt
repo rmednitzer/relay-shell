@@ -4,12 +4,12 @@
 # pyproject.toml remains the library compatibility contract. These direct
 # pins do not constitute a complete transitive lockfile. Renovate proposes
 # updates under this repository's release-age and required-check policy.
-mcp==2.3.0
+mcp==2.4.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
-asyncssh==2.24.2
-uvicorn==0.55.0
-starlette==1.10.0
+asyncssh==2.25.0
+uvicorn==0.58.0
+starlette==1.11.1
 anyio==4.16.0
 httpx==0.29.0
 PyJWT==2.15.1
@@ -18,4 +18,4 @@ cryptography==50.0.2
 pytest==9.2.0
 pytest-asyncio==1.5.0
 ruff==0.17.6
-mypy==2.4.1
+mypy==2.5.0
