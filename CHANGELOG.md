@@ -28,6 +28,9 @@ All notable changes to this project are documented here. The format follows
   - OpenSSH certificates with no principals, or signed with SHA-1 RSA or DSA, are rejected.
   - An allowed-signers line with an unknown or repeated option stops startup, and doubled
     backslashes in options must become single ones.
+  - A recursive `ssh_upload` or `ssh_download` fails on a tree of more than 128 directory
+    levels and leaves the part already copied at the destination
+    ([tools](docs/tools.md)).
 - Development requires `cryptography>=51.0.1,<52` (was `>=50.0.0,<51`).
 - Refreshed tested pins: `mcp` 2.3.0 to 2.4.0, `asyncssh` 2.24.2 to 2.25.0, `starlette`
   1.10.0 to 1.11.1, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
