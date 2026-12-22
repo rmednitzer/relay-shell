@@ -174,6 +174,42 @@ async def test_sftp_put_and_get(ssh_port: int, tmp_path: Path) -> None:
         await pool.close_all()
 
 
+@pytest.mark.parametrize("direction", ["put", "get"])
+async def test_sftp_recursive_depth_limit(ssh_port: int, tmp_path: Path, direction: str) -> None:
+    """128 directory levels copy; one more fails and leaves a partial copy (docs/tools.md)."""
+    pool = _pool(tmp_path)
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    src_root, dst_root = (local, remote) if direction == "put" else (remote, local)
+
+    async def _copy(levels: int) -> Path:
+        name = f"tree{levels}"
+        deepest = (src_root / name).joinpath(*["d"] * (levels - 1))
+        deepest.mkdir(parents=True)
+        (deepest / "leaf").write_text("x", encoding="utf-8")
+        if direction == "put":
+            await pool.sftp_put(
+                "127.0.0.1", str(local / name), name, recurse=True, connect_kwargs=_ck(ssh_port)
+            )
+        else:
+            await pool.sftp_get(
+                "127.0.0.1", name, str(local / name), recurse=True, connect_kwargs=_ck(ssh_port)
+            )
+        return dst_root / name
+
+    try:
+        copied = await _copy(128)
+        assert len(list(copied.rglob("leaf"))) == 1
+
+        with pytest.raises(asyncssh.SFTPError):
+            await _copy(129)
+        partial = dst_root / "tree129"
+        assert partial.is_dir()
+        assert not list(partial.rglob("leaf"))
+    finally:
+        await pool.close_all()
+
+
 async def test_ssh_pty_session(ssh_port: int, tmp_path: Path) -> None:
     pool = _pool(tmp_path)
     reg = SessionRegistry(8, 60, 65536)

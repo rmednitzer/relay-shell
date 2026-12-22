@@ -220,8 +220,8 @@ def _sshsig_header(signature: str) -> tuple[bytes, bytes, str] | None:
 def signature_namespace(signature: str) -> str | None:
     """The namespace inside an armored SSHSIG, or ``None`` if it is malformed.
 
-    ``asyncssh.validate_sshsig`` checks a namespace only when the allowed-signers
-    entry restricts one, so the namespace is checked here as well.
+    Checked before any cryptography runs. ``asyncssh.validate_sshsig`` is then told
+    to require the same namespace.
     """
     header = _sshsig_header(signature)
     return header[2] if header is not None else None
@@ -345,7 +345,10 @@ class SignatureVerifier:
         # The raw blob, so asyncssh verifies exactly the bytes checked above.
         for data in (challenge, challenge + "\n", challenge + "\r\n"):
             try:
-                if asyncssh.validate_sshsig(data.encode("utf-8"), blob, principal, self._allowed):
+                # asyncssh accepts only namespace "file" unless told otherwise.
+                if asyncssh.validate_sshsig(
+                    data.encode("utf-8"), blob, principal, self._allowed, namespace=NAMESPACE
+                ):
                     return principal
             except Exception:  # noqa: BLE001 - caller-supplied bytes must never raise
                 return None

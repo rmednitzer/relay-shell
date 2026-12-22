@@ -245,7 +245,10 @@ recursive=false, timeout=0, ...)`. `timeout` caps the transfer in seconds
 (clamped to the server max); `0` (default) means no per-call cap, leaving only
 the connection keepalive. A transfer that exceeds the cap returns a
 `[TIMEOUT after Ns] ...` string whose text says the outcome is unknown (see Errors).
-Tier 2 (mutating).
+A recursive transfer copies at most 128 directory levels, counting the top directory
+(an asyncssh limit since 2.25.0). A deeper tree fails with an error when the copy reaches
+the limit, and what was copied until then stays at the destination. For such a tree,
+transfer an archive instead. Tier 2 (mutating).
 
 Tests: `tests/test_ssh_integration.py`, `tests/test_sshpool_unit.py`,
 `tests/test_tool_wrappers.py`.
