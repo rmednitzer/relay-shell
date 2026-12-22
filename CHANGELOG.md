@@ -22,6 +22,9 @@ All notable changes to this project are documented here. The format follows
   - SHA-1 RSA (`ssh-rsa`) signatures are off by default. A host that supports nothing newer
     needs `ssh-rsa` listed first in the SSH config the relay reads, for example
     `HostKeyAlgorithms ^ssh-rsa` and `PubkeyAcceptedAlgorithms ^ssh-rsa`.
+    The `Host` line must match the address in `HostName`, because the relay resolves an
+    alias before asyncssh reads the config: write `Host legacy 192.0.2.10`, not
+    `Host legacy`.
   - OpenSSH certificates with no principals, or signed with SHA-1 RSA or DSA, are rejected.
   - An allowed-signers line with an unknown or repeated option stops startup, and doubled
     backslashes in options must become single ones.
