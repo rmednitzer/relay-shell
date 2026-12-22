@@ -28,6 +28,10 @@ All notable changes to this project are documented here. The format follows
   - OpenSSH certificates with no principals, or signed with SHA-1 RSA or DSA, are rejected.
   - An allowed-signers line with an unknown or repeated option stops startup, and doubled
     backslashes in options must become single ones.
+  - Two kinds of line now stop connections to every host, not only the one they name: a
+    `Match` condition written with `=` in the SSH config (write `Match host foo`, not
+    `Match host=foo`), and a `known_hosts` host pattern containing `/` that is not a valid
+    network, such as `10.0.0.5/8`. Check both files before upgrading.
   - A recursive `ssh_upload` or `ssh_download` fails on a tree of more than 128 directory
     levels and leaves the part already copied at the destination
     ([tools](docs/tools.md)).
