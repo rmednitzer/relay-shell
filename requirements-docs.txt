@@ -4,4 +4,4 @@
 # exception (docs/runbook.md, backlog row L8, SC-4) until a hash-locked docs lock
 # exists. Renovate manages the pin. `mkdocs-material` pulls in mkdocs,
 # pymdown-extensions, and the rest of the toolchain transitively.
-mkdocs-material==9.8.2
+mkdocs-material==9.8.3

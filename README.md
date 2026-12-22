@@ -225,8 +225,8 @@ Besides the audit record, notices and bounds above:
 | Host OS | Ubuntu 24.04 / 26.04 LTS | 24.04 uses Python 3.12; 26.04 uses Python 3.14. Both run full tests and installer/recovery rehearsals. macOS is development-only. |
 | Windows | SSH target only | Over OpenSSH with PowerShell 7; not supported as a host (no PTY contract, no systemd). |
 | Transports | `stdio`, `streamable-http` | stdio is the default; HTTP binds loopback and needs a TLS edge. |
-| MCP SDK | `mcp>=2,<3` (pinned 2.3.0) | Pinned in `requirements.txt` and the hashed locks; a bump triggers a fresh validation pass. |
-| SSH library | `asyncssh>=2.23.0,<3` (pinned 2.24.2) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
+| MCP SDK | `mcp>=2,<3` (pinned 2.4.0) | Pinned in `requirements.txt` and the hashed locks; a bump triggers a fresh validation pass. |
+| SSH library | `asyncssh>=2.25.0,<3` (pinned 2.25.0) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
 
 ## Development
 

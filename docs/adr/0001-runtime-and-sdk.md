@@ -64,6 +64,11 @@ type safety, and how much transport/auth code we own versus delegate.
     `requirements.txt` and the hashed profile locks under `requirements/`). `mcp` stays at
     2.3.0 and the supported ranges are unchanged. Since v0.5.0 the qualified interpreters
     are Python 3.12 and 3.14; 3.13 was retired.
+  - Tested pins `mcp` 2.3.0 → 2.4.0 and `asyncssh` 2.24.2 → 2.25.0 (recorded
+    2026-12-22). `asyncssh.validate_sshsig()` now accepts only the `file` namespace
+    unless given another, so signed approval passes its own; older releases lack that
+    argument, and the supported range moves to `asyncssh>=2.25.0,<3`. `mcp` stays at
+    `>=2,<3`.
 
 ## Rejected
 

@@ -14,6 +14,30 @@ All notable changes to this project are documented here. The format follows
   ([release trust](docs/release-trust.md)). A test checks that every versioned
   verification update records the evidence its policy names.
 
+### Changed
+
+- `asyncssh>=2.25.0` is now required (was `>=2.23.0`). Signed approval passes its SSHSIG
+  namespace to `validate_sshsig()`, which from 2.25.0 rejects any namespace but `file` by
+  default. asyncssh 2.25.0 also changes what operators may notice:
+  - SHA-1 RSA (`ssh-rsa`) signatures are off by default. A host that supports nothing newer
+    needs `ssh-rsa` listed first in the SSH config the relay reads, for example
+    `HostKeyAlgorithms ^ssh-rsa` and `PubkeyAcceptedAlgorithms ^ssh-rsa`.
+  - OpenSSH certificates with no principals, or signed with SHA-1 RSA or DSA, are rejected.
+  - An allowed-signers line with an unknown or repeated option stops startup, and doubled
+    backslashes in options must become single ones.
+- Development requires `cryptography>=51.0.1,<52` (was `>=50.0.0,<51`).
+- Refreshed tested pins: `mcp` 2.3.0 to 2.4.0, `asyncssh` 2.24.2 to 2.25.0, `starlette`
+  1.10.0 to 1.11.1, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
+  0.17.6 to 0.17.8, `mypy` 2.4.1 to 2.5.0 and `mkdocs-material` 9.8.2 to 9.8.3, with every
+  hashed lock regenerated.
+
+### Security
+
+- asyncssh 2.25.0 fixes eleven advisories. Those that touch the client side include
+  mixed-case host names bypassing negated host patterns (GHSA-c7x7-m4m3-wvxj), invalid CIDR
+  host patterns being ignored (GHSA-hf67-vj7r-xhvm) and repeated token expansion across
+  config files (GHSA-98p7-9rc8-4xcp).
+
 ## [0.6.0] - 2026-12-15
 
 A pre-1.0 minor release with behaviour changes (see Changed and Security): `guarded` refuses
