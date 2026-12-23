@@ -110,6 +110,29 @@ def test_verify_deploy_caddyfile_marker_stripped(tmp_path: Path) -> None:
     assert caddy.status is Status.OK
 
 
+@pytest.mark.parametrize(
+    ("separator", "status"),
+    [(b"\n", Status.OK), (b"", Status.DRIFT), (b"\n\n", Status.DRIFT), (b"\r\n", Status.DRIFT)],
+)
+def test_only_one_complete_installer_marker_is_optional(
+    tmp_path: Path, separator: bytes, status: Status
+) -> None:
+    pair = next(p for p in DEFAULT_PAIRS if p.name == "caddyfile")
+    target = _copy_template_into_prefix(tmp_path, pair.name)
+    template = (TEMPLATES_DIR / pair.template_rel).read_bytes()
+    target.write_bytes(template)
+    assert verify_pair(pair, TEMPLATES_DIR, tmp_path).status is Status.OK
+    target.write_bytes(MANAGED_MARKER.encode() + separator + template)
+    assert verify_pair(pair, TEMPLATES_DIR, tmp_path).status is status
+
+
+def test_verify_deploy_preserves_line_endings(tmp_path: Path) -> None:
+    target = _copy_template_into_prefix(tmp_path, "systemd-unit")
+    target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+    report = verify_deploy(templates_dir=TEMPLATES_DIR, install_prefix=tmp_path)
+    assert [f.name for f in report.by_status(Status.DRIFT)] == ["systemd-unit"]
+
+
 def test_verify_deploy_caddyfile_drift_under_marker(tmp_path: Path) -> None:
     # A drift inside the body (after the marker) still surfaces.
     prefix = tmp_path / "root"
@@ -200,11 +223,11 @@ def test_cli_verify_deploy_json(tmp_path: Path) -> None:
     assert names["logrotate"] == "OK"
 
 
-def test_verify_pair_returns_missing_when_read_text_raises(
+def test_verify_pair_returns_missing_when_read_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """F-R1 regression: ``verify_pair`` returns a structured Finding
-    instead of raising when ``read_text`` fails after ``is_file()``
+    instead of raising when ``read_bytes`` fails after ``is_file()``
     returned True (TOCTOU between the existence check and the read, or
     a permission-denied that only fires on open). ``verify_deploy``'s
     contract is "never raises into the caller"; this pins it.
@@ -220,14 +243,14 @@ def test_verify_pair_returns_missing_when_read_text_raises(
     install_file.parent.mkdir(parents=True)
     install_file.write_text("hello\n", encoding="utf-8")
 
-    real_read_text = Path.read_text
+    real_read_bytes = Path.read_bytes
 
-    def fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+    def fake_read_bytes(self: Path) -> bytes:
         if self == install_file:
             raise PermissionError("simulated read failure after is_file() passed")
-        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        return real_read_bytes(self)
 
-    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
 
     pair = Pair(name="t", template_rel="service", install_path="/etc/service")
     finding = verify_pair(pair, tpl_dir, install_prefix)

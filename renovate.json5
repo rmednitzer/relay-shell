@@ -139,11 +139,12 @@
         'requirements-audit.txt',
         'requirements/*.txt',
         'requirements-bootstrap.txt',
+        'requirements-docs.txt',
       ],
       enabled: false,
     },
     {
-      description: 'Review complete hashed build and SBOM closure refreshes before integration.',
+      description: 'Review generated profiles and tooling locks, including the documentation build, before integration.',
       matchManagers: [
         'pip-compile',
       ],
@@ -233,7 +234,7 @@
   },
   'pip-compile': {
     managerFilePatterns: [
-      '/^requirements-(?:build|sbom|audit|bootstrap)\\.txt$/',
+      '/^requirements-(?:build|sbom|audit|bootstrap|docs)\\.txt$/',
       '/^requirements/(?:runtime|development)-py3\\.(?:12|14)\\.txt$/',
     ],
   },

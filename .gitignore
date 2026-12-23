@@ -6,6 +6,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.venv-docs/
 venv/
 .mypy_cache/
 .ruff_cache/

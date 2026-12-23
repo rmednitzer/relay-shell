@@ -6,6 +6,7 @@
   as UTF-8 (`"replace"`) in `util.StreamCapture`; PTY sessions still decode in
   `sessions.py`. The UTF-8 assumption below is unchanged. `PATTERNS_VERSION` is now 19
   (ADR 0003, ADR 0022).
+- Note (2026-12-23) on [positional passwords in patterns version 20](#positional-passwords-2026-12-23).
 
 ## Context
 
@@ -191,3 +192,10 @@ over/under-scrub + ReDoS-ceiling tests in `tests/test_redaction.py`. Increments
 **D** (encoding) and **E** (PTY) stay documented caveats, not features, per the
 decision above. No change to the tool contract, transport surface, audit-record
 shape, or the ADR 0002/0003 trust boundary.
+
+## Positional passwords (2026-12-23)
+
+Patterns version 20 covers [specific positional arguments](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md#what-redaction-covers).
+It cannot infer which argument is a password for every program. In
+particular, the password in `net user <name> <pass>` can still reach the
+audit log. Keep credentials out of arguments on Windows and POSIX alike.

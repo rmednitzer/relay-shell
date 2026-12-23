@@ -1,6 +1,39 @@
 from __future__ import annotations
 
-from relay_shell.redaction import _scrub_str, redact, redact_args
+from relay_shell.redaction import _scrub_str, redact, redact_args, redact_args_counted
+
+
+def test_chpasswd_input_is_scrubbed_only_for_the_receiving_command() -> None:
+    lines = "alice:SAMPLE\nbob:second sample\n"
+    args = {"command": "sudo -n /usr/sbin/chpasswd -e", "stdin": lines}
+    shown, count = redact_args_counted(args, max_len=4096)
+    assert (
+        shown
+        == redact_args(args)
+        == {
+            "command": args["command"],
+            "stdin": "alice:[REDACTED]\nbob:[REDACTED]\n",
+        }
+    )
+    assert count == 2 and args["stdin"] == lines
+    for other in ("cat", "echo chpasswd", "bash; chpasswd", "chpasswd-helper"):
+        assert redact_args({"command": other, "stdin": lines})["stdin"] == lines
+
+
+def test_positional_credentials_do_not_hide_shell_structure() -> None:
+    for prefix in ("htpasswd -nb alice ", "wpa_passphrase ssid ", "curl -b sid="):
+        for suffix in (";id", "|wc", ">out", "&&pwd", "\nwhoami", "$(id)", "`id`"):
+            assert (
+                redact(prefix + "SAMPLE" + suffix)
+                == prefix.removesuffix("sid=") + "[REDACTED]" + suffix
+            )
+        assert "SAMPLE" not in _scrub_str(prefix + "'SAMPLE " + "x" * 40_000 + "'", 500)
+    assert redact('wpa_passphrase ssid "SAMPLE$(id)"') == 'wpa_passphrase ssid "[REDACTED]$(id)"'
+    assert redact("htpasswd -nb alice $(id)") == "htpasswd -nb alice $(id)"
+    assert (
+        redact("echo SAMPLE | sudo -S id; echo visible")
+        == "echo [REDACTED] | sudo -S id; echo visible"
+    )
 
 
 def test_redact_bearer_and_kv() -> None:

@@ -1,6 +1,6 @@
 """Wiring tests for the ``audit_tail`` tool (B-003).
 
-They go through the FastMCP instance, covering registration, tier
+They go through the MCP server, covering registration, tier
 classification, output budget and audit-record shape together. Unit tests
 for :func:`AuditLogger.tail` are in ``tests/test_audit.py``.
 """

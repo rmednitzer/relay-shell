@@ -143,8 +143,8 @@ def build_challenge(
 ) -> str:
     """The single line the operator signs to approve one planned Tier-3 call.
 
-    ``args`` must already be redacted (the audit view), so no secret reaches
-    the operator's terminal or the signed file. ``op_hash`` is the broker's
+    ``args`` must already be redacted. Treat the signed file as sensitive
+    because redaction is heuristic. ``op_hash`` is the broker's
     binding over the un-redacted command and every argument, so a truncated or
     redacted summary still identifies exactly one operation. ASCII-only JSON
     on one line keeps the signed bytes stable across copy and paste.

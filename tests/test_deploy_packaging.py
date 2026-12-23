@@ -98,11 +98,13 @@ def test_install_managed_refuses_a_planted_backup_symlink(tmp_path: Path) -> Non
     src.write_text("shipped\n")
     dst.write_text("locally edited\n")
     victim_dir = tmp_path / "victim"
-    victim_dir.mkdir(mode=0o755)
+    victim_dir.mkdir()
+    # Even under umask 0077 the fixture must differ from the backup mode (0700).
+    # Otherwise a chmod through the symlink would be invisible to this test.
+    victim_dir.chmod(0o755)
     victim = victim_dir / "victim"
     victim.write_text("original\n")
-    # The service account owns its home and could plant either name; on main the
-    # backups went to $PREFIX/preinstall-backups.
+    # Cover both the former service-owned location and the current recovery path.
     (tmp_path / "prefix").mkdir()
     (tmp_path / "prefix" / "preinstall-backups").symlink_to(victim_dir)
     (tmp_path / "recovery").mkdir(mode=0o700)

@@ -1,15 +1,15 @@
 """Compiled, version-pinned regex tables for the redaction and policy layers.
 
-Keeping the tables here makes "added a pattern" a one-file diff that a security
-reviewer can read apart from :mod:`relay_shell.redaction` and
-:mod:`relay_shell.policy`.
+The tables are shared by :mod:`relay_shell.redaction` and :mod:`relay_shell.policy`.
 
-Three pattern families are exported:
+The main pattern families are:
 
 * :data:`REDACTION_PREFIX_PATTERNS` - structure-preserving redactions: keep
   the non-secret prefix, replace the value with :data:`REDACTION_PLACEHOLDER`.
 * :data:`REDACTION_PATTERNS` - whole-match redactions: the entire match
   collapses to :data:`REDACTION_PLACEHOLDER`.
+* :data:`COMMAND_SCOPED_PREFIX_PATTERNS` and :data:`POSITIONAL_COMMAND` -
+  rules whose meaning depends on the program and argument position.
 * :data:`TIER2_PATTERN`, :data:`TIER3_PATTERN`, :data:`PRIV_ESC_PATTERN` -
   tier-classification heuristics consumed by :func:`relay_shell.policy.classify`.
 
@@ -27,12 +27,20 @@ from __future__ import annotations
 import re
 
 __all__ = [
+    "CHPASSWD_COMMAND",
+    "CHPASSWD_RECORD",
+    "CHPASSWD_REDIRECT",
     "COMMAND_SCOPED_PREFIX_PATTERNS",
+    "CURL_COOKIE_OPTION",
+    "CURL_VALUE_OPTION",
+    "HTPASSWD_OPTION",
     "LINE_CONTINUATION_PATTERN",
     "MYSQL_COMPACT_PASSWORD_PATTERN",
     "MYSQL_FAMILY_CLI_PATTERN",
     "OPAQUE_PATTERNS",
+    "PASSWORD_PIPE",
     "PATTERNS_VERSION",
+    "POSITIONAL_COMMAND",
     "PRIV_ESC_EVAL_HINT",
     "PRIV_ESC_PATTERN",
     "PRIV_ESC_READER_SEGMENT",
@@ -262,7 +270,9 @@ __all__ = [
 #      The HTTP rules still match anywhere: quoted text that names an HTTP write
 #      (`grep -rn 'curl -X DELETE' docs/`) stays over-classified rather than miss a write
 #      run by an unlisted wrapper (`sg -c`, `script -qc`, `firejail`, `busybox`).
-PATTERNS_VERSION = "19"
+# v20: AU-6r. Positional passwords, inline curl cookies and explicit password
+# input. Only the displayed arguments change. Command classification is unchanged.
+PATTERNS_VERSION = "20"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -512,6 +522,56 @@ _SCOPED_VALUE = r"""(?:'[^']*'|"[^"]*"|'[^\r\n]*|"[^\r\n]*|""" + _WORD + ")"
 # segments (an opening quote before the user name closes after the password, so a quote
 # ends it). An escaped character is one unit, so `abc\!def` and `\!abc` are taken whole.
 _PASSWORD_RUN = r"""(?:\\.|\$(?!\()|[^\s"'\\$;&|<>()`])+"""
+
+# Positional credentials (v20). Only recognize a program at a command boundary,
+# with simple paths, sudo options and assignments. A mention in an argument
+# (e.g. `echo wpa_passphrase ...`) must not hide the words after it.
+_BIN = r"(?:[./][\w.+/-]*/)?"
+_SUDO_ARG = (
+    r"(?:(?:-[ugph]|--user|--group|--prompt)[ \t]++[^\s;&|<>()`]++"
+    r"|-(?!-[ \t])[^\s;&|<>()`]++)[ \t]++"
+)
+_SUDO = _BIN + r"sudo[ \t]++(?:" + _SUDO_ARG + r"){0,8}+(?:--[ \t]++)?+"
+_PROGRAM = (
+    r"[ \t]*+(?:" + _SUDO + r")?+(?:(?:env|command)[ \t]++)?+"
+    r"(?:\w+=[^\s;&|<>()`]*+[ \t]++){0,6}+" + _BIN
+)
+POSITIONAL_COMMAND = re.compile(
+    r"(?m)(?:^|(?<=[;&|(`]))"
+    + _PROGRAM
+    + r"(?P<cmd>htpasswd|wpa_passphrase|curl|echo|printf|chpasswd)(?=[ \t<])"
+)
+HTPASSWD_OPTION = re.compile(r"-[bcniBm25dspDv]*(?:[Cr]\d*)?")
+# A cookie file has no '=' in its argument. Only accept short option
+# clusters whose preceding flags take no value. In particular -B is not -b.
+_CURL_SHORT = r"-[fsSkLiIvq#]*"
+CURL_COOKIE_OPTION = re.compile(r"--cookie(?:=|$)|" + _CURL_SHORT + "b")
+# Common options which consume the next word. In `curl -o -b URL` the
+# literal -b is an output filename. Masking URL could hide the target.
+CURL_VALUE_OPTION = re.compile(
+    _CURL_SHORT + r"[AcDdFeHKoTuwXx]|--(?:user-agent|cookie-jar|dump-header|data|data-raw|"
+    r"data-binary|form|referer|header|config|output|upload-file|user|write-out|request|proxy|url)"
+)
+# The pipe must feed sudo in stdin mode or chpasswd. Stop scanning sudo
+# options at its command, so `sudo cat -S` is never a password consumer.
+PASSWORD_PIPE = re.compile(
+    r"\|[ \t]*+(?:"
+    + _BIN
+    + r"sudo[ \t]++(?:"
+    + _SUDO_ARG
+    + r"){0,8}?(?:--stdin|-[EHiknPs]*S[EHiknPs]*)(?=[ \t\n;&|]|$)"
+    r"|(?:" + _SUDO + r")?+" + _BIN + r"(?P<records>chpasswd)(?=[ \t\n;&|]|$))"
+)
+# Direct shell_exec stdin: never generalize user:password to arbitrary
+# input. A compound command might feed that input to a different process.
+_CHPASSWD_OPTIONS = r"(?:[ \t]++(?:-e|--encrypted|--md5|-m))?+[ \t]*+"
+CHPASSWD_COMMAND = re.compile(_PROGRAM + "chpasswd" + _CHPASSWD_OPTIONS)
+# A simple here-document delimiter cannot contain a colon. Stop at the first
+# non-record line, so the subsequent command stays visible even in a short scan.
+CHPASSWD_REDIRECT = re.compile(
+    _CHPASSWD_OPTIONS + r"""(?:<<<(?!<)|<<[ \t]*+(['"]?)\w++\1[ \t]*+\n)"""
+)
+CHPASSWD_RECORD = re.compile(r"(?m)^(?P<prefix>[^:\s;&|<>()`]+:)[^\r\n]+")
 
 # Command-scoped credential flags (v12). Each is anchored on its command with a
 # bounded gap, because the flags are overloaded (`-u` is a uid in `docker exec`,

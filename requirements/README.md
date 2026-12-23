@@ -9,10 +9,10 @@ using the retained-source rebuild and full-state recovery procedure; do not rena
 a lock or replace the interpreter underneath an existing venv.
 Package compatibility ranges in pyproject.toml remain a separate library contract.
 
-Install the selected profile with `python -m pip install --only-binary=:all:
---require-hashes -r requirements/development-py3.12.txt`, then install the checkout
-with `python -m pip install --no-deps --no-build-isolation -e ".[dev]"` and run
-`python -m pip check`. Use the matching interpreter, not a renamed lock file.
+Use the [local loop](../CONTRIBUTING.md#local-loop) to bootstrap pip and install
+the matching profile and checkout in a fresh virtual environment. Follow
+[pip's secure install guidance](https://pip.pypa.io/en/stable/topics/secure-installs/)
+for dependencies. Require hashes and wheels throughout the installation.
 Binary-only installation fails when a qualified wheel is unavailable; it does
 not silently compile a third-party source archive with unreviewed build tooling.
 
@@ -29,6 +29,13 @@ lock and CI review; a dependency update must not collapse the qualification matr
 requirements-audit.txt is a separate complete audit-tool environment, generated
 from requirements-audit.in. Do not install it into the subject environment and
 mistake the resulting mixed environment for either locked profile.
+
+The Pages build has a separate Python 3.12 lock, `requirements-docs.txt`.
+Change the direct pin in `requirements-docs.in` and regenerate the lock with its
+header command. Review the transitive changes, licenses and release artifacts,
+then run the isolated [documentation build](../CONTRIBUTING.md#documentation-build).
+The docs job installs wheels with hashes, and the audit job checks every locked
+version. Neither environment supplies application dependencies.
 
 A lock fixes selected package bytes; it does not establish provenance by itself,
 absence of vulnerabilities, cross-platform qualification or reproducible native

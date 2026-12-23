@@ -17,13 +17,14 @@ Severity order within each section: low before info; smaller effort first.
 ## 2026-12-15 audit pass
 
 Pre-release audit for 0.6.0 ([`audit/2026-12-15-engagement.md`](audit/2026-12-15-engagement.md)).
-The reproduced findings were fixed in the pass (listed there). Everything below was **not**
-fixed, with the reason. `[V]` = reproduced by running code, `[R]` = verified by reading.
+The engagement records the fixes made during that pass. The rows below
+track the two deferrals and their subsequent disposition. `[V]` means
+reproduced by running code, `[R]` means verified by reading.
 
 | ID | Sev | Item | Effort | Why deferred / approach | Owner role |
 |----|-----|------|--------|-------------------------|------------|
-| SC-4 | MED | The documentation site is built from an unhashed `requirements-docs.txt` install `[V]` | S | A hash lock needs network access to generate; the exception, blast radius and follow-up are runbook backlog row L8. Approach: generate `requirements-docs.lock` with hashes, add it to Renovate and `pip-audit`, install with `--only-binary=:all: --require-hashes`. | maintainer |
-| AU-6r | LOW | Positional secrets are not redacted: `htpasswd -b`, `echo PW \| sudo -S`, `chpasswd`, `wpa_passphrase`, `curl -b` `[V]` | M | Outside the reproduced shapes; positional values need per-command rules that do not over-redact ordinary arguments. Approach: command-scoped rules as for `ssh-keygen -N`, each with near-miss tests. | maintainer |
+| SC-4 | MED | The documentation build resolved transitive dependencies without hashes `[V]` | S | **Addressed in source.** The direct pin now lives in `requirements-docs.in`. Its generated Python 3.12 lock keeps the existing `requirements-docs.txt` install path. The build requires hashed wheels in a fresh environment. Renovate refreshes the lock and pip-audit checks it. See runbook L8 and `tests/test_release_workflows.py`. | maintainer |
+| AU-6r | LOW | Positional passwords and inline cookies could appear in audit records `[V]` | M | **Addressed in source.** Patterns version 20 covers common `htpasswd -b`, `sudo -S`, `chpasswd`, `wpa_passphrase` and `curl -b` forms. See [limits](SECURITY.md), runbook §7.5 and `tests/test_patterns.py` for examples that must remain visible. | maintainer |
 
 ## 2026-10-14 audit pass
 
@@ -250,8 +251,8 @@ sandbox; policy.py / ADR 0003; wiring is sound, residual is inherent to
 text-matching → DOC-2); wide-open outbound / SSRF baseline (intended fleet
 posture, ADR 0002); TOFU `accept-new` known_hosts default (documented;
 `ignore` per-call is the SSH-1 auditability gap, not the default);
-revoke not cross-revoking access↔refresh (intentional, **tested** opt-out;
-RFC 7009 leaves it unspecified); `/metrics` unauthenticated (SEC-5,
+single-token revocation (intentional, **tested** opt-out from the
+[RFC 7009 recommendation](docs/auth.md#8-revocation)); `/metrics` unauthenticated (SEC-5,
 operator-accepted); MCP resources/prompts bypassing `Policy.check` (documented;
 expose only Tier-0 host metadata); no injection in the non-shell tools
 (`asyncssh` protocol, stdin, `shlex.quote` + `--`); log/format injection

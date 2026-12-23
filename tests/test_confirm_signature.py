@@ -19,6 +19,7 @@ import pytest
 
 from helpers import text as _text
 from relay_shell.approval import (
+    CHALLENGE_ARGS_CHARS,
     CHALLENGE_PREFIX,
     MAX_SIGNATURE_CHARS,
     NAMESPACE,
@@ -29,6 +30,7 @@ from relay_shell.approval import (
 )
 from relay_shell.broker import ConfirmationBroker
 from relay_shell.config import Settings
+from relay_shell.redaction import _REDACT_SCAN_MARGIN
 from relay_shell.server import build_server
 
 # --- fixtures ------------------------------------------------------------
@@ -425,6 +427,59 @@ async def test_server_challenge_shows_what_runs(tmp_path: Path) -> None:
     assert victim.exists()
 
 
+async def test_positional_credentials_are_hidden_but_still_bound(tmp_path: Path) -> None:
+    """AU-6r: the same masked command can represent two different operations."""
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", _key())))
+    mcp = build_server(cfg)
+    operations = set()
+    for sample in ("first-sample", "other-sample"):
+        # The command is only planned. The conditional also skips the program
+        # if a regression ever bypasses the intended confirmation step.
+        command = f"true || htpasswd -nb alice '{sample}'; printf 'rm -rf'"
+        result = await mcp.call_tool("shell_exec", {"command": command})
+        _, line = _plan(_text(result.content))
+        body = json.loads(line[len(CHALLENGE_PREFIX) :])
+        record = _records(cfg.audit_path)[-1]
+        assert record["action"] == "confirm_plan"
+        assert sample not in line and sample not in json.dumps(record)
+        expected = "true || htpasswd -nb alice [REDACTED]; printf 'rm -rf'"
+        assert json.loads(body["args"])["command"] == record["args"]["command"] == expected
+        assert body["redacted"] == 1
+        operations.add(body["op"])
+    assert len(operations) == 2
+
+
+@pytest.mark.parametrize("field", ["command", "script", "stdin"])
+async def test_signed_plan_requires_a_complete_scan(tmp_path: Path, field: str) -> None:
+    """A small redacted rendering does not prove that the entire input was scanned."""
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", _key())))
+    mcp = build_server(cfg)
+    broker = mcp.relay.broker  # type: ignore[attr-defined]
+    tool = "shell_script" if field == "script" else "shell_exec"
+    # The literal text in printf is Tier 3. No command in this fixture mutates state.
+    prefix = "true || htpasswd -nb alice " if field == "command" else "token="
+    suffix = "; printf 'rm -rf'"
+    limit = CHALLENGE_ARGS_CHARS + _REDACT_SCAN_MARGIN
+    fits = "x" * (limit - len(prefix) - len(suffix))
+    args = {"command": "true"} if field == "stdin" else {}
+    for extra in (1, len(suffix) + 1):
+        args[field] = prefix + fits + "x" * extra + suffix
+        result = await mcp.call_tool(tool, args)
+        body = _text(result.content)
+        assert result.is_error and body.startswith("[REFUSED tier 3")
+        assert CHALLENGE_PREFIX not in body and 'token="' not in body
+        assert broker.pending() == 0
+        record = _records(cfg.audit_path)[-1]
+        assert record["denied"] and record["action"] == "confirm_too_large"
+        assert "x" * 50 not in body + json.dumps(record)
+
+    args[field] = prefix + fits + suffix
+    _, line = _plan(_text((await mcp.call_tool(tool, args)).content))
+    plan = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert json.loads(plan["args"])[field] == prefix + "[REDACTED]" + suffix
+    assert plan["redacted"] == 1 and broker.pending() == 1
+
+
 async def test_server_info_reports_signers(tmp_path: Path) -> None:
     key = _key()
     cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
@@ -458,7 +513,8 @@ async def test_padding_in_env_json_cannot_push_the_script_out_of_the_challenge(
     victim = tmp_path / "victim"
     victim.mkdir()
     script = f"rm -rf {victim}"
-    env = json.dumps({"PAD": "A" * 5000, "API_TOKEN": "SyntheticToken123"})
+    # Ancillary data can legitimately exceed the scan window.
+    env = json.dumps({"PAD": "A" * 25_000, "API_TOKEN": "SyntheticToken123"})
     res = await mcp.call_tool("shell_script", {"script": script, "env_json": env})
     _, line = _plan(_text(res.content))
     body = json.loads(line[len(CHALLENGE_PREFIX) :])
@@ -502,7 +558,10 @@ async def test_a_script_too_long_for_the_challenge_is_refused(tmp_path: Path) ->
     assert victim.exists()
 
 
-async def test_a_long_script_without_signature_approval_is_unchanged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lines", [400, 2000])
+async def test_a_long_script_without_signature_approval_is_unchanged(
+    tmp_path: Path, lines: int
+) -> None:
     """R4 is signature mode only: the token-only broker plans a long script as before."""
     cfg = Settings(
         transport="stdio",
@@ -518,7 +577,7 @@ async def test_a_long_script_without_signature_approval_is_unchanged(tmp_path: P
     mcp = build_server(cfg)
     victim = tmp_path / "victim"
     victim.mkdir()
-    script = "\n".join([": padding line"] * 400 + [f"rm -rf {victim}"])
+    script = "\n".join([": padding line"] * lines + [f"rm -rf {victim}"])
     body = _text((await mcp.call_tool("shell_script", {"script": script})).content)
     assert body.startswith("[CONFIRM REQUIRED tier 3") and 'token="' in body
     assert victim.exists()

@@ -1,8 +1,8 @@
 """Secret redaction for the audit trail.
 
-Audited arguments are scrubbed before they are written so that the audit log
-(which is meant to be shipped off-host) never becomes a secret store. The
-output *body* is never logged at all (only its hash); this module covers the
+Audited arguments are scrubbed before they are written. Treat audit records
+and signed challenges as sensitive even after redaction. The audit log keeps
+only output length and hash, never the body. This module covers the
 *argument* surface, where a caller might pass a token or key inline.
 
 Scope is deliberately bounded. The patterns target well-defined syntaxes:
@@ -19,14 +19,13 @@ the following token) - the PowerShell ``ConvertTo-SecureString 'plaintext'
 credentials, a few cloud-provider assignment forms (AWS
 ``*_SECRET_ACCESS_KEY=``, Azure connection-string
 ``AccountKey=``/``SharedAccessKey=`` and SAS ``sig=``), and a handful of
-provider token shapes. Short-form single-letter flags like ``-p<value>``
-are redacted **only** when a MySQL-family CLI (``mysql``, ``mariadb-*``,
-``mycli``) appears in the same argument string: ``-p`` is overloaded
-across SSH (``-p22``), nmap (``-p1-1000``), and other tools, so the
-MySQL-family gate avoids over-redacting unrelated arguments while still
-covering the common ``mysql -psecret`` shape. Operators putting DB
-passwords on the command line should still prefer ``--password=...``,
-the interactive ``-p`` (no value), or ``~/.my.cnf`` instead.
+provider token shapes. Short flags are overloaded. For example, the
+compact ``-p<value>`` rule requires a MySQL-family CLI to avoid masking
+SSH ports. Command-specific rules also cover positional passwords for
+``htpasswd -b`` and ``wpa_passphrase``, inline curl cookies, simple
+password pipes to ``sudo -S`` and ``chpasswd``, and password records fed
+directly to ``chpasswd`` (v20). These depend on visible command syntax.
+They cannot infer the expansion of a variable or a shell alias.
 
 Beyond those syntaxes, a set of *structurally anchored* provider token
 shapes is collapsed wherever they appear - a bare token in a JSON body or
@@ -41,7 +40,7 @@ tokens, npm ``npm_`` tokens, PyPI ``pypi-`` upload tokens, Anthropic
 prefix and a length floor, never the value's character class, so the rule
 survives a provider rotating its alphabet.
 
-Redaction never hides shell structure (v19). A redacted span stands for one secret
+Preserve recognized shell structure (v19). A redacted span stands for one secret
 value; it must not carry away a following command, redirect or substitution that the
 operator would otherwise read in the audit record or in a signed challenge (ADR 0015).
 Each pattern ends a bare value where the shell would end the word, and :func:`redact`
@@ -68,11 +67,20 @@ The compiled regex tables live in :mod:`relay_shell.patterns`.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from . import patterns
 
-__all__ = ["SHELL_FIELDS", "redact", "redact_args", "redact_args_counted", "redact_counted"]
+__all__ = [
+    "SHELL_FIELDS",
+    "IncompleteScan",
+    "redact",
+    "redact_args",
+    "redact_args_counted",
+    "redact_counted",
+]
 
 # Tool arguments whose text a shell runs, so redaction keeps their shell structure
 # visible: the command line (`shell_exec`, `shell_spawn`, `ssh_exec`, `ssh_spawn`,
@@ -133,6 +141,7 @@ _HEREDOC_WORD = re.compile(r"""(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;&|<
 _COMMENT_START_AFTER = frozenset(" \t\n;&|()<>")
 # Characters that may end a span when live; `$` only as the start of `$(`.
 _STRUCTURE = re.compile(r"[;&|<>()`\n\t]|\$\(")
+_WORD_BREAK = re.compile(r"[ ;&|<>()`\n\t]|\$(?=\()")
 
 
 def _shell_states(text: str) -> bytearray:
@@ -341,6 +350,180 @@ def _sub(pat: re.Pattern[str], text: str, shell: bool = True) -> tuple[str, int]
     return "".join(out), count
 
 
+def _simple_words(text: str, states: bytearray, start: int) -> tuple[list[str], list[int], int]:
+    """Return the shell words, their original offsets and the command boundary."""
+    # Split only on live boundaries. This also handles a closing quote beyond
+    # the audit scan window. Stop at substitutions, including inside double quotes.
+    words: list[str] = []
+    offsets: list[int] = []
+    end = len(text)
+    for boundary in _WORD_BREAK.finditer(text, start):
+        i = boundary.start()
+        if states[i] == _DATA or (states[i] == _DQ and text[i] not in "$`"):
+            # A leading backslash-newline joins physical lines before word
+            # splitting. Counting it as a word would shift password positions.
+            if text[i] == "\n" and i == start + 1 and text[start] == "\\":
+                start = i + 1
+            continue
+        if text[i] not in " \t":
+            end = i
+            break
+        if i > start:
+            words.append(text[start:i])
+            offsets.append(start)
+        start = i + 1
+    if end > start and text[start] != "#":  # a trailing comment is not an argument
+        words.append(text[start:end])
+        offsets.append(start)
+    return words, offsets, end
+
+
+def _cookie_spans(words: list[str], offsets: list[int]) -> Iterator[tuple[int, int]]:
+    """Consume curl option arguments once, including file names that resemble flags."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            break
+        if patterns.CURL_VALUE_OPTION.fullmatch(word):
+            i += 2
+            continue
+        cookie = patterns.CURL_COOKIE_OPTION.match(word)
+        if cookie and word != "--cookie=":
+            skip = cookie.end()
+            if skip == len(word):
+                i += 1
+                skip = 0
+            if i < len(words) and "=" in words[i][skip:]:
+                yield offsets[i] + skip, offsets[i] + len(words[i])
+        i += 1
+
+
+def _htpasswd_index(words: list[str]) -> int | None:
+    """Locate the password only when batch mode supplies it on the command line."""
+    index = 0
+    batch = stdout = False
+    while index < len(words) and words[index].startswith("-"):
+        flag = words[index]
+        if flag == "--":
+            index += 1
+            break
+        if not patterns.HTPASSWD_OPTION.fullmatch(flag):
+            return None
+        batch |= "b" in flag
+        stdout |= "n" in flag
+        index += 2 if flag.endswith(("C", "r")) else 1  # cost or rounds
+    # -n omits the password file, never the username.
+    return index + (1 if stdout else 2) if batch else None
+
+
+def _credential_spans(
+    text: str, states: bytearray, match: re.Match[str]
+) -> Iterator[tuple[int, int]]:
+    """Find credential words in one simple command, keeping offsets into the original."""
+    cmd = match["cmd"]
+    start = match.end()
+    if cmd == "chpasswd":
+        here = patterns.CHPASSWD_REDIRECT.match(text, start)
+        if not here:
+            return  # '< file' names a path
+        start = here.end()
+        if text[start - 1] == "\n":
+            while line := patterns.CHPASSWD_RECORD.match(text, start):
+                left, right = line.end("prefix"), line.end()
+                cut = _structure_at(text, states, left, right)
+                yield left, right if cut < 0 else cut
+                start = right + 1
+            return
+
+    words, offsets, end = _simple_words(text, states, start)
+    if not words:
+        return
+
+    if cmd == "curl":
+        yield from _cookie_spans(words, offsets)
+        return
+    if cmd in ("htpasswd", "wpa_passphrase"):
+        # wpa_passphrase takes an SSID and an optional passphrase.
+        password = _htpasswd_index(words) if cmd == "htpasswd" else 1
+        if password is not None and password < len(words):
+            yield offsets[password], offsets[password] + len(words[password])
+        return
+
+    index = 0
+    step = 1
+    stop = len(words)
+    record = cmd == "chpasswd"
+    joined = cmd == "echo"
+    if cmd == "chpasswd":
+        stop = 1  # a here-string supplies one word
+    else:
+        pipe = patterns.PASSWORD_PIPE.match(text, end)
+        if not pipe:
+            return
+        record = bool(pipe["records"])
+        if cmd == "echo":
+            index = int(words[0] in ("-n", "-e", "-ne", "-en"))
+        else:
+            raw = words[0].strip("\"'")
+            fmt = raw.removesuffix(r"\n").removesuffix("\n")
+            if fmt == "%s":
+                index = 1
+                joined = raw == fmt  # repeated %s without a newline forms one password
+            elif record and fmt == "%s:%s":
+                index, step, record = 2, 2, False  # alternating usernames and passwords
+            elif record and fmt.endswith(":%s") and "%" not in fmt[:-2]:
+                index, record = 1, False  # username in the format string
+            if not pipe["records"] and not joined:
+                stop = min(stop, index + 1)  # sudo reads only the first password line
+
+    for i in range(index, stop, step):
+        word = words[i]
+        left, right = offsets[i], offsets[i] + len(word)
+        if record:
+            user, colon, _ = word.partition(":")
+            if not colon or not user:
+                continue
+            left += len(user) + 1
+            if word[0] in "\"'" and word[-1] == word[0]:
+                right -= 1
+        yield left, right
+        if joined:
+            record = False  # later words continue the password on the same line
+
+
+def _redact_positionals(text: str) -> tuple[str, int]:
+    """Mask before generic rules, so a keyword inside a password counts only once."""
+    if not any(name in text for name in ("htpasswd", "wpa_passphrase", "curl", "sudo", "chpasswd")):
+        return text, 0
+    states = _shell_states(text)
+    out: list[str] = []
+    emitted = count = 0
+    for match in patterns.POSITIONAL_COMMAND.finditer(text):
+        # An escaped separator is part of the current word. Starting another
+        # scan there would re-read the rest of the same command for each one.
+        sep = match.start() - 1
+        if states[match.start("cmd")] != _LIVE or (sep >= 0 and states[sep] == _DATA):
+            continue
+        for start, end in _credential_spans(text, states, match):
+            value = text[start:end]
+            bare = value.strip(_QUOTES_AND_SPACE)
+            if start < emitted or not bare or bare == patterns.REDACTION_PLACEHOLDER:
+                continue
+            out.append(text[emitted:start])
+            # A live substitution may follow an opening quote in the
+            # middle of the value (`curl -b sid="...$(cmd)"`).
+            if end < len(text) and states[end] == _DQ and states[start] != _DQ:
+                out.append('"')
+            out.append(patterns.REDACTION_PLACEHOLDER)
+            emitted = end
+            count += 1
+    if not count:
+        return text, 0
+    out.append(text[emitted:])
+    return "".join(out), count
+
+
 def _apply(pat: Any, repl: str, text: str, shell: bool = True) -> tuple[str, int]:
     if isinstance(pat, re.Pattern):
         return _sub(pat, text, shell)
@@ -362,8 +545,8 @@ def redact(text: str, *, shell: bool = True) -> str:
 def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
     """:func:`redact`, plus the number of spans it replaced."""
     placeholder = patterns.REDACTION_PLACEHOLDER
-    total = 0
-    out, n = _apply(patterns.URL_CREDS_PATTERN, "", text, shell)
+    out, total = _redact_positionals(text) if shell else (text, 0)
+    out, n = _apply(patterns.URL_CREDS_PATTERN, "", out, shell)
     total += n
     out, n = _apply(patterns.URL_TOKEN_USERINFO_PATTERN, "", out, shell)
     total += n
@@ -432,22 +615,46 @@ def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
 #      quoted header value whose closing quote lies beyond the window (or, with no
 #      quote before the header name or value, beyond 4 KB) falls to the bare
 #      branch, which still takes the scheme and the credential (v19).
-# The dropped tail is truncated out of the audit record regardless, so bounding
-# the scan cannot leak a secret the full-string scan would have caught. The
-# margin sits above the 8 KB PEM bound, the one span whose match length the
-# truncation-safety of a delimiter pattern depends on.
+# The margin covers the 8 KB PEM bound. Recognition of a password pipe
+# additionally needs its receiving command within the window. An arbitrary
+# echo or printf without that context must stay visible.
 _REDACT_SCAN_MARGIN = 16384
 
 
+class IncompleteScan(ValueError):
+    """Redacting a signed effect field would leave part of the input unexamined."""
+
+
+@dataclass(slots=True)
+class _Scan:
+    require_full_scan: bool
+    replaced: int = 0
+
+
 def _scrub_str(
-    text: str, max_len: int, counter: list[int] | None = None, shell: bool = True
+    text: str,
+    max_len: int,
+    scan: _Scan | None = None,
+    shell: bool = True,
+    *,
+    password_records: bool = False,
 ) -> str:
     scanned = text[: max_len + _REDACT_SCAN_MARGIN]
+    tail = len(text) - len(scanned)
+    if tail and scan is not None and scan.require_full_scan:
+        # A long secret can shrink to a single marker. The rendered size
+        # alone cannot tell the approver whether we saw the final command.
+        raise IncompleteScan(
+            f"the command, script or target exceeds the {len(scanned)}-character redaction scan"
+        )
+    if password_records:
+        scanned, count = _sub(patterns.CHPASSWD_RECORD, scanned, shell)
+        if scan is not None:
+            scan.replaced += count
     red, replaced = redact_counted(scanned, shell=shell)
-    if counter is not None:
-        counter[0] += replaced
+    if scan is not None:
+        scan.replaced += replaced
     overflow = len(red) - max_len  # redacted chars beyond the cap (scanned part)
-    tail = len(text) - len(scanned)  # unscanned original chars (all dropped)
     if overflow > 0 or tail > 0:
         # Beyond the scan window the count includes the unscanned tail, so the
         # "+N" hint is never misleadingly small.
@@ -455,24 +662,24 @@ def _scrub_str(
     return red
 
 
-def _scrub(value: Any, max_len: int, counter: list[int] | None = None, shell: bool = False) -> Any:
+def _scrub(value: Any, max_len: int, scan: _Scan, shell: bool) -> Any:
     if isinstance(value, bytes):
         # RED-4: bytes would otherwise fall through unredacted. No wrapper
         # passes bytes today; decode defensively (lossy, never raises).
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
-        return _scrub_str(value, max_len, counter, shell)
+        return _scrub_str(value, max_len, scan, shell)
     if isinstance(value, dict):
         # RED-5: scrub keys too; a nested caller-supplied dict could carry a
         # secret in a key. A key is data, never shell text.
         return {
-            (_scrub_str(k, max_len, counter, False) if isinstance(k, str) else k): _scrub(
-                v, max_len, counter, shell
+            (_scrub_str(k, max_len, scan, False) if isinstance(k, str) else k): _scrub(
+                v, max_len, scan, shell
             )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_scrub(v, max_len, counter, shell) for v in value]
+        return [_scrub(v, max_len, scan, shell) for v in value]
     return value
 
 
@@ -485,18 +692,37 @@ def redact_args(
     structure (see :func:`redact`); every other argument is data and is redacted with
     the plain rules, a matched value replaced whole.
     """
-    return {k: _scrub(v, max_len, None, k in shell_fields) for k, v in args.items()}
+    return redact_args_counted(args, max_len, shell_fields)[0]
 
 
 def redact_args_counted(
-    args: dict[str, Any], max_len: int, shell_fields: frozenset[str] = SHELL_FIELDS
+    args: dict[str, Any],
+    max_len: int,
+    shell_fields: frozenset[str] = SHELL_FIELDS,
+    *,
+    require_full_scan: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """:func:`redact_args` with a caller-chosen value cap, plus the number of spans replaced.
 
     The signed confirmation challenge (ADR 0015) uses this with its own caps instead of
     the audit record's 500 characters, and states the count, so the operator can see
-    that what they sign is not the full text.
+    that what they sign is not the full text. With ``require_full_scan`` an unscanned
+    tail raises :class:`IncompleteScan`. The caller still checks the rendered size.
     """
-    counter = [0]
-    out = {k: _scrub(v, max_len, counter, k in shell_fields) for k, v in args.items()}
-    return out, counter[0]
+    scan = _Scan(require_full_scan)
+    out = {}
+    command = args.get("command")
+    for key, value in args.items():
+        if (
+            key == "stdin"
+            and key in shell_fields
+            and isinstance(value, str)
+            and value
+            and isinstance(command, str)
+            and len(command) <= _REDACT_SCAN_MARGIN
+            and patterns.CHPASSWD_COMMAND.fullmatch(command)
+        ):
+            out[key] = _scrub_str(value, max_len, scan, password_records=True)
+        else:
+            out[key] = _scrub(value, max_len, scan, key in shell_fields)
+    return out, scan.replaced

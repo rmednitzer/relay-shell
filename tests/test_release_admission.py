@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -131,6 +133,54 @@ def test_signed_tag_admission_uses_protected_main_trust(tmp_path: Path, case: st
         assert not (tmp_path / "outputs").exists()
 
 
+def _check_sboms(directory: Path, tag: str) -> subprocess.CompletedProcess[str]:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/sbom.yml").read_text())
+    step = next(
+        s["run"]
+        for s in workflow["jobs"]["sbom"]["steps"]
+        if s.get("name") == "Generate CycloneDX SBOM"
+    )
+    script = step.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    return subprocess.run(
+        [sys.executable, "-I", "-c", script, "sbom.json", "sbom.xml", tag],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+def _write_sboms(directory: Path, version: str, wheel: Path | None = None) -> None:
+    """Model the local archive or directory reference produced from pip's direct_url.json."""
+    uri = (wheel or directory).as_uri()
+    refs: list[dict[str, object]] = [{"type": "distribution", "url": uri}]
+    hashes = ""
+    if wheel is not None:
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        refs[0]["hashes"] = [{"alg": "SHA-256", "content": digest}]
+        hashes = f'<hashes><hash alg="SHA-256">{digest}</hash></hashes>'
+    refs.append({"type": "website", "url": "https://example.org/"})
+    (directory / "sbom.json").write_text(
+        json.dumps(
+            {
+                "specVersion": "1.5",
+                "components": [
+                    {"name": "mcp", "version": "2.3.0"},
+                    {"name": "relay-shell", "version": version, "externalReferences": refs},
+                ],
+            }
+        )
+    )
+    (directory / "sbom.xml").write_text(
+        '<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><components>'
+        "<component><name>mcp</name><version>2.3.0</version></component>"
+        f"<component><name>relay-shell</name><version>{version}</version>"
+        f'<externalReferences><reference type="distribution"><url>{uri}</url>{hashes}</reference>'
+        '<reference type="website"><url>https://example.org/</url></reference>'
+        "</externalReferences></component></components></bom>"
+    )
+
+
 @pytest.mark.parametrize(
     ("version", "tag", "accepted"),
     [
@@ -143,28 +193,60 @@ def test_signed_tag_admission_uses_protected_main_trust(tmp_path: Path, case: st
 def test_sbom_admission_requires_matching_release_version(
     tmp_path: Path, version: str, tag: str, accepted: bool
 ) -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/sbom.yml").read_text())
-    step = next(
-        s["run"]
-        for s in workflow["jobs"]["sbom"]["steps"]
-        if s.get("name") == "Generate CycloneDX SBOM"
-    )
-    script = step.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    sbom = tmp_path / "sbom.json"
-    sbom.write_text(
-        json.dumps(
-            {
-                "specVersion": "1.5",
-                "components": [
-                    {"name": "mcp", "version": "2.3.0"},
-                    {"name": "relay-shell", "version": version},
-                ],
-            }
-        )
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(sbom), tag], capture_output=True, text=True, timeout=5
-    )
+    _write_sboms(tmp_path, version)
+    result = _check_sboms(tmp_path, tag)
     assert (result.returncode == 0) == accepted
     if not accepted:
         assert "SBOM_RELEASE_IDENTITY_REFUSED" in result.stderr
+
+
+def _wheel(directory: Path) -> Path:
+    (directory / "requirements").mkdir(parents=True)
+    (directory / "requirements/runtime-py3.14.txt").touch()
+    wheel = directory / ".sbom-dist/relay_shell-0.6.0-py3-none-any.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"synthetic distribution")
+    return wheel
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_omits_build_paths_and_preserves_integrity(tmp_path: Path, legacy: bool) -> None:
+    directory = tmp_path / "build with spaces"
+    directory.mkdir()
+    wheel = None if legacy else _wheel(directory)
+    _write_sboms(directory, "0.6.0", wheel)
+    result = _check_sboms(directory, "v0.6.0")
+    assert result.returncode == 0, result.stderr
+    data = json.loads((directory / "sbom.json").read_bytes())
+    xml = ET.parse(directory / "sbom.xml")
+    refs = data["components"][1]["externalReferences"]
+    urls = [ref["url"] for ref in refs]
+    expected = ["https://example.org/"]
+    if wheel is not None:
+        expected.insert(0, wheel.name)
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        assert refs[0]["hashes"] == [{"alg": "SHA-256", "content": digest}]
+        assert xml.findtext(".//{*}hash[@alg='SHA-256']") == digest
+    assert urls == expected == [r.text for r in xml.findall(".//{*}url")]
+
+
+@pytest.mark.parametrize("extension", ["json", "xml"])
+@pytest.mark.parametrize("fault", ["wrong-hash", "unrelated-uri"])
+def test_sbom_refuses_inconsistent_or_private_references(
+    tmp_path: Path, extension: str, fault: str
+) -> None:
+    wheel = _wheel(tmp_path)
+    _write_sboms(tmp_path, "0.6.0", wheel)
+    path = tmp_path / f"sbom.{extension}"
+    if fault == "wrong-hash":
+        before, after = hashlib.sha256(wheel.read_bytes()).hexdigest(), "0" * 64
+        error = "SBOM_WHEEL_DIGEST_REFUSED"
+    else:
+        before, after = "https://example.org/", "file:///unexpected/path"
+        error = "SBOM_LOCAL_PATH_REFUSED"
+    path.write_text(path.read_text().replace(before, after))
+    originals = {p: p.read_bytes() for p in tmp_path.glob("sbom.*")}
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and error in result.stderr
+    assert after not in result.stderr + result.stdout
+    assert all(p.read_bytes() == original for p, original in originals.items())

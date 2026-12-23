@@ -1,8 +1,9 @@
 # /etc/logrotate.d/relay-shell
 #
-# The audit log is append-only on disk (chattr +a), and so are its rotated archives. The
-# attribute is dropped only for the rotate itself and restored immediately, so a
-# compromised process cannot rewrite history through the rotation window.
+# Rotation needs the append-only attribute cleared on the active file and its
+# archives. The hooks below restore it on a best-effort basis. They cannot
+# protect the log while the flag is clear or against a host administrator.
+# Verify attributes after rotation and keep independent off-host evidence.
 #
 # Why the archives are handled too (A14-D15): logrotate compresses the previous archive
 # (`delaycompress`: writes a .gz and unlinks the plain file) before it runs `prerotate`,

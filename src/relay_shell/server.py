@@ -14,8 +14,9 @@ Every tool runs through one path, ``Relay.run``:
 7. append one audit record (hash of the output, never the body);
 8. flag a refused or failed call ``isError`` on the protocol result (ADR 0016).
 
-A tool can fail, time out, or be denied, but it always returns a single
-bounded, audited string.
+This describes a call that reaches the runner. A transport rejection
+before dispatch never invokes the tool. A disconnected client may lose
+the result of a command that has already run.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ from .notices import (
 from .outcome import FAILED_PREFIXES, mark_failed, track
 from .patterns import PATTERNS_VERSION
 from .policy import Policy, PolicyDecision, Tier, classify, is_read_only_tool
-from .redaction import SHELL_FIELDS, redact_args, redact_args_counted
+from .redaction import SHELL_FIELDS, IncompleteScan, redact_args, redact_args_counted
 from .sessions import (
     LocalPtyTransport,
     Session,
@@ -386,7 +387,7 @@ def _challenge_args(
     effect = {k: v for k, v in audit_args.items() if k in CHALLENGE_EFFECT_FIELDS}
     data = {k: v for k, v in audit_args.items() if k not in CHALLENGE_EFFECT_FIELDS}
     shown, replaced = redact_args_counted(
-        effect, max_len=CHALLENGE_ARGS_CHARS, shell_fields=shell_fields
+        effect, max_len=CHALLENGE_ARGS_CHARS, shell_fields=shell_fields, require_full_scan=True
     )
     shown_data, replaced_data = redact_args_counted(
         data, max_len=CHALLENGE_DATA_CHARS, shell_fields=shell_fields
@@ -822,8 +823,8 @@ class Relay:
         red = redact_args(audit_args, shell_fields=shell_fields)
         mode = self.settings.policy_mode
         if len(policy_text) > self.settings.max_input:
-            # Refuse before any regex runs over it: the scan is synchronous (about
-            # 0.5 s per MiB) and a partial scan would let padding hide a command.
+            # Bound classification work even when it runs in a worker. The audit
+            # view above is shortened for display and cannot stand in for policy text.
             tier = classify(tool, "")
             body = (
                 f"[DENIED tier {int(tier)} ({tier.name}): input is {len(policy_text)} "
@@ -913,10 +914,10 @@ class Relay:
                     # rendered first and whole; other arguments get their own smaller
                     # cap and are what the line's bound cuts. When what runs does not
                     # fit, refuse: a challenge is never signed with it cut.
-                    shown, replaced = _challenge_args(audit_args, shell_fields)
                     try:
+                        shown, replaced = _challenge_args(audit_args, shell_fields)
                         render_challenge_args(shown)
-                    except ChallengeTooLarge as exc:
+                    except (IncompleteScan, ChallengeTooLarge) as exc:
                         body = (
                             f"[REFUSED tier {int(decision.tier)} ({decision.tier.name}): "
                             f"{exc}, so the operator could not read all of what they "
@@ -947,10 +948,9 @@ class Relay:
                         return body
 
                 def _describe(token: str, op_hash: str) -> str:
-                    # The operator signs this line: tool, redacted args (never a raw
-                    # secret, what runs first and whole), the binding hash and the
-                    # expiry, and how many spans redaction replaced (ADR 0015, H-4/SC-4:
-                    # what is signed is what runs).
+                    # The operator signs the tool, redacted arguments, binding hash,
+                    # expiry and replacement count (ADR 0015, H-4/SC-4). The binding
+                    # still covers the original values, including anything masked.
                     return build_challenge(
                         token=token,
                         tool=tool,
@@ -1424,7 +1424,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         server_kwargs["auth"] = build_auth_settings(cfg.auth_issuer, cfg.auth_resource_url or None)
         server_kwargs["auth_server_provider"] = make_oauth_provider(cfg)
 
-    mcp = RelayMCPServer("relay-shell", **server_kwargs)
+    # Both discovery and legacy initialization should match the server_info tool.
+    mcp = RelayMCPServer("relay-shell", version=__version__, **server_kwargs)
 
     # ---- local shell -------------------------------------------------------
     @mcp.tool(annotations=_tool_annotations("shell_exec"))
@@ -1700,15 +1701,16 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     async def session_send(
         session_id: str, data: str, enter: bool = True, ctx: Context | None = None
     ) -> str:
-        """Send input to a session (local or SSH). ``enter`` appends a newline.
+        """Send UTF-8 input to a session (local or SSH) and report the byte count.
 
+        The count includes the newline appended when ``enter`` is true.
         The line the shell will run (with any partial line typed before) is
         tier-classified like a command. Read the result with ``session_recv``.
         """
 
         async def _work() -> tuple[str, int | None]:
-            payload = data + ("\n" if enter else "")
-            await app.sessions.send(session_id, payload.encode("utf-8"))
+            payload = (data + ("\n" if enter else "")).encode("utf-8")
+            await app.sessions.send(session_id, payload)
             return (f"sent {len(payload)} bytes to {session_id}", None)
 
         # What reaches the audit record is decided here, before the send clears the
@@ -2222,11 +2224,10 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
         Opens caller-chosen outbound TCP connections to each host on
         ``port`` and reads their public host keys in known_hosts line
-        format. Useful for pre-populating ``~/.ssh/known_hosts`` so a
-        service account can run ``strict`` without a manual
-        ``accept-new`` seeding pass. At most 32 hosts per call; ``key_types``
-        from ``rsa``, ``ecdsa``, ``ed25519``, ``dsa``. It writes nothing:
-        review the keys before adding them.
+        format. Verify each fingerprint against an independent trusted
+        source before adding it to ``~/.ssh/known_hosts``. This tool does
+        not authenticate the host or write keys. At most 32 hosts per
+        call, with ``key_types`` from ``rsa``, ``ecdsa``, ``ed25519``, ``dsa``.
         """
 
         async def _work() -> tuple[str, int | None]:

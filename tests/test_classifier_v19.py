@@ -362,8 +362,9 @@ def test_new_rules_stay_linear(unit: str) -> None:
     assert elapsed < 3.0, f"{unit!r}: {elapsed:.1f}s, possible ReDoS regression"
 
 
-def test_patterns_version_is_19() -> None:
-    assert patterns.PATTERNS_VERSION == "19"
+def test_patterns_version_includes_v19_classification() -> None:
+    # v20 extends redaction only. The classification corpus above still applies.
+    assert patterns.PATTERNS_VERSION == "20"
 
 
 # --- review: the HTTP rules match anywhere; no fix lowers a tier v18 caught ------------

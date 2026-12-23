@@ -4,7 +4,8 @@
 # One-time repo setting required:
 #   Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
 # (this replaces the former Jekyll "Deploy from a branch" source).
-# Local preview:  pip install -r requirements-docs.txt && mkdocs serve
+# Local preview after the locked install in CONTRIBUTING.md
+#   .venv-docs/bin/mkdocs serve
 site_name: relay-shell
 site_description: >-
   A Model Context Protocol server for complete shell and SSH operation: open by
@@ -18,8 +19,15 @@ edit_uri: edit/main/docs/
 copyright: Apache-2.0 licensed.
 docs_dir: docs
 
+# Missing section IDs are informational by default, even with --strict.
+validation:
+  links:
+    anchors: warn
+
 theme:
   name: material
+  # Show the repository link without fetching statistics on page load.
+  custom_dir: docs/.overrides
   palette:
     # Dark by default (per the site's design), with a one-click light toggle.
     - scheme: slate

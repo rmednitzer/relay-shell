@@ -1,9 +1,8 @@
 """Drift detection between shipped deploy templates and what's on disk.
 
 ``relay-shell --verify-deploy`` compares each template under ``deploy/``
-against the file the installer is expected to have laid down (e.g.
-``/etc/systemd/system/relay-shell.service``), to confirm nobody hand-edited it
-and that an upgrade replaced it.
+against the corresponding file on disk. A match says nothing about who
+wrote the file or whether the running service has loaded it.
 
 The comparison is byte-for-byte after stripping a single optional *leader
 line* that the installer prepends (the Caddyfile marker
@@ -148,11 +147,10 @@ def verify_pair(pair: Pair, templates_dir: Path, install_prefix: Path | None) ->
             detail=f"{install_path} does not exist",
         )
     try:
-        # Pin UTF-8: the comparison is byte-exact and the locale encoding
-        # varies. A TOCTOU after ``is_file()`` or a permission error becomes a
-        # Finding, since ``verify_deploy`` never raises into the caller.
-        template = tpl_path.read_text(encoding="utf-8")
-        installed = install_path.read_text(encoding="utf-8")
+        # Decode explicitly. Text mode would silently normalize CRLF or
+        # bare CR to LF and report a match for different bytes.
+        template = tpl_path.read_bytes().decode("utf-8")
+        installed = install_path.read_bytes().decode("utf-8")
     except OSError as exc:
         return Finding(
             name=pair.name,
@@ -170,8 +168,9 @@ def verify_pair(pair: Pair, templates_dir: Path, install_prefix: Path | None) ->
             status=Status.DRIFT,
             detail=f"not valid UTF-8: {exc.reason}",
         )
-    if pair.leader and installed.startswith(pair.leader):
-        installed = installed[len(pair.leader) :].lstrip("\n")
+    if pair.leader:
+        # install-edge.sh writes exactly one marker line before the template.
+        installed = installed.removeprefix(pair.leader + "\n")
     if installed == template:
         return Finding(
             name=pair.name,

@@ -177,7 +177,7 @@ def config_warnings(settings: Settings, *, euid: int | None = None) -> list[str]
     elif settings.ssh_known_hosts == "accept-new":
         warnings.append(
             "RELAY_SHELL_SSH_KNOWN_HOSTS=accept-new: an unknown host key is trusted on first "
-            "contact; 'strict' with ssh_keyscan removes the exposure"
+            "contact. For 'strict', verify fingerprints independently before trusting scanned keys"
         )
     if settings.ssh_allow_weaker_known_hosts:
         warnings.append(

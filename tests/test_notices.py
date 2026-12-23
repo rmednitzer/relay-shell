@@ -155,6 +155,7 @@ def test_default_posture_is_reported_as_warnings() -> None:
     assert "policy mode is open" in joined
     assert "RELAY_SHELL_CONFIRM_TIER3 off" in joined
     assert "accept-new" in joined
+    assert "verify fingerprints independently" in joined
     assert "known_hosts=ignore per call" in joined
     assert "AUDIT_CHAIN is off" in joined
     assert "running as root" not in joined

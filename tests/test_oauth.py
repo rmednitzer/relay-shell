@@ -157,9 +157,8 @@ async def test_non_lockdown_still_allows_client_update(tmp_path: Path) -> None:
 async def test_revoke_access_token_removes_only_access(tmp_path: Path) -> None:
     """Revoking an access token must not cascade to its paired refresh token.
 
-    RFC 7009 leaves that direction unspecified and the provider opts out; the
-    refresh -> access direction is asserted in
-    ``test_revoke_refresh_token_removes_refresh``.
+    RFC 7009 section 2.1 permits revoking the paired refresh token. This provider
+    keeps it. The test below checks revocation in the other direction.
     """
     from mcp.server.auth.provider import AccessToken
     from mcp.shared.auth import OAuthClientInformationFull
@@ -199,7 +198,8 @@ async def test_revoke_refresh_token_removes_refresh(tmp_path: Path) -> None:
         )
     )
     assert await p.load_refresh_token(client, issued.refresh_token) is None
-    # No cascade: the paired access token stays valid.
+    # The provider keeps the paired access token despite the recommendation
+    # in RFC 7009 section 2.1. Operators must account for its remaining lifetime.
     assert await p.load_access_token(issued.access_token) is not None
 
 

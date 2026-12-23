@@ -33,17 +33,19 @@ audit-pass deferrals. §8 lists the documentation conventions that keep the
 
 Read these in order:
 
-1. `README.md` - what the project is and why.
-2. `SECURITY.md` - the threat model and the trust boundary.
-3. `docs/architecture.md` - the request lifecycle diagram is the spine.
-4. `docs/adr/0002-no-sandbox-full-access.md` - why no sandbox.
-5. `docs/adr/0003-tiered-authority.md` - the policy layer.
-6. `src/relay_shell/server.py` - every tool is wired here through one path.
-7. `tests/test_stdio_e2e.py` - the end-to-end contract; one fixture, one
-   real subprocess, one real tool call. If this passes the wiring is sound.
+1. `README.md` and `SECURITY.md` for intended authority and trust boundaries.
+2. [Architecture](architecture.md#request-lifecycle) for the call lifecycle.
+3. [Full access](adr/0002-no-sandbox-full-access.md) and
+   [tiered authority](adr/0003-tiered-authority.md) for the operating model.
+4. `src/relay_shell/server.py` for dispatch, policy, auditing and result flags.
+5. `tests/test_stdio_e2e.py` and `tests/test_server.py` for transport and
+   catalog checks. Read each changed module alongside its focused tests.
 
-Then read any module through its dedicated test (e.g. `redaction.py` <->
-`tests/test_redaction.py`); tests are the executable spec.
+For maintenance, use [NIST SSDF 1.1](https://csrc.nist.gov/pubs/sp/800/218/final)
+PW.4.4 to review third-party components (§6.6) and PW.8.2 to design, run and
+record security tests (§§2–4). Record the revision, environment, results,
+skips and remaining risks. These references guide the review. They do not
+establish conformance.
 
 ---
 
@@ -54,102 +56,80 @@ Goal: confirm the system still behaves as the docs and ADRs say, and surface dri
 ### 2.1 Inventory
 
 ```bash
-git ls-files | sort > /tmp/files.txt
+git status --short --branch
+git diff --stat
+git diff --cached --stat
+git ls-files | sort
 wc -l src/relay_shell/*.py src/relay_shell/auth/*.py tests/*.py
 ```
 
-Compare against the layout in `README.md` and the module table in
-`docs/architecture.md`. Any new file that is not in either is undocumented
-drift; fix the doc or remove the file.
+Check the module table in [Architecture](architecture.md) against the
+implementation. Review new public files for local settings, host identifiers,
+credentials, raw logs and private paths. Inspect untracked files separately
+because `git diff` omits them.
 
 ### 2.2 Capability surface
 
 ```bash
-# Every tool registered:
-python -c "import asyncio; from relay_shell.config import Settings; \
-  from relay_shell.server import build_server; \
-  m = build_server(Settings(audit_path='/tmp/a.jsonl')); \
-  print(*sorted(t.name for t in asyncio.run(m.list_tools())), sep='\n')"
+pytest -v tests/test_server.py
 ```
 
-Cross-check against:
-
-- `docs/tools.md` (every tool documented, default tiers shown)
-- `tests/test_server.py::_EXPECTED` (the contract test)
-- The capability tables in `README.md`
-
-All three must list the same set; a mismatch means a tool was added without
-finishing the loop.
+This compares registered tools with the catalog in `docs/tools.md`, the
+capability tables in `README.md` and `_EXPECTED` in the test. It also checks
+the catalog over both [HTTP protocol flows](tools.md#mcp-clients), including
+client errors before dispatch. A catalog change needs the full checklist in §6.1.
 
 ### 2.3 Audit-the-audit
 
-The audit guarantee is "every tool call appended as one JSON line with hash
-+ length, never body". Confirm it by driving one real tool through the audited
-runner and inspecting the record:
+Use the development environment from §4.1. The stdio test launches
+`python -m relay_shell` with a private temporary audit path. It reads
+`server_info` and runs a harmless shell expression. The output marker exists
+only after shell expansion, so the test distinguishes a logged argument
+from a leaked output body. It checks the byte length and digest of each
+response against its JSONL record.
 
 ```bash
-AUDIT=/tmp/audit-check.jsonl
-rm -f "$AUDIT"
-python -c "
-import asyncio
-from relay_shell.config import Settings
-from relay_shell.server import build_server
-mcp = build_server(Settings(audit_path='$AUDIT'))
-asyncio.run(mcp.call_tool('server_info', {}))
-"
-jq -c 'keys' "$AUDIT" | sort -u
+pytest -v tests/test_stdio_e2e.py tests/test_audit.py tests/test_cancellation_audit.py
 ```
 
-Every record must contain `ts, tool, tier, denied, args, output_sha256,
-output_len, exit_code` at minimum; a missing required field is an audit
-regression. `request_id`, `client_id`, and `action` are context-dependent and
-may be absent: `action` is `confirm_plan` / `confirm_execute` / `confirm_stale` /
-`confirm_full` / `confirm_too_large` (signature approval only) only under
-the Tier-3 confirmation broker (`RELAY_SHELL_CONFIRM_TIER3`; ADR 0009, ADR 0020), which also
-adds `content` (the file binding) to those records when the command names local files;
-`cancelled` when the caller went away mid-call, and `cancelled_queued` when it went away while
-the call waited for an execution slot (ADR 0017); a `queue_full` or `cancelled_queued`
-record of a confirmed call adds `confirm_consumed: true` (and `content`); `intent` appears only under the
-opt-in write-ahead record `RELAY_SHELL_AUDIT_INTENT`. The default-off broker
-keeps the record byte-identical (no `action` field). `escaped: true` marks a record
-that held a lone surrogate (an undecodable file name): its backslashes are written as
-`\\` and the surrogates as `\xNN` / `\uDXXX` ([ADR 0007](adr/0007-audit-hash-chain.md)).
+An audit write can fail and a process can exit before it records completion.
+Check the deployed sink and independent evidence as well (§2.9).
 
-Grep for the canonical "must never appear" markers:
+Check each **tool-call** record for `ts`, `tool`, `tier`, `denied`, `args`,
+`output_sha256`, `output_len` and `exit_code`. `request_id` and `client_id`
+depend on the request context. Additional syscall observations and overflow
+markers have a separate schema and carry no output digest (ADR 0006).
+
+| When | Expected marker |
+|---|---|
+| A confirmation is planned, consumed or refused | `action` can be `confirm_plan`, `confirm_execute`, `confirm_stale`, `confirm_full` or, for signature approval, `confirm_too_large`. `content` describes any local file binding. |
+| A caller cancels or the queue is full | `cancelled`, `cancelled_queued` or `queue_full`. For either queue outcome, a previously consumed token stays spent and the record includes `confirm_consumed: true`. |
+| Write-ahead logging is enabled | `action=intent` precedes execution. Look for a separate completion record. |
+| A record contains an undecodable filename or another lone surrogate | `escaped: true` marks the reversible escapes described in [ADR 0007](adr/0007-audit-hash-chain.md). |
+
+For a deployment with `RELAY_SHELL_AUDIT_CHAIN=true`
+([ADR 0007](adr/0007-audit-hash-chain.md)), verify the active file and the
+independently retained copy. Select each path explicitly. Use `--segment`
+only for a known rotation segment that starts after genesis.
 
 ```bash
-# Output bodies must never reach the audit log (the stdio e2e test asserts
-# this; this is the operator's manual cross-check).
-grep -F "body-42-only" "$AUDIT" && echo "FAIL: output body leaked into audit"
+relay-shell --verify-audit --audit-path "${AUDIT:?set AUDIT to the file to verify}" --json
 ```
 
-If the deployment runs with `RELAY_SHELL_AUDIT_CHAIN=true`
-([ADR 0007](adr/0007-audit-hash-chain.md)), also verify the tamper-evident
-chain, on the live log and on a shipped off-host copy:
-
-```bash
-relay-shell --verify-audit --json
-# fail-closed: exit 0 only for a clean, genesis-anchored chain. exit 2 for a
-# missing/empty log, a record edited / reordered / inserted / deleted from the
-# interior, a line that is not JSON (also before the first chained record: a
-# torn first append), or a non-genesis start (head-truncation). Pass --segment
-# to verify a mid-stream rotation segment. server_info reports whether the chain is even
-# on:  .audit.chain == true  and  .audit.format == "jsonl"
-# and whether the cross-process chain lock is held:  .audit.chain_lock == true
-```
+Exit 0 means the chain passed the requested check. Exit 2 includes missing,
+empty, malformed and inconsistent evidence. Check `server_info.audit` for
+`chain=true`, `format=jsonl` and `chain_lock=true`.
 
 Several relay processes may write one chained log; they serialize through the advisory lock
 `.audit.jsonl.lock` beside it ([ADR 0019](adr/0019-shared-audit-chain.md)). A chained logger
 that could not open the lock reports `chain_lock: false`: treat that as a finding when more
 than one process writes the log.
 
-A `FAILED` result is page-worthy: a missing/empty audit log, or an on-disk
-stream that diverged from what the relay emitted (`broken_at` localizes a
-break). Single-file verification does not detect **tail-truncation** (dropping
-the newest records leaves a valid prefix); catch that by comparing the latest
-`seq` against the off-host copy, which has the later records. The default is
-strict (a non-genesis start fails as possible head-truncation); pass `--segment`
-only for a mid-stream rotation segment that legitimately starts at `seq > 0`.
+Investigate any failed check. `broken_at` identifies the first broken
+line when available. A valid local prefix cannot establish that the tail
+survived. Compare sequence numbers and hashes with independently retained
+records and check for shipping delays before concluding that history is
+complete.
 
 If the deployment runs with `RELAY_SHELL_SECCOMP_NOTIFY=true`
 ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)), confirm the
@@ -159,109 +139,55 @@ silent audit gap on the child side. `server_info.seccomp.supported` must be
 one real `shell_exec` should leave at least one `syscall_notify` line behind:
 
 ```bash
-jq -r 'select(.tool=="syscall_notify") | .syscall' "$AUDIT" | sort -u
-# expect at least: execve
+jq -r 'select(.tool=="syscall_notify") | .syscall' "${AUDIT:?set AUDIT to the active log}" | sort -u
 ```
 
-Treat `supported=false` while the env var is on as a finding: grant
-`CAP_SYS_ADMIN` (the channel installs without `no_new_privs`, so set-uid/`sudo`
-is unaffected) or accept the child-side gap explicitly.
+Correlate the new `execve` event with that call. An old event on its own
+does not establish that the current process is recording. If support is
+unavailable, record the gap and review the deployment separately. Enabling
+a host capability changes the service's authority.
 
 ### 2.4 Policy posture
 
 ```bash
-python -c "
-from relay_shell.policy import Policy, classify, Tier
-p_open = Policy('open')
-p_ro   = Policy('readonly')
-p_g    = Policy('guarded', allow=r'systemctl restart nginx')
-for cmd in ['ls', 'rm -rf /tmp/x', 'systemctl restart nginx',
-            'sudo apt-get install foo', 'shutdown -h now']:
-    t = classify('shell_exec', cmd)
-    print(f'{cmd!r:40} tier={int(t)} open={p_open.check(\"shell_exec\", cmd).allowed} '
-          f'ro={p_ro.check(\"shell_exec\", cmd).allowed} '
-          f'guarded={p_g.check(\"shell_exec\", cmd).allowed}')
-"
+pytest -v tests/test_policy.py tests/test_notices.py tests/test_execution_lane.py
 ```
 
-Check that every Tier 2+ example is denied under `guarded` unless allowlisted
-(`guarded` refuses both `STATEFUL` (2) and `IRREVERSIBLE` (3)), that `readonly`
-permits only Tier 0, and that the deny list fires in `open`.
+Check both sides of the contract. With the default `open` policy no operation
+is refused for its meaning. Explicit deny rules take precedence in every mode,
+including over an allow pattern. `guarded` requires an allow match for Tier 2
+and above. `readonly` permits only Tier 0. Check the service's actual settings
+through the intended client. Keep policy text and allowlists private.
 
 ### 2.5 Secret redaction
 
 ```bash
-python -c "
-from relay_shell.redaction import redact
-# Provider-token samples are assembled from prefix + body at runtime so this
-# runbook never ships a contiguous secret-shaped literal (same reason
-# tests/test_patterns.py uses _synth); redact() still sees the joined value.
-samples = [
-  'Authorization: Bearer abcdef123456',
-  'curl -H \"Authorization: Bearer eyJabc.def\" https://api/...',
-  'mysql -uroot -pleaked-pw -h db',
-  'ssh -p22 user@host',                       # MUST NOT redact -p22
-  'export GITHUB_TOKEN=' + 'ghp_' + 'abcdefghijklmnopqrstuvwxyz0123456789',
-  '--password \"top secret pass\" --host db',
-  '-----BEGIN OPENSSH PRIVATE KEY-----\\nAAAA\\n-----END OPENSSH PRIVATE KEY-----',
-  # Bare provider tokens (no --flag / Bearer prefix) — must still redact:
-  '{\"k\": \"' + 'AIza' + 'SyD-1234567890abcdefghijklmnopqrstuv\"}',  # Google API key
-  'export NPM_TOKEN=' + 'npm_' + 'abcdefghijklmnopqrstuvwxyz0123456789',  # npm token
-  'id_token=' + 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N',  # JWT
-]
-for s in samples: print(redact(s))
-"
+pytest -v tests/test_patterns.py tests/test_redaction*.py tests/test_session_secret_audit.py
+pytest -v tests/test_confirm_signature.py
+pytest -m fuzz -v
 ```
 
-Compare with the assertions in `tests/test_redaction.py`. A common secret shape
-that reaches real audit logs unredacted is a bug against `redaction.py`, not a
-deployment problem.
+Use synthetic values. Pair each secret with a similar argument that must
+remain visible, such as a cookie and a cookie filename, or a password and a
+username. Check for retained commands, redirects and substitutions. Exercise
+the audit cap and both signature limits. See the
+[redaction scope and response procedure](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md#what-redaction-covers).
+Do not paste audit records or approval lines into public reports.
 
 ### 2.6 Resource bounds and timeouts
 
-`server_info` reports the effective limits; check them against the deployed
-posture (single-owner lab vs production):
-
-```bash
-RELAY_SHELL_AUDIT_PATH=/tmp/a.jsonl \
-RELAY_SHELL_SSH_CONFIG=/tmp/no \
-RELAY_SHELL_MAX_TIMEOUT=900 \
-RELAY_SHELL_MAX_OUTPUT_HARD=1048576 \
-RELAY_SHELL_MAX_SESSIONS=64 \
-RELAY_SHELL_MAX_FORWARDS=64 \
-RELAY_SHELL_MAX_CONCURRENT_CALLS=32 \
-RELAY_SHELL_MAX_QUEUED_CALLS=64 \
-python -c "
-import asyncio
-from relay_shell.config import Settings
-from relay_shell.server import build_server
-mcp = build_server(Settings(audit_path='/tmp/a.jsonl'))
-# Call the live server_info tool and print its JSON response so the
-# bounds reported here include any runtime overrides, not just Settings.
-result = asyncio.run(mcp.call_tool('server_info', {}))  # a CallToolResult (SDK v2)
-for block in result.content:
-    if getattr(block, 'type', '') == 'text':
-        print(block.text)
-"
-```
-
-Document the reason for any bound wider than the ADR-blessed defaults in the
-operator's env file, not in the code.
+Call `server_info` through the actual client. Compare `limits` with the
+approved configuration, especially input length, timeout, output cap, session
+and connection limits, and running and queued calls. `execution` shows current
+occupancy. A locally constructed server cannot establish those values for a
+deployment. Record the reason for an override in the private configuration.
 
 ### 2.7 SSH posture
 
-```bash
-# Inventory + known-hosts mode actually resolved on this host:
-RELAY_SHELL_AUDIT_PATH=/tmp/a.jsonl python -c "
-from relay_shell.config import get_settings
-from relay_shell.inventory import Inventory
-s = get_settings()
-inv = Inventory(s.ssh_config, s.inventory).load()
-for h in inv.hosts(): print(h.as_dict())
-print('default known_hosts mode:', s.ssh_known_hosts)
-print('per-call weaker mode allowed:', s.ssh_allow_weaker_known_hosts)
-"
-```
+Review `server_info.ssh.known_hosts_default`, `allow_weaker_known_hosts` and
+`inventory_hosts` through the intended client. Compare with the expected
+inventory privately. Fetch candidate keys only for authorized targets and
+[verify their fingerprints independently](deployment.md#7-ssh-credential-scoping).
 
 For production: `ssh_known_hosts` should be `strict` and
 `ssh_allow_weaker_known_hosts` `false`, so a caller cannot pass `known_hosts=ignore` per
@@ -271,15 +197,20 @@ own `known_hosts` (it is operator-written); the audit record shows the mode actu
 
 ### 2.8 Edge / OAuth (HTTP transport only)
 
-If a host actually serves the HTTP transport, run from outside the CIDR
-allowlist and confirm 403:
+For an authorized edge using the shipped Caddyfile, test from outside the
+source allowlist. Expect 403 for `/mcp`. If OAuth is enabled, the public
+protected-resource metadata for `/mcp` should return 200. Check TLS with
+the intended trust store. Use `--cacert` for a private CA.
 
 ```bash
-curl -sk -o /dev/null -w "%{http_code}\n" "https://${RELAY_SHELL_EDGE_DOMAIN}/"
-# Expected: 403 (CIDR-blocked) from any IP not in RELAY_SHELL_EDGE_CLIENT_CIDRS.
-curl -sk -I "https://${RELAY_SHELL_EDGE_DOMAIN}/.well-known/oauth-protected-resource"
-# Expected: 200 (discovery is always reachable, by design).
+edge="https://${RELAY_SHELL_EDGE_DOMAIN:?set the authorized edge domain}"
+curl --silent --show-error --max-time 10 -o /dev/null -w '%{http_code}\n' "$edge/mcp"
+curl --silent --show-error --max-time 10 -o /dev/null -w '%{http_code}\n' \
+  "$edge/.well-known/oauth-protected-resource/mcp"
 ```
+
+Use the approved client on the allowed route for the positive test. Metadata
+access alone proves neither authentication nor authorization to invoke tools.
 
 `scripts/healthcheck.sh` is the local liveness probe: a non-zero exit is
 alertable; any HTTP response (including 401/403/404) means the listener is up.
@@ -298,25 +229,23 @@ files may refuse chmod), and existing operator-created rotation-file modes remai
 unchanged. New files use mode 0600. Do not interpret a regular-file check as a
 proof of durable persistence.
 
-On a real deployment:
+For the default log path, use the [non-mutating checks](deployment.md#6-audit).
+If the optional evidence verifier is installed, check its timer and local
+anchor privately.
 
 ```bash
-# Append-only attribute set?
-lsattr /var/log/relay-shell/audit.jsonl | head -1
-# Logrotate config installed and recognized?
-sudo logrotate -d /etc/logrotate.d/relay-shell 2>&1 | head -30
-# Off-host shipping running?  The shipper itself is deployment-specific; if the
-# bundled verifier/sync (deploy/evidence/) is installed, check the anchor:
-jq '{valid, generated_at, latest_seq, retention_pruned_head}' /var/log/relay-shell/latest-anchor.json
-systemctl status relay-audit-evidence.timer
+systemctl is-active relay-audit-evidence.timer
+sudo jq '{valid, generated_at, latest_seq, retention_pruned_head}' \
+  /var/log/relay-shell/latest-anchor.json
 ```
 
-`valid` must be `true` and `generated_at` recent; `valid: false` or a stale anchor means
-off-host publishing has stopped (read `chain-verification.jsonl` for the errors). A degraded
-audit (a bad path at start-up, a non-regular sink, or a write that failed at runtime) is
-reported in `server_info().audit.degraded`, the `relay_shell_audit_degraded` gauge and, over
-HTTP, a 503 from `GET /readyz` (ADR 0021). That flag flipping to `true` in production
-is page-worthy.
+Check that `valid` is true and `generated_at` is recent for the configured
+schedule. If either check fails, inspect the verifier's latest run and its
+`chain-verification.jsonl` privately. A timer or local anchor cannot confirm
+delivery. Verify the newest retained record at the destination too.
+Alert on `server_info.audit.degraded`, the `relay_shell_audit_degraded` gauge
+or HTTP 503 from `/readyz` (ADR 0021). Calls can continue while evidence is
+missing.
 
 ---
 
@@ -363,11 +292,11 @@ Use for every PR, your own or external.
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
 | `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. |
 | `audit.py`           | Output body never written, only `sha256` + `len`. `degraded` path still degrades, not crashes, and a runtime write failure (not just a bad path at start-up) sets `degraded`, and so does a seccomp-notify monitor that fails open (`mark_degraded`, first reason kept; ADR 0006). With `audit_chain` on, `seq`/`prev`/`chain` are appended under `_chain_lock` and the `flock` of `.<log name>.lock`, after `_sync_chain` picks up other processes' records, and `verify_chain` round-trips (ADR 0007, ADR 0019); the lock file's name never matches `audit.jsonl*`; the default-off path is byte-identical. |
-| `redaction.py`       | Consumes `patterns`; the loop order (URL creds → prefix patterns → whole-match patterns → MySQL family) is unchanged. A redacted span never removes shell syntax: every match is cut at the first character `_shell_states` marks live (`tests/test_redaction_structure.py`, `tests/test_fuzz.py::test_redact_never_removes_shell_syntax`); the lexer and every rule stay linear on 200 KB adversarial input. |
+| `redaction.py` | Apply positional rules to shell text before the generic rules. Keep live operators visible and verify both masked and visible examples. An incomplete effect scan must never reach signature planning. Check counts, field limits and timing in `tests/test_redaction*.py`, `tests/test_confirm_signature.py` and `tests/test_fuzz.py`. |
 | `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. |
 | `sshpool.py`         | `known_hosts` arg is validated and, when `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`, may not weaken the server default. The connection cache key includes user, port, verification mode, identity key and jump host; a failed or cancelled connect always releases its single-flight slot. `L:`/`D:` forwards listen on loopback only. Forwards leak-free, including a cancel between binding a listener and tracking it, and between opening an `ssh_spawn` channel and its transport owning it. A caller-supplied host, user and jump hop must be a plain token (`_check_ssh_tokens`): they are substituted into the operator's `ProxyCommand`, so whitespace or a leading `-` would add local argv. In `run`, only `ChannelOpenError` is a definite failure: any other connection error once the exec request could have been sent raises `OutcomeUnknownError`, and output is captured through `util.CaptureBudget` (shared head within the cap, bounded tail per stream) with a timeout's `[TIMEOUT after Ns]` text first (ADR 0018). |
 | `auth/oauth.py`      | File modes (0o700 dir / 0o600 files), atomic save (unique temp, fsync, rename; ownership of the state dir kept when run as root), approval written before the client, lazy expiry, single-client lockdown intact, refusals raised as `RegistrationError`/`TokenError` (never a bare exception), every grant bound to the configured resource. |
-| `auth/admin.py`      | Approve / reject only touch the named client's approval, codes and tokens; an unreadable store is an error, not empty. |
+| `auth/admin.py` | Check the named client's registration and approval. Rejection also removes its codes and tokens. Client and approval reads are strict. Code and token cleanup uses tolerant reads. Verify removal separately. |
 | `shelltools.py`      | `start_new_session=True` preserved (so `killpg` works). Env overlay does not propagate JSON errors. Output is captured through `util.CaptureBudget`; a successful command returns its head only, and a timeout keeps the `[TIMEOUT after Ns]` prefix first (ADR 0018). |
 | `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. |
 | `metrics.py`         | Counter / gauge label cardinality stays bounded. The `tool` label on resource reads is the STABLE name, never a user-controlled string. Hand-rolled exposition stays compliant (HELP + TYPE per metric, label escaping). The `syscall` label on the seccomp counters comes from the fixed `NOTIFIED_SYSCALLS` set. The duration histogram carries only `tool` and `outcome`, the wait histogram no labels, and both use fixed buckets (ADR 0021). |
@@ -449,6 +378,7 @@ Check these explicitly:
 # Ubuntu 24.04 / CPython 3.12 example; use python3.14 and the
 # development-py3.14.txt lock together on Ubuntu 26.04.
 python3.12 -m venv .venv && . .venv/bin/activate
+python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
 python -m pip install --only-binary=:all: --require-hashes -r requirements/development-py3.12.txt
 python -m pip install --no-deps --no-build-isolation -e ".[dev]"
 python -m pip check
@@ -493,9 +423,9 @@ Privileged seccomp and Caddy routing acceptance remain in the existing CI matrix
 Renovate policy is self-contained in renovate.json5; no other project supplies
 its policy. Renovate owns dependency PRs. GitHub vulnerability alerts remain enabled as
 remediation input; Dependabot security-update PRs are disabled to avoid competing
-branches. The pip-compile manager owns requirements-build.txt and
-requirements-sbom.txt, requirements-audit.txt and the runtime/development
-profiles, including their recorded uv regeneration commands. Direct
+branches. The pip-compile manager owns the generated build, SBOM, audit,
+bootstrap and documentation locks and the runtime/development profiles,
+including their recorded uv regeneration commands. Direct
 pip_requirements edits to those generated outputs are disabled, and complete
 tooling refreshes require review rather than automerge. A custom manager also
 tracks the embedded Caddy release pin used by the real edge-routing tests; the
@@ -560,81 +490,105 @@ sudo systemd-run --wait --pipe --collect \
 Keep the transient unit scoped to `CAP_SYS_ADMIN`; do not disable the running
 Relay channel or relax its service posture just to execute the tests.
 
-### 4.3 Coverage (CI floor: 90%, last measured ~96% lines / ~95% branches)
+<!-- The site and GitHub generated different IDs for the former heading. -->
+<a id="43-coverage-ci-floor-90-last-measured-96-lines-95-branches"></a>
+<a id="43-coverage-ci-floor-90-last-measured-96-lines--95-branches"></a>
 
-`coverage` is in the dev extra and runs in the CI loop; a drop below the 90%
-floor fails the workflow. Reproduce locally:
+### 4.3 Coverage
+
+The project enforces a 90% floor with branch coverage enabled. Use a fresh
+data directory so a previous run cannot mask missing coverage.
 
 ```bash
-# One-time: wire subprocess coverage so the stdio e2e contributes.
-python -c "import site, pathlib; \
-  pathlib.Path(site.getsitepackages()[0], 'coverage_subprocess.pth') \
-    .write_text('import coverage; coverage.process_startup()\n')"
-
-export COVERAGE_PROCESS_START=$(pwd)/pyproject.toml
-coverage erase
-coverage run -m pytest -q
-coverage combine
-coverage report           # uses fail_under=90 from [tool.coverage.report]
-coverage html && xdg-open htmlcov/index.html
+(
+  set -eu
+  report_dir=$(mktemp -d)
+  export COVERAGE_FILE="$report_dir/.coverage"
+  COVERAGE_PROCESS_START="$PWD/pyproject.toml" coverage run -m pytest -ra
+  coverage combine --keep
+  coverage report
+)
 ```
 
-Why the `.pth`: the `test_stdio_e2e.py` fixture launches `python -m relay_shell`
-as a subprocess, so without subprocess collection `server.py`'s `@mcp.tool()`
-wrappers register as uncovered. The `.pth` file calls
-`coverage.process_startup()` at every interpreter start;
-`COVERAGE_PROCESS_START` gates the actual recording.
-
-Modules to bring to and hold above 90%: `policy.py`, `redaction.py`,
-`audit.py`, `sessions.py`: anything that handles secrets or admission.
-Last measured (2026-10-14): ~96% by lines and ~95% with branches with subprocess
-collection (the recipe above; recorded in `pyproject.toml`). Without subprocess collection,
-as root so the live `seccomp` tests ran: 93% total; `policy`, `redaction`, `patterns`, `broker`, `metrics`,
-`auth/admin` at 100%; `sshpool.py` 97%, `server.py` 97%, `seccomp.py` 96%,
-`auth/oauth.py` 93%, `audit.py` 95%. The remaining gaps are `sessions.py` (~88%;
-OS-specific BlockingIOError fallbacks; the thread reader and the `NotImplementedError`
-branch were removed in 0.4.0, A14-X3), `inventory.py` (~91%) and
-`__main__.py` (~56% without subprocess collection: the CLI tests run the program as a
-subprocess, so use the recipe above). A non-root runner (GitHub Actions) skips the live
-`seccomp` tests and reports less for `seccomp.py`. `branch = true` is set in
-`pyproject.toml`, so the report includes branch coverage.
+The locked coverage package installs a startup hook. `COVERAGE_PROCESS_START`
+enables it for subprocesses such as the real stdio server. Check that the
+combine step found those files. Inspect skips separately, especially for
+the privileged seccomp tests and host-specific rotation checks. Keep
+coverage files private. They can contain source paths.
 
 ### 4.4 Type-checking notes
 
-`mypy` is **strict** for the package and relaxed only for `relay_shell.server`
-(the SDK's `Context` typing varies by minor version; the server is `MCPServer`, the SDK v2
-successor to FastMCP) and the `asyncssh`
-module (no stubs). When upgrading `mcp`:
-
-1. Run `mypy` first.
-2. If `MCPServer`'s tool decorator typing changed, prefer narrowing the
-   override in `pyproject.toml` over `# type: ignore` in the file.
-3. If `asyncssh` ever ships stubs, drop the `ignore_missing_imports`
-   override and re-run.
+`mypy` checks package sources in strict mode with narrow exceptions in
+`pyproject.toml` for SDK wiring and `asyncssh` imports. On an SDK update,
+check the installed API and run `mypy` before editing type annotations.
+Avoid expanding ignores or relaxing project-wide checks.
 
 ### 4.5 Manual smoke (stdio)
 
 ```bash
-# Inspector-style check:
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{...}}' \
-  | python -m relay_shell
+pytest -v tests/test_stdio_e2e.py
 ```
 
-Easier: `pytest tests/test_stdio_e2e.py -v` does exactly this and asserts on the response.
+The test starts the real entry point, negotiates with the locked SDK, checks
+the implementation version and catalog, calls two tools and verifies the
+audit digests (§2.3). No client configuration or deployed service is needed.
 
 ### 4.6 Manual smoke (HTTP)
 
+First check both protocol versions against the actual ASGI application,
+including denial, a routing-header mismatch and a degraded audit sink.
+
 ```bash
-RELAY_SHELL_TRANSPORT=http RELAY_SHELL_AUDIT_PATH=/tmp/a.jsonl \
-  python -m relay_shell &
-SERVER_PID=$!
-sleep 1
-scripts/healthcheck.sh
-scripts/healthcheck.sh --ready   # 200 from /readyz: audit recording
-curl -s http://127.0.0.1:8080/.well-known/oauth-protected-resource \
-  | jq .   # only meaningful if RELAY_SHELL_AUTH_ENABLED=true
-kill $SERVER_PID
+pytest -v tests/test_server.py tests/test_tool_error_flag.py tests/test_readiness_latency.py
 ```
+
+For a socket check use an isolated, trusted development host, a fresh shell
+without deployment variables and a free loopback port. An unauthenticated
+listener gives local callers the account's full authority. In the first
+terminal, from the activated development environment, run
+
+```bash
+(
+  set -eu
+  cd "$(mktemp -d)"
+  export RELAY_SHELL_AUDIT_PATH="$PWD/audit.jsonl"
+  export RELAY_SHELL_SSH_CONFIG="$PWD/no-ssh-config"
+  export RELAY_SHELL_TRANSPORT=http RELAY_SHELL_HTTP_HOST=127.0.0.1
+  export RELAY_SHELL_HTTP_PORT=18080
+  relay-shell --check-config
+  exec relay-shell
+)
+```
+
+Confirm that this process owns the listener. In a second terminal at the
+repository root, activate the same environment. Check readiness and compare
+the [discovery response](tools.md#mcp-clients) to the local executable.
+
+```bash
+(
+  set -euo pipefail
+  export RELAY_SHELL_HTTP_HOST=127.0.0.1 RELAY_SHELL_HTTP_PORT=18080
+  export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+  expected=$(relay-shell --version)
+  scripts/healthcheck.sh
+  scripts/healthcheck.sh --ready
+  curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18080/mcp \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: server/discover' \
+    --json '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{
+      "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities":{},
+      "io.modelcontextprotocol/clientInfo":{"name":"local-check","version":"1"}}}}' |
+    jq -e --arg expected "$expected" '.result | (.resultType == "complete") and
+           (._meta["io.modelcontextprotocol/serverInfo"] |
+             .name == "relay-shell" and (.name + " " + .version == $expected)) and
+           (.supportedVersions | index("2026-07-28") != null)'
+)
+```
+
+Expect both probes to succeed and `jq` to print `true`. Stop the foreground
+test server with Ctrl+C and confirm it exits. Keep the temporary audit
+directory private and dispose of it under the local retention policy.
 
 ### 4.7 The release gate
 
@@ -804,11 +758,12 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
 
 ### 6.5 Add a new redaction rule
 
-1. Edit `src/relay_shell/patterns.py`. Choose between
-   `REDACTION_PREFIX_PATTERNS` (keeps the non-secret prefix) and
-   `REDACTION_PATTERNS` (collapses the whole match). Prefix-preserving
-   is almost always the right choice for audit usefulness. Bump
-   `PATTERNS_VERSION`.
+1. Put the compiled pattern in `src/relay_shell/patterns.py` and bump
+   `PATTERNS_VERSION` for a semantic change. Use `REDACTION_PREFIX_PATTERNS`
+   to keep a non-secret prefix or `REDACTION_PATTERNS` to replace a whole
+   match. For positional credentials, recognize the program at a live command
+   boundary and select the specific argument. Reuse the shell lexer and
+   preserve the target, options and following commands.
 2. Anchor on structure (PEM markers, `Bearer `, `--password `, URL
    `://user:pass@`) rather than on the secret's character class - the
    character class evolves, the structure does not.
@@ -828,6 +783,10 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
    `_VALUE_RUN` in `patterns.py` (v15), so a command glued to a secret is not swallowed;
    tests in `tests/test_redaction_operators.py` pin both directions. Copy that behaviour
    into any new rule with a bare value.
+7. Test a credential that crosses the audit scan limit and a command at the
+   signature scan limit. The audit copy can be shortened. Signed effect
+   fields must be fully scanned and fit the rendered bound. Exercise the
+   refusal, check for no token or side effect, and verify a shorter retry.
 
 ### 6.6 Cut a release (PyPI via OIDC trusted publishing)
 
@@ -883,10 +842,16 @@ Preconditions (verify external settings before publishing):
   reviewer rule (an unauthorized push followed by a signed tag still needs
   a human approval).
 
-The hash-locked tooling files are generated, not hand-edited. To refresh after a tooling
-bump (Renovate proposes updates; regenerate to keep transitive hashes consistent):
+#### Refresh the dependency locks
+
+Edit the direct inputs and regenerate the affected outputs from the repository
+root. Keep the command in each generated header. Renovate's
+[pip-compile manager](https://docs.renovatebot.com/modules/manager/pip-compile/)
+uses it to identify inputs and repeat the resolution. Use `--option=value` for
+options that take a value.
 
 ```bash
+uv pip compile requirements-docs.in --generate-hashes --python-version=3.12 --output-file=requirements-docs.txt
 uv pip compile requirements-build.in --generate-hashes --python-version=3.14 --constraint=requirements.txt --output-file=requirements-build.txt
 uv pip compile requirements-sbom.in --generate-hashes --python-version=3.14 --output-file=requirements-sbom.txt
 uv pip compile requirements-bootstrap.in --generate-hashes --python-version=3.14 --output-file=requirements-bootstrap.txt
@@ -898,12 +863,20 @@ uv pip compile requirements/development.in --generate-hashes --python-version=3.
 pytest -q tests/test_release_workflows.py   # pins shared with requirements.txt must agree
 ```
 
-The lock files are fetched by SHA (`gh api .../contents/<lock>?ref=$GITHUB_SHA`) from the
+For documentation changes, review the artifact hashes against the package
+index, then follow the [isolated build instructions](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build).
+The build must pass `pip check` and `mkdocs build --strict`. The audit job scans
+the docs lock with `pip-audit --disable-pip --require-hashes --strict -r requirements-docs.txt`.
+If the lock or a wheel fails verification, stop the build. Restore the last reviewed
+input and lock together or correct them in the same change.
+
+The release build and SBOM tooling locks are fetched by SHA (`gh api .../contents/<lock>?ref=$GITHUB_SHA`) from the
 commit the workflow runs at, not from the release checkout, so re-running a failed release
 from `main` still works for a tag that predates the lock files (a dispatch is only trusted
 from `main`). A tag signed with a retired key fails verify by design; do not replay
 historical tags through the publisher ([`release-trust.md`](release-trust.md)). The SBOM
-spec version is pinned with `--sv 1.5` because `cyclonedx-bom` 7.x defaults to 1.6.
+spec version is pinned with `--sv 1.5` for consumer compatibility. The
+locked `cyclonedx-bom` 9.0.2 defaults to 1.6.
 
 `sbom.yml` is split the same way: a read-only `sbom` job builds the wheel in
 `.sbom-builder` using the workflow-revision build lock, then installs only the
@@ -915,6 +888,20 @@ attestations, no installs) attests the SBOM. Called from `release.yml`, the
 calling job's permissions are the ceiling and the installing job still drops to
 `contents: read`. A manual `workflow_dispatch` of `sbom.yml` from `main` (backfill
 for an existing tag) yields the attested SBOM as a workflow artifact only.
+
+**Before upload**, check both the [CycloneDX 1.5 JSON](https://cyclonedx.org/docs/1.5/json/)
+and [XML](https://github.com/CycloneDX/specification/blob/master/schema/bom-1.5.xsd)
+inventories. Pip records
+[local installation sources](https://packaging.python.org/en/latest/specifications/direct-url/).
+The generator can copy the build directory into a distribution URL even
+with `--output-reproducible`. The workflow keeps the raw files in runner
+temporary storage. It compares component names and versions across formats
+and checks each project wheel digest against the wheel built in the SBOM job.
+It replaces the project URL with the relative wheel filename. For a historical
+directory install, it omits the checkout reference. An unexpected file URL,
+a remaining checkout path or a failed schema check stops the job before upload.
+Rebuild from the verified source after fixing the cause. Never edit an attested
+file in place. Check the published distribution's own provenance separately.
 
 After publication, append the verified tag/artifact evidence to
 `docs/release-trust.md` and merge it through the normal review path. Verify the
@@ -986,7 +973,7 @@ Closed:
 |----|------|--------|
 | F-6 (P2) | `ssh_upload` / `ssh_download` take `timeout=` (clamped to the server max; `0`, the default, disables the per-call cap) | CHANGELOG; `audit/2026-05-27-engagement.md` §8.2 |
 | L1 confirmation broker (P1) | Opt-in, default-off Tier-3 confirmation (`RELAY_SHELL_CONFIRM_TIER3`, `operation_confirm`); single-use, TTL-bounded token bound to `sha256(tool \0 op_key)` (the policy text plus the full audited arguments) and to the planning client, layered after the deny/mode check, never a bypass; tool contract 21 → 22 | [ADR 0009](adr/0009-tier3-confirmation-broker.md) |
-| WIN-1 | Windows targets over OpenSSH with PowerShell 7: increments A (pwsh-aware Tier-2/3 and priv-esc patterns, `PATTERNS_VERSION` 10), B (docs §8b) and C (PowerShell credential redaction, `PATTERNS_VERSION` 11) landed. D/E (encoding, PTY) stay documented caveats; no command translation layer, transport or tool. Classification and redaction stay heuristic; a positional secret with no keyword is not redactable | [ADR 0011](adr/0011-windows-openssh-powershell.md) |
+| WIN-1 | Windows targets over OpenSSH with PowerShell 7. The classifier and redactor cover common commands and credential flags. A positional password in `net user` can still appear in the audit log. See [§8b](deployment.md#windows-over-ssh) for encoding and PTY limits. | [ADR 0011](adr/0011-windows-openssh-powershell.md) |
 
 ### 7.1a 2026-10-04 audit pass (register)
 
@@ -1013,12 +1000,12 @@ the 2026-12-15 pre-release pass for 0.6.0 in `BACKLOG.md` and `audit/2026-12-15-
 | M8 | OAuth tokens stored raw, files unbounded, per-request read on the event loop | **Closed** (#193): hashed at rest, purged on write, read off the loop. No in-memory cache (it would need cross-process invalidation) |
 | L1, L2, L3, L5, L6, L7, L9 | Unretrieved future, lingering channel reported as timeout, raw traceback on a bad deny regex, audit docstring, UTF-8 split in `session_recv`, `.env` from the working directory, `ProxyJump none` | **Closed** (#196) |
 | L4 | Seccomp launch, syscall coverage and async cleanup | **Closed in current source**: fresh-process launcher, filter v3 creat/openat2 coverage and off-loop cleanup; ADR 0014 records tests and residual listener availability limits |
-| L8 | No transitive dependency lock with hashes; Renovate extends an external preset | **Partly addressed** in 0.4.0: release and SBOM tooling are hash-locked (`requirements-build.txt`, `requirements-sbom.txt`; A14-D7/D8). Closed in the current source: runtime/development closures are hash-locked for both qualified Ubuntu/Python profiles, audit tools are isolated and locked, and Renovate policy is repository-owned. Historical signed tags without profile files retain the explicit legacy recovery branch. **Open exception (SC-4, recorded 2026-12-15):** the published documentation site is still built from `requirements-docs.txt`, which pins only `mkdocs-material`; its transitive closure is resolved unhashed at build time in `docs.yml`. Reason: no docs lock exists yet and Renovate's pip-compile manager only refreshes an existing generated output, so it cannot create one; the audit fix was prepared without network access and no lock was committed that could not be generated and reviewed. Blast radius: the Pages site (no package, release or runtime artifact is built from it). Follow-up (owner: maintainer, before the next release after 0.6.0): generate `requirements-docs.lock` with `uv pip compile requirements-docs.txt --generate-hashes --python-version=3.12 --output-file=requirements-docs.lock`, add it to the `pip-compile` `managerFilePatterns` and the generated-output rule in `renovate.json5`, install it in `docs.yml` with `--only-binary=:all: --require-hashes`, add it to `pip-audit.yml`, then close this exception |
+| L8 | Missing transitive locks and external Renovate preset | Release and SBOM tooling were locked in 0.4.0 (A14-D7/D8). Both qualified runtime/development profiles, bootstrap and audit tools have separate locks. Renovate policy lives in this repository. SC-4 (2026-12-15) is addressed in source by the Python 3.12 docs lock, binary-only install and strict audit (§6.6). Historical signed tags retain their documented recovery path. |
 
-Residual by design: classification and redaction stay heuristic (ADR 0003); the
-OAuth CLI and the server share no lock (a lost update is fail-safe); a secret typed
-at a prompt the heuristic does not recognise is still recorded unless the `hash`
-mode is on.
+Classification and redaction remain heuristic (ADR 0003). An unrecognised
+prompt can leave sensitive input in the log unless `hash` mode is on.
+The OAuth CLI and server share no lock. [Check registration changes](auth.md#operator-approval)
+and verify revocation before restoring access.
 
 ### 7.2 Quality + automation
 
@@ -1065,12 +1052,33 @@ Closed:
 
 ### 7.4 Docs and contribution
 
-Open: none.
+**DOC-7 (P1) · Review complete, migration open.** Keep the locked generator
+for now. The maintainer should qualify a replacement before [Material for
+MkDocs maintenance ends on 2027-05-05](https://squidfunk.github.io/mkdocs-material/changelog/).
+
+On 2026-12-23, both candidates built the existing Markdown offline from
+hash-checked wheels on Python 3.12. Both preserved the page paths, heading
+IDs, navigation and edit links in the HTML. Browser checks covered search,
+old bookmarks, mobile navigation and the repository link. All three builds
+needed the [theme override](#8-documentation-conventions) to avoid automatic
+GitHub requests.
+
+| Candidate | Technical fit | Before adoption |
+|---|---|---|
+| [MkDocs NG](https://mkdocs-ng.org/user-guide/migrating/) 1.12.0 with MkDocs NG Material 9.8.2 | Closest match to the current build and search index. | Review both Python startup hooks in isolation and the [single-maintainer dependency](https://mkdocs-ng.org/about/governance/). |
+| [Zensical](https://zensical.org/docs/compatibility/mkdocs/migration/) 0.1.7 with Zensical UI 0.0.46 | Read `mkdocs.yml` directly. Search uses a different index and dialog. In repeated Chromium checks, some old bookmarks returned to the top of the page after loading. | Resolve the scrolling issue. Review the native build and its transitive dependencies separately from the Python lock. |
+
+Before switching, verify release provenance and control of the build inputs.
+Repeat the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
+with a fresh lock and an offline wheel cache. Compare the rendered links
+and heading IDs to the last published version. If a check fails, keep the
+current lock and site until the difference is resolved.
 
 Closed:
 
 | ID | What | Record |
 |----|------|--------|
+| SC-4 | Python 3.12 builds the site from a separate hash-locked set of wheels. Renovate tracks the input and lock, and pip-audit checks the lock. | L8, §6.6 and `tests/test_release_workflows.py` |
 | DOC-6 (L3, P2) | `docs/deployment.md` §3a documents host file-integrity and config-drift monitoring (etckeeper / AIDE / fail2ban / lynis) as detection compensating for the intentionally partial systemd confinement (ADR 0002) | `BACKLOG.md` |
 | ENV-1 (P3) | `RELAY_SHELL_CONFIRM_TIER3` / `RELAY_SHELL_CONFIRM_TTL` added to `.env.example` (PR #129) | `BACKLOG.md` |
 
@@ -1091,6 +1099,7 @@ Closed:
 
 | ID | What | Record |
 |----|------|--------|
+| AU-6r | Mask positional passwords and inline cookies in simple shell commands. Signature planning refuses incomplete effect scans. | Patterns version 20, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
 | B-021 (P3) | Opt-in, audit-only seccomp-notify channel (`RELAY_SHELL_SECCOMP_NOTIFY`, default off): never blocks, `CAP_SYS_ADMIN`-gated, never latches `no_new_privs`; Linux `x86_64`, kernel ≥ 5.5 | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
 | B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |
 | B-026 (P3) | Local PTY sessions adopt the per-call monitor (lifetime follows the session; the cap bounds events per session). Correction 2026-10-14 (A14-RS): asyncssh honours `ProxyCommand` and `Match exec` from the operator's `ssh_config`, which start a local process this channel does not observe; the caller-supplied host, user and jump values that reach those tokens are validated (§3.2, `sshpool.py`) | ADR 0006; CHANGELOG |
@@ -1140,11 +1149,15 @@ cite them.
 - **8.21 `BACKLOG.md`.** The register of audit-pass deferrals. Add a row per deferred
   finding; close rows by naming the PR, never delete them. Ongoing queue items live in
   §7 here.
-- **8.23 Docs site.** MkDocs Material from `docs/`, configured by `mkdocs.yml` (the `nav:`
-  is the single navigation source; add a new guide to `nav:` and `docs/index.md`),
-  published by `.github/workflows/docs.yml` with `mkdocs build --strict`. Pages uses
-  the "GitHub Actions" source (the legacy `docs/_config.yml` was removed on 2026-10-14).
-  Preview with `pip install -r requirements-docs.txt && mkdocs serve`.
+- **8.23 Docs site.** Add each guide to `nav` in `mkdocs.yml` and to
+  `docs/index.md`. Keep previous section IDs when headings change. The
+  [repository partial](https://github.com/rmednitzer/relay-shell/blob/main/docs/.overrides/partials/source.html)
+  keeps the link without [Material's automatic requests](https://squidfunk.github.io/mkdocs-material/setup/adding-a-git-repository/).
+  After the strict build, `scripts/check_docs_site.py` checks the generated
+  HTML before `docs.yml` can upload to Pages. Repeat the
+  [browser checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
+  after theme changes because scripts can initiate requests even when every
+  asset in the HTML is local.
 - **Mirrored checklists.** If §3.1 or §3.3 of this runbook changes, mirror it in
   `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`. The local loop in
   `CONTRIBUTING.md` must match §4.1.
@@ -1154,33 +1167,19 @@ cite them.
 ## 9. Appendix - useful one-liners
 
 ```bash
-# Full local quality gate, exit non-zero on any failure:
-ruff check . && ruff format --check . && mypy && pytest -q
+# Local loop after the locked installation in §4.1.
+ruff check . && ruff format --check . && mypy && pytest -ra
 
-# Tool list as registered, sorted:
-python -c "import asyncio; from relay_shell.config import Settings; \
-  from relay_shell.server import build_server; \
-  m = build_server(Settings(audit_path='/tmp/a.jsonl')); \
-  print(*sorted(t.name for t in asyncio.run(m.list_tools())), sep='\n')"
+# Inspect field names without printing arguments from an authorized JSONL copy.
+jq -nc 'first(inputs | keys)' "${AUDIT:?set AUDIT to the file to inspect}"
 
-# Audit-record schema (keys present in the first record of a JSONL file):
-jq -c 'keys' /var/log/relay-shell/audit.jsonl | head -1
-
-# Effective settings as parsed (run with the same env the service uses):
-python -c "from relay_shell.config import get_settings; \
-  import json; print(json.dumps(get_settings().model_dump(), indent=2))"
-
-# Show every tool's audited args shape on a dry run:
-grep -nE '"(args|tool)":' /var/log/relay-shell/audit.jsonl | head -20
-
-# Validate the Caddyfile in place (requires Caddy installed):
-RELAY_SHELL_EDGE_DOMAIN=example.test RELAY_SHELL_EDGE_ACME_EMAIL=x@x \
-  caddy validate --config deploy/Caddyfile --adapter caddyfile
-
-# Re-render the parameterized Caddyfile (dry run, no install):
-RELAY_SHELL_EDGE_DOMAIN=example.test RELAY_SHELL_EDGE_ACME_EMAIL=x@x \
-  RELAY_SHELL_EDGE_DRY_RUN=1 sudo -E deploy/install-edge.sh
+# Check the documented example edge values without installing or starting Caddy.
+RELAY_SHELL_EDGE_DOMAIN=relay.example.org RELAY_SHELL_EDGE_ACME_EMAIL=admin@example.org \
+  RELAY_SHELL_EDGE_VALIDATE_ONLY=1 bash deploy/install-edge.sh
 ```
+
+Use §2.2 for the catalog and §2.6 for runtime settings. Do not print entire
+environments, paths, request arguments or response bodies into shared logs.
 
 ## 10. OAuth resource binding migration
 

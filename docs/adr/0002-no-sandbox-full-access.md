@@ -3,7 +3,8 @@
 - Status: Accepted
 - Date: 2026-05-19
 - Amended by ADR 0013 (2026-10-14): the caller is told when a call ran as Tier 2/3 or with
-  host-key verification off; see the addendum at the end.
+  host-key verification off.
+- Note (2026-12-23) on [deployment defaults](#deployment-defaults-2026-12-23).
 
 ## Context
 
@@ -22,16 +23,21 @@ not apply `ProtectSystem=strict`, `NoNewPrivileges`, `ProtectHome`, or a
 restrictive `SystemCallFilter` to the service. Treat the **service account
 and its credentials** - not an in-process sandbox - as the security boundary.
 
-## Compensating controls (mandatory, not optional)
+<!-- Preserve bookmarks to the former heading. -->
+<a id="compensating-controls-mandatory-not-optional"></a>
+
+## Controls and deployment choices
 
 - Append-only, output-hashed audit of every call (body never logged).
 - Tiered-authority classification with selectable admission modes
-  (`open`/`guarded`/`readonly`) and an always-on deny list (ADR 0003).
+  (`open`/`guarded`/`readonly`). The deny list is empty by default.
+  Configured denials take precedence in every mode (ADR 0003).
 - Secret redaction of audited arguments.
 - Strict timeout/output/session bounds; structured, non-propagating errors.
 - Optional OAuth 2.1 edge and a TLS + IP-allowlisted reverse proxy.
-- Deployment discipline: dedicated unprivileged account, scoped SSH keys,
-  resource caps, off-host audit shipping (see `docs/deployment.md`).
+- A dedicated service identity, host-authorized elevation for administration,
+  role-specific SSH credentials, resource limits and independently retained
+  audit evidence (see [Deployment](../deployment.md)).
 
 ## Full-root execution contract (2026-10-06 clarification)
 
@@ -77,3 +83,15 @@ The decision stands: no sandbox, full access by default. [ADR 0013](0013-open-by
 adds the missing counterpart: a notice to the caller when a call ran as Tier 2/3 or with
 host-key verification off, and a `server_info.warnings` list of the permissive settings,
 without refusing anything.
+
+## Deployment defaults (2026-12-23)
+
+Full host administration is the default deployment goal. The installer
+does not grant root access. The operator supplies that authority on the
+host. The original requirement for a dedicated account concerns the
+service identity, which can still elevate through the host's sudo policy.
+
+An always-checked deny list can be empty, as it is by default. Restricting
+admission, requiring Tier-3 confirmation and enabling additional audit
+channels are separate choices. See the [deployment guide](../deployment.md)
+for the default settings and verification steps.

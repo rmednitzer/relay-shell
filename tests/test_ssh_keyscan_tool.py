@@ -1,7 +1,7 @@
 """Tests for the `ssh_keyscan` tool (B-001).
 
-These exercise the validation surface end to end through the FastMCP
-instance. `ssh-keyscan` needs the openssh-client binary, so the happy-path
+These exercise validation through the MCP server. `ssh-keyscan` needs
+the openssh-client binary, so the happy-path
 tests monkeypatch `relay_shell.server.run_command`. Validation failures run
 against the real wrapper; they short-circuit before any subprocess is spawned.
 """
