@@ -1,6 +1,6 @@
 name: docs
 
-# Build the MkDocs Material documentation site from docs/ and publish it to
+# Build the Zensical documentation site from docs/ and publish it to
 # GitHub Pages. Requires a one-time repo setting:
 #   Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
 # (this replaces the former Jekyll "Deploy from a branch" source).
@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build (MkDocs Material)
+    name: Build documentation
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -56,8 +56,8 @@ jobs:
           .venv-docs/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-docs.txt
           .venv-docs/bin/python -m pip check
       - name: Build site (strict)
-        run: .venv-docs/bin/mkdocs build --strict
-      - name: Check the rendered repository links and template paths
+        run: .venv-docs/bin/zensical build --config-file mkdocs.yml --clean --strict
+      - name: Check rendered links, repository privacy and template paths
         run: .venv-docs/bin/python -I scripts/check_docs_site.py
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

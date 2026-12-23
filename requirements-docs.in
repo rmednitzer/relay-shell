@@ -1,3 +1,3 @@
-# Input for the isolated Python 3.12 documentation build (SC-4).
+# Input for the isolated Python 3.12 documentation build (SC-4, DOC-7).
 # Regenerate requirements-docs.txt with the command in its header.
-mkdocs-material==9.8.3
+zensical==0.1.7

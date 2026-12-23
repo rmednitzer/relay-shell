@@ -209,9 +209,11 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `__init__` | Package marker; holds `__version__`. |
 | `__main__` | Entrypoint; stderr-only logging; transport selection; `--check-config`, `--verify-deploy` (`--templates-dir`, `--install-prefix`), `--verify-audit` (`--audit-path`, `--segment`, `--json`) and `--auth-list` / `--auth-approve` / `--auth-reject` CLI flags. |
 
-The documentation site builds separately from this runtime. Its direct
-requirement lives in `requirements-docs.in` and the reviewed Python 3.12
-wheel hashes in `requirements-docs.txt` ([lock maintenance](runbook.md#refresh-the-dependency-locks)).
+Zensical builds the documentation separately from the relay. The
+Python 3.12 build uses `requirements-docs.in` and the reviewed wheel
+hashes in `requirements-docs.txt`. After the strict build,
+`scripts/check_docs_site.py` checks the HTML before upload
+([lock maintenance](runbook.md#refresh-the-dependency-locks)).
 
 The canonical list of registered tools lives in
 `tests/test_server.py::_EXPECTED`; the MCP resources are registered in

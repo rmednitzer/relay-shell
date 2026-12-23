@@ -30,10 +30,11 @@ requirements-audit.txt is a separate complete audit-tool environment, generated
 from requirements-audit.in. Do not install it into the subject environment and
 mistake the resulting mixed environment for either locked profile.
 
-The Pages build has a separate Python 3.12 lock, `requirements-docs.txt`.
+The Zensical Pages build has a separate Python 3.12 lock, `requirements-docs.txt`.
 Change the direct pin in `requirements-docs.in` and regenerate the lock with its
 header command. Review the transitive changes, licenses and release artifacts,
-then run the isolated [documentation build](../CONTRIBUTING.md#documentation-build).
+including the [native and UI dependencies](../docs/runbook.md#74-docs-and-contribution).
+Then run the isolated [documentation build](../CONTRIBUTING.md#documentation-build).
 The docs job installs wheels with hashes, and the audit job checks every locked
 version. Neither environment supplies application dependencies.
 

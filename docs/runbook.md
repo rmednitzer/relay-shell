@@ -865,7 +865,8 @@ pytest -q tests/test_release_workflows.py   # pins shared with requirements.txt 
 
 For documentation changes, review the artifact hashes against the package
 index, then follow the [isolated build instructions](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build).
-The build must pass `pip check` and `mkdocs build --strict`. The audit job scans
+Run `pip check`, `zensical build --config-file mkdocs.yml --clean --strict`
+and `python -I scripts/check_docs_site.py` in the same environment. The audit job scans
 the docs lock with `pip-audit --disable-pip --require-hashes --strict -r requirements-docs.txt`.
 If the lock or a wheel fails verification, stop the build. Restore the last reviewed
 input and lock together or correct them in the same change.
@@ -1052,32 +1053,34 @@ Closed:
 
 ### 7.4 Docs and contribution
 
-**DOC-7 (P1) · Review complete, migration open.** Keep the locked generator
-for now. The maintainer should qualify a replacement before [Material for
-MkDocs maintenance ends on 2027-05-05](https://squidfunk.github.io/mkdocs-material/changelog/).
+**DOC-7 · Generator migration.** Zensical reads the existing
+[`mkdocs.yml` configuration](https://zensical.org/docs/compatibility/mkdocs/migration/).
+The previous build required `ghp-import` and `mergedeep`, which both fell
+below the OpenSSF Scorecard warning threshold on 2026-12-23. MkDocs NG
+still pulled in both packages. Zensical removes both. The generator and
+UI had no published scores at review time. An absent score provides no
+assurance about project practices.
 
-On 2026-12-23, both candidates built the existing Markdown offline from
-hash-checked wheels on Python 3.12. Both preserved the page paths, heading
-IDs, navigation and edit links in the HTML. Browser checks covered search,
-old bookmarks, mobile navigation and the repository link. All three builds
-needed the [theme override](#8-documentation-conventions) to avoid automatic
-GitHub requests.
+For a generator or UI update, verify the PyPI attestations against the
+[generator](https://github.com/zensical/zensical/releases) and
+[UI](https://github.com/zensical/ui/releases) release commits. Check the
+native wheel's CycloneDX inventory and `Cargo.lock` against Rust advisories.
+Review the UI release's `package-lock.json` for dependencies bundled into
+the site and for upstream build tools. The Python audit covers neither set.
 
-| Candidate | Technical fit | Before adoption |
-|---|---|---|
-| [MkDocs NG](https://mkdocs-ng.org/user-guide/migrating/) 1.12.0 with MkDocs NG Material 9.8.2 | Closest match to the current build and search index. | Review both Python startup hooks in isolation and the [single-maintainer dependency](https://mkdocs-ng.org/about/governance/). |
-| [Zensical](https://zensical.org/docs/compatibility/mkdocs/migration/) 0.1.7 with Zensical UI 0.0.46 | Read `mkdocs.yml` directly. Search uses a different index and dialog. In repeated Chromium checks, some old bookmarks returned to the top of the page after loading. | Resolve the scrolling issue. Review the native build and its transitive dependencies separately from the Python lock. |
-
-Before switching, verify release provenance and control of the build inputs.
-Repeat the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
-with a fresh lock and an offline wheel cache. Compare the rendered links
-and heading IDs to the last published version. If a check fails, keep the
-current lock and site until the difference is resolved.
+Run the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
+with a fresh lock and an offline wheel cache. Compare rendered paths,
+navigation and heading IDs with the published site. Keep standard page
+loads enabled. With instant navigation, the browser sometimes returned
+to the top after following a bookmarked section. If a check fails, keep
+the current site and restore the last reviewed build configuration,
+lock input and lock together.
 
 Closed:
 
 | ID | What | Record |
 |----|------|--------|
+| DOC-7 | Switch to Zensical, preserve old bookmarks and validate local targets in the generated site. | PR #326, `scripts/check_docs_site.py` and `tests/test_release_workflows.py` |
 | SC-4 | Python 3.12 builds the site from a separate hash-locked set of wheels. Renovate tracks the input and lock, and pip-audit checks the lock. | L8, §6.6 and `tests/test_release_workflows.py` |
 | DOC-6 (L3, P2) | `docs/deployment.md` §3a documents host file-integrity and config-drift monitoring (etckeeper / AIDE / fail2ban / lynis) as detection compensating for the intentionally partial systemd confinement (ADR 0002) | `BACKLOG.md` |
 | ENV-1 (P3) | `RELAY_SHELL_CONFIRM_TIER3` / `RELAY_SHELL_CONFIRM_TTL` added to `.env.example` (PR #129) | `BACKLOG.md` |
@@ -1152,9 +1155,10 @@ cite them.
 - **8.23 Docs site.** Add each guide to `nav` in `mkdocs.yml` and to
   `docs/index.md`. Keep previous section IDs when headings change. The
   [repository partial](https://github.com/rmednitzer/relay-shell/blob/main/docs/.overrides/partials/source.html)
-  keeps the link without [Material's automatic requests](https://squidfunk.github.io/mkdocs-material/setup/adding-a-git-repository/).
-  After the strict build, `scripts/check_docs_site.py` checks the generated
-  HTML before `docs.yml` can upload to Pages. Repeat the
+  keeps the link without fetching GitHub statistics on page load.
+  Strict mode can miss broken navigation entries and download links.
+  `scripts/check_docs_site.py` checks the generated HTML against the site
+  files before `docs.yml` can upload to Pages. Repeat the
   [browser checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
   after theme changes because scripts can initiate requests even when every
   asset in the HTML is local.
@@ -1320,8 +1324,8 @@ the GitHub Actions app with strict freshness; no bypass actor is configured.
 The aggregate remains a convenience, not the authority for which dependencies are
 required. Its `REQUIRED_CHECKS` list in `.github/workflows/ci-gate.yml` differs from
 the ruleset's direct list in two deliberate ways (pinned by `tests/test_ci_gate.py`):
-it also names `Build (MkDocs Material)`, which the ruleset requires only through
-ci-success; and it omits `release-rehearsal`, which the ruleset requires directly,
+it also names `Build documentation`, which the ruleset requires only through
+ci-success, and it omits `release-rehearsal`, which the ruleset requires directly,
 so the aggregate's 25-minute polling deadline does not depend on the slowest
 installer rehearsal. Change either list only together with this paragraph. This prevents an aggregate-only edit from removing required coverage;
 it does not make PR-edited workflows immutable or establish independent human

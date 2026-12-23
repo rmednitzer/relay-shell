@@ -92,16 +92,19 @@ python3.12 -m venv .venv-docs
 .venv-docs/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
 .venv-docs/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-docs.txt
 .venv-docs/bin/python -m pip check
-.venv-docs/bin/mkdocs build --strict
+.venv-docs/bin/zensical build --config-file mkdocs.yml --clean --strict
 .venv-docs/bin/python -I scripts/check_docs_site.py
 ```
 
-The strict build rejects missing sections in Markdown links. When renaming
-a heading, keep an `id` for the previous bookmark. The site check looks for
-the repository link, the theme's automatic statistics hook and copied
-templates. It does not execute JavaScript.
+Zensical reads the existing `mkdocs.yml` and writes the site to `site/`.
+Keep an `id` for the previous bookmark when renaming a heading. Run both
+checks. The strict build validates Markdown links. The site check resolves
+local links, navigation, downloads and fragments against the rendered files.
+It also checks the repository link, the theme's automatic statistics hook
+and copied templates. It does not execute JavaScript.
 
-After a theme or generator change, run `.venv-docs/bin/mkdocs serve`. Open a
+After a theme or generator change, run
+`.venv-docs/bin/zensical serve --config-file mkdocs.yml`. Open a
 fresh browser profile with the network panel recording. Reload the overview,
 search for `operation_confirm` and follow the result to the tool reference.
 Check the mobile menu and the repository and edit link destinations.

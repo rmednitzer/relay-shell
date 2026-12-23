@@ -1,11 +1,11 @@
-# MkDocs Material configuration for the relay-shell documentation site.
+# Zensical reads the existing MkDocs configuration and Markdown sources.
 #
 # Built from docs/ and published to GitHub Pages by .github/workflows/docs.yml.
 # One-time repo setting required:
 #   Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
 # (this replaces the former Jekyll "Deploy from a branch" source).
 # Local preview after the locked install in CONTRIBUTING.md
-#   .venv-docs/bin/mkdocs serve
+#   .venv-docs/bin/zensical serve --config-file mkdocs.yml
 site_name: relay-shell
 site_description: >-
   A Model Context Protocol server for complete shell and SSH operation: open by
@@ -19,9 +19,10 @@ edit_uri: edit/main/docs/
 copyright: Apache-2.0 licensed.
 docs_dir: docs
 
-# Missing section IDs are informational by default, even with --strict.
+# Fail the strict build on broken document links and section IDs.
 validation:
   links:
+    not_found: warn
     anchors: warn
 
 theme:
@@ -51,8 +52,7 @@ theme:
     - navigation.tabs.sticky
     - navigation.sections
     - navigation.top
-    - navigation.instant
-    - navigation.instant.progress
+    # Full page loads keep legacy bookmarks in view after navigation (DOC-7).
     - navigation.tracking
     - toc.follow
     - search.suggest

@@ -12,7 +12,7 @@ def test_security_checks_are_required_by_the_aggregate() -> None:
     assert block is not None
     required = {line.strip() for line in block[1].splitlines()}
     assert {
-        "Build (MkDocs Material)",
+        "Build documentation",
         "gitleaks (secret scan)",
         "pip-audit (CVE scan)",
         "dependency-review",
@@ -53,11 +53,9 @@ def test_aggregate_and_ruleset_differences_are_the_documented_ones() -> None:
         "Analyze (actions)",
         "release-rehearsal",
     }
-    assert required - ruleset == {"Build (MkDocs Material)"}
+    assert required - ruleset == {"Build documentation"}
     assert ruleset - required == {"release-rehearsal"}
-    assert "`Build (MkDocs Material)`, which the ruleset requires only through ci-success" in (
-        section
-    )
+    assert "`Build documentation`, which the ruleset requires only through ci-success" in section
     assert "it omits `release-rehearsal`, which the ruleset requires directly" in section
 
 

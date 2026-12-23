@@ -332,7 +332,8 @@ def test_docs_build_uses_the_reviewed_lock() -> None:
     lock = "requirements-docs.txt"
     source = "requirements-docs.in"
     pins = _lock(lock)
-    assert {"mkdocs", "mkdocs-material", "pymdown-extensions"} <= pins.keys()
+    assert {"zensical", "zensical-ui", "pymdown-extensions", "pyyaml"} <= pins.keys()
+    assert {"ghp-import", "mergedeep"}.isdisjoint(pins)
     inputs = (ROOT / source).read_text(encoding="utf-8").splitlines()
     for requirement in inputs:
         if requirement and not requirement.startswith("#"):
@@ -342,6 +343,7 @@ def test_docs_build_uses_the_reviewed_lock() -> None:
     assert {source, bootstrap, lock} <= set(_on(DOCS)["push"]["paths"])
 
     build = DOCS["jobs"]["build"]
+    assert build["name"] == "Build documentation"
     assert build.get("permissions", DOCS["permissions"]) == {"contents": "read"}
     (setup,) = (
         s["with"] for s in _steps(build) if s.get("uses", "").startswith("actions/setup-python@")
@@ -358,21 +360,27 @@ def test_docs_build_uses_the_reviewed_lock() -> None:
         assert {"--only-binary=:all:", "--require-hashes"} <= set(args)
         assert args[args.index("-r") + 1] == expected
     assert ".venv-docs/bin/python -m pip check" in _run_text(build)
-    assert ".venv-docs/bin/mkdocs build --strict" in _run_text(build)
+    assert ".venv-docs/bin/zensical build --config-file mkdocs.yml --clean --strict" in _run_text(
+        build
+    )
 
 
 def test_docs_check_runs_before_upload() -> None:
     config = yaml.safe_load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
     assert config["validation"]["links"]["anchors"] == "warn"
+    assert config["validation"]["links"]["not_found"] == "warn"
+    # DOC-7: instant navigation could reset the scroll position after a deep link.
+    assert "navigation.instant" not in config["theme"]["features"]
     script = "scripts/check_docs_site.py"
     assert script in _on(DOCS)["push"]["paths"]
     steps = _steps(DOCS["jobs"]["build"])
-    build = next(i for i, s in enumerate(steps) if "mkdocs build --strict" in s.get("run", ""))
+    build = next(i for i, s in enumerate(steps) if "zensical build" in s.get("run", ""))
     check = next(
         i for i, s in enumerate(steps) if s.get("run") == f".venv-docs/bin/python -I {script}"
     )
     upload = next(i for i, s in enumerate(steps) if "upload-pages-artifact@" in s.get("uses", ""))
     assert build < check < upload
+    assert "if" not in steps[build] and not steps[build].get("continue-on-error")
     assert "if" not in steps[check] and not steps[check].get("continue-on-error")
     assert steps[upload]["with"]["path"] == "site"
 
@@ -381,6 +389,33 @@ def test_docs_check_runs_before_upload() -> None:
     ("path", "markup", "error"),
     [
         ("guide/index.html", '&lt;a data-md-component="source"&gt;', ""),
+        (
+            "index.html",
+            "<p>Missing canonical</p>",
+            "Missing or invalid canonical site URL in index.html",
+        ),
+        ("guide/index.html", '<a href="../?q=1#h%6Fme">Overview</a>', ""),
+        ("guide/index.html", '<a href="/project/guide/">Guide</a>', ""),
+        (
+            "guide/index.html",
+            '<nav><a href="../missing.md">Missing</a></nav>',
+            "Missing link target in site/guide/index.html: /project/missing.md",
+        ),
+        (
+            "guide/index.html",
+            '<a href="missing.zip">Download</a>',
+            "Missing link target in site/guide/index.html: /project/guide/missing.zip",
+        ),
+        (
+            "guide/index.html",
+            '<img src="/outside.png">',
+            "Link outside the site in site/guide/index.html: /outside.png",
+        ),
+        (
+            "guide/index.html",
+            '<a href="../#missing">Missing</a>',
+            "Missing section in site/guide/index.html: /project/#missing",
+        ),
         (
             "guide/index.html",
             "<a data-md-component='source'></a>",
@@ -404,7 +439,8 @@ def test_docs_check_rendered_html(tmp_path: Path, path: str, markup: str, error:
     page = site / path
     page.parent.mkdir(parents=True)
     link = '<a href="https://example.org/" class="md-source">Repository</a>'
-    (site / "index.html").write_text(link, encoding="utf-8")
+    canonical = '<link rel="canonical" href="https://docs.example.org/project/">'
+    (site / "index.html").write_text(canonical + '<h1 id="home">Home</h1>' + link, encoding="utf-8")
     page.write_text(link + markup if markup else "", encoding="utf-8")
     result = subprocess.run(
         [sys.executable, "-I", ROOT / "scripts/check_docs_site.py"],

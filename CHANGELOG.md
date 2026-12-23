@@ -41,8 +41,11 @@ All notable changes to this project are documented here. The format follows
 - Development requires `cryptography>=51.0.1,<52` (was `>=50.0.0,<51`).
 - Refreshed tested pins: `mcp` 2.3.0 to 2.4.0, `asyncssh` 2.24.2 to 2.25.0, `starlette`
   1.10.0 to 1.11.1, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
-  0.17.6 to 0.17.8, `mypy` 2.4.1 to 2.5.0 and `mkdocs-material` 9.8.2 to 9.8.3, with every
-  hashed lock regenerated.
+  0.17.6 to 0.17.8 and `mypy` 2.4.1 to 2.5.0, with every hashed lock regenerated.
+- Zensical now builds the documentation from the existing Markdown and
+  `mkdocs.yml`. This removes `ghp-import` and `mergedeep` from the build.
+  Pages use standard navigation to preserve bookmarks. The build also
+  checks the rendered navigation, downloads and section links (DOC-7).
 - The installation guide distinguishes root access through host grants from
   the service account that starts the relay. The installer now points out
   the transport setting to check before starting the HTTP service.
