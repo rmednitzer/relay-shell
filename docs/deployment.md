@@ -427,6 +427,77 @@ its own ACME integration) can still use the relay-shell service; the
 loopback-bind contract and CIDR/header expectations described above are
 all that matter.
 
+### 4b. Opt-in SPIFFE gateway
+
+Use this pattern for an automated HTTP client that already has a
+[SPIFFE workload identity](https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/).
+An operator-managed gateway checks the calling workload with mutual TLS.
+The relay still checks the client's OAuth access token. The shipped Caddy
+template and relay have no SPIFFE switch. Native support is deferred
+([SPIFFE-1](runbook.md#73-operations-observability)). Stdio, SSH host
+verification, command policy and full host administration stay unchanged.
+
+**Prepare a dedicated endpoint.** Use a disposable instance for the first
+run. Keep a separate administration path and save the current gateway and
+firewall configuration. Substitute your own domain and workload ID.
+
+1. Use the [§5 HTTP and OAuth settings](#5-oauth-21-optional) with the
+   default loopback upstream `127.0.0.1:8080`. Keep single-client lockdown
+   and operator approval. Set the issuer to `https://relay-shell.example.org`
+   and the resource to `https://relay-shell.example.org/mcp`.
+2. Register the client workload with your existing issuer (for example,
+   SPIRE). Give only that workload the ID `spiffe://example.org/ops/mcp-client`.
+   Have the client obtain and renew its X.509-SVID (workload certificate)
+   through the [Workload API](https://spiffe.io/docs/latest/spiffe-specs/spiffe_workload_api/).
+   Keep the client's key, agent socket and issuer signing keys outside the
+   relay's administrative reach. Trust only local processes you would allow
+   to connect directly to the loopback upstream.
+3. Use a SPIFFE-aware gateway on the relay host as the only network edge
+   for this instance. Configure it to refresh the trust bundle from your
+   trusted issuer. Use a server certificate the client validates for the
+   public hostname. Request a client certificate during the TLS handshake.
+   The HTTP path is known only afterwards, so allow a missing certificate
+   for the browser flow and require a verified peer on every MCP request.
+
+**Set the gateway routes.** Keep the [§4 protections](#4-network-edge-http-transport),
+including source CIDRs, security headers, OAuth body limits and log redaction.
+Apply these rules before forwarding to the loopback upstream.
+
+| Route | Gateway policy |
+|---|---|
+| `/mcp`, all methods | Require an allowed source address **and** a valid [X.509-SVID](https://spiffe.io/docs/latest/spiffe-specs/x509-svid/) under the configured `example.org` trust bundle. Match the single URI SAN exactly to `spiffe://example.org/ops/mcp-client`. Reject other IDs even in that domain. |
+| OAuth discovery, `/register`, `/authorize`, `/token`, `/revoke` | Preserve the public routes in §4 without requiring a workload certificate. Never rewrite them to `/mcp`. |
+| `/healthz`, `/readyz`, `/metrics` | Restrict to monitoring sources. |
+| Anything else | Deny. |
+
+Set upstream `Host` to `127.0.0.1:8080`. Strip caller-supplied identity headers.
+Pass the client's `Authorization` header unchanged. Never substitute a shared
+gateway token or a JWT-SVID. [Approve the intended client](auth.md#operator-approval)
+after registration and use the authorization code flow with PKCE. Audit
+records and confirmations use the verified OAuth `client_id`. The two checks
+do not bind the bearer token to the certificate or isolate
+[shared sessions](auth.md#residual-sessions-and-forwards-are-shared-between-clients).
+
+**Verify before switching traffic.** Keep secrets out of commands and logs.
+
+- From an allowed source, use a valid token with a missing, expired or
+  wrong-identity certificate. Expect TLS or gateway rejection before the
+  upstream, even with a claimed identity header. Check IPv4 and IPv6 for a
+  second listener, public `/mcp` exception or direct upstream access.
+- With the expected certificate, a missing or revoked bearer must return
+  HTTP 401. With both credentials, call `server_info` and check its audit
+  record for the approved client ID. Test discovery and revocation without
+  a client certificate.
+- Rotate the certificate and trust bundle. Check that replacement credentials
+  work and that peers lose access on expiry or removal of their trust anchor,
+  including on reused connections. Set a maximum age for trust data and deny
+  MCP requests if it is missing or stale. Never fall back to bearer-only access
+  on gateway failure.
+
+If a check fails, keep the machine route closed. Restore the last approved
+gateway and firewall configuration. Reopen only after both denial and success
+checks pass. Reconcile any interrupted commands before retrying them.
+
 ## 5. OAuth 2.1 (optional)
 
 Authentication is **opt-in and off by default** (`RELAY_SHELL_AUTH_ENABLED`

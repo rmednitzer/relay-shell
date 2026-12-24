@@ -26,6 +26,11 @@ The provider is constructed only when both conditions hold
 cfg.auth_enabled`), so authentication is never on implicitly. If you expose the
 HTTP transport beyond loopback, enable it.
 
+For an automated HTTP client, an [opt-in SPIFFE gateway](deployment.md#4b-opt-in-spiffe-gateway)
+can also verify the peer's workload certificate. OAuth still supplies the
+client identity used for audit and confirmation. The relay does not read
+SPIFFE IDs from request headers.
+
 ## The provider
 
 `FileOAuthProvider` ([`auth/oauth.py`](https://github.com/rmednitzer/relay-shell/blob/main/src/relay_shell/auth/oauth.py)) is an

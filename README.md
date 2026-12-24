@@ -242,6 +242,8 @@ Besides the audit record, notices and bounds above:
   unauthenticated `/metrics`, `/healthz` and `/readyz` routes, to known CIDRs, adds security
   headers, caps public OAuth request bodies, keeps authorization codes out of the access log
   and automates TLS via ACME. The systemd unit applies resource caps.
+  Sites with workload identities can use an [opt-in SPIFFE gateway](docs/deployment.md#4b-opt-in-spiffe-gateway)
+  for automated HTTP clients while retaining OAuth.
 
 ## Compatibility
 
