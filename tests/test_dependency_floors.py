@@ -1,4 +1,4 @@
-"""A14-D14: declared dependency floors must not be lower than what `mcp` itself requires."""
+"""Dependency floors must cover upstream requirements and security fixes (A14-D14, SEC-3)."""
 
 from __future__ import annotations
 
@@ -51,6 +51,15 @@ def test_declared_floors_cover_what_dependencies_require(package: str) -> None:
             f"pyproject allows {name}>={my_floor} but {package} {version(package)} "
             f"requires {name}>={up_floor}"
         )
+
+
+def test_starlette_floor_covers_security_fixes() -> None:
+    # A wheel install does not read the repository locks. The SDK still
+    # accepts versions predating the form and routing fixes in 1.11.0 through 1.11.2.
+    starlette = _declared()["starlette"]
+    floor = _floor(starlette)
+    assert floor is not None and floor >= Version("1.11.2")
+    assert Version(version("starlette")) in starlette.specifier
 
 
 def test_http_extra_is_an_empty_alias() -> None:
