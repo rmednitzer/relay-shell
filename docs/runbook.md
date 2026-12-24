@@ -372,8 +372,20 @@ Check these explicitly:
 4. **`O_APPEND | O_CREAT` collapsed to plain `open()`** - breaks
    `chattr +a` audit files. Test `test_audit_precreate_uses_o_append`
    guards this; do not remove it.
-5. **Caddy validator failing silently** - `install-edge.sh` runs
-   `caddy validate`; if you change the Caddyfile, dry-run the installer.
+5. **Check Caddy validation and routing.** After a template change, use a
+   disposable Linux environment with a synthetic [edge configuration](deployment.md#4-network-edge-http-transport).
+   From the repository root, run `RELAY_SHELL_EDGE_DRY_RUN=1 bash deploy/install-edge.sh`
+   as root there. Expect the template on stdout. With the same exported
+   settings, run `caddy validate --config deploy/Caddyfile --adapter caddyfile`
+   separately. Stop on a validation error.
+
+   As a regular user with the development environment active, export
+   `CADDY_BINARY` pointing to the version pinned in `ci.yml`. Run
+   `python -m pytest -rs tests/test_edge_routing.py` from the repository
+   root and check for skips. The loopback fixture tests both sides of the
+   allowlist, bodies of 64,000 and 64,001 bytes and redirect log filtering.
+   It uses plain HTTP and a synthetic upstream. Live TLS and site-specific
+   rate limits need separate checks.
 
 ---
 
@@ -1102,8 +1114,10 @@ Closed:
 
 Open:
 
-- **A14-D10 (residual)**: no rate limit on the public OAuth endpoints at the edge (the
-  64 KB body cap and the access-log filter landed).
+- **A14-D10 (residual)** covers public OAuth request rates. The template
+  limits body size and filters redirect headers. Request frequency remains
+  a site decision. See
+  [public OAuth request limits](deployment.md#public-oauth-request-limits).
 - **A14-A11b (residual)**: `client_secret` is stored as the SDK compares it (raw); hashing
   it needs SDK support.
 - **B-025 (P3)**: `aarch64` support for the seccomp-notify channel, deferred from

@@ -30,10 +30,10 @@
 	acme_ca {$RELAY_SHELL_EDGE_ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
 }
 
-# A14-D10: the OAuth endpoints are reachable from any address (the client is not yet
-# authorized), so they get a small request-body cap. Their bodies are form or JSON
-# objects of a few hundred bytes. The MCP path below is CIDR-restricted and is capped by
-# the relay itself (RELAY_SHELL_MAX_INPUT), not here.
+# A14-D10: the public OAuth routes share a 64,000-byte body limit.
+# This does not limit request frequency. The /mcp route below uses a
+# CIDR check. RELAY_SHELL_MAX_INPUT limits the characters in a tool
+# call's policy text after parsing, independently of HTTP body size.
 (oauth_public) {
 	request_body {
 		max_size 64KB

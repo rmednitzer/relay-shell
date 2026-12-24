@@ -234,12 +234,13 @@ environment variables and provides:
 
 - automatic TLS via ACME from the configured directory (`RELAY_SHELL_EDGE_ACME_CA`,
   Let's Encrypt production by default),
-- an `@blocked` matcher that 403s any source outside the allowlisted CIDRs,
+- an `@blocked` matcher that returns 403 to sources outside the allowlisted
+  CIDRs on routes other than the public OAuth paths,
 - HSTS / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy` /
   `Content-Security-Policy` (`default-src 'self'; frame-ancestors 'none'; base-uri 'none'`),
   and the `Server` header removed,
-- a 64 KB request-body cap on the public OAuth endpoints (the MCP path is capped by the
-  relay itself, `RELAY_SHELL_MAX_INPUT`),
+- a [request body limit](https://caddyserver.com/docs/caddyfile/directives/request_body)
+  of 64,000 bytes (`64KB`) on the public OAuth paths,
 - an access log that drops the `Location` response header, which carries the authorization
   code on the `/authorize` redirect,
 - `reverse_proxy` to the loopback MCP port.
@@ -254,8 +255,43 @@ denies remote MCP clients with 403. Enabling OAuth does not bypass this gate;
 allowlist the client's source CIDRs. Do not use an all-address allowlist while
 upstream authentication is disabled.
 
-Defense in depth: a host firewall (only 80/443 inbound), the proxy CIDR
-matcher, OAuth 2.1, then the policy/audit layer.
+Restrict inbound web traffic at the host firewall to ports 80 and 443.
+Keep the proxy CIDR check, OAuth and the relay's policy and audit controls.
+
+#### Public OAuth request limits
+
+The template's body limit applies to the public paths above, including for
+allowlisted clients. [Caddy 2.11.8](https://github.com/caddyserver/caddy/releases/tag/v2.11.8)
+introduced immediate HTTP 413 responses for a declared `Content-Length`
+above the limit. Without a declared length, Caddy enforces the limit as
+the body is read. Check the installed version and any vendor backports
+before relying on early rejection.
+
+The rule does not cover `/mcp`. The relay checks `RELAY_SHELL_MAX_INPUT`
+**after parsing**, counting characters in a tool call's policy text.
+It cannot bound the HTTP body or the number of requests.
+
+**A14-D10 remains open for request rates.** The shipped Caddyfile has no
+request-rate limiter. Caddy's [rate limit module](https://caddyserver.com/docs/modules/http.handlers.rate_limit)
+is an optional extension. Limiting new connections at the firewall still
+allows multiple requests on one [HTTP/2 connection](https://www.rfc-editor.org/rfc/rfc9113#section-5).
+
+If your existing TLS edge supports request limits, have its operator test
+the policy in an isolated environment before enabling it.
+
+1. Use [per-route limits](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/)
+   based on normal bursts and shared client addresses. Keep capacity for
+   `/revoke` when registration or token traffic is busy.
+2. Verify the source address at the edge. The template's
+   [`remote_ip` matcher](https://caddyserver.com/docs/caddyfile/matchers#remote-ip)
+   sees the direct peer. Placing another proxy in front changes that peer.
+   Never use a caller-supplied forwarding header as proof of identity.
+3. Use synthetic requests against a test upstream. Check that normal requests
+   pass, excess requests receive [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585#section-4)
+   and requests pass again after the window. Keep `/mcp` and health routes
+   blocked from outside the allowlist. Record status and counts only.
+4. If normal use or revocation fails, restore the previous limit policy
+   and repeat the access checks. Keep the CIDR and body limits in place.
 
 #### Site-specific public `/mcp` exception (not the default template)
 
@@ -355,7 +391,7 @@ sudo deploy/install-edge.sh
 | `RELAY_SHELL_EDGE_ACME_CA` | ACME directory override; set to `https://acme-staging-v02.api.letsencrypt.org/directory` for dry runs against LE staging. |
 | `RELAY_SHELL_EDGE_OPEN_FIREWALL` | Set to `1` to `ufw allow 80,443/tcp` if `ufw` is present. |
 | `RELAY_SHELL_EDGE_VALIDATE_ONLY` | Set to `1` to check every value above against a strict shape (fully qualified domain, `user@host` email, `https://` ACME URL, `host:port` upstream with a valid port, IPv4/IPv6 addresses or CIDRs) and exit without needing root. The installer always runs this check first: a `}`, quote or space in a value would otherwise change the Caddyfile or the systemd environment file. A `0.0.0.0/0` or `::/0` CIDR is accepted but warned about, because it removes the source gate. |
-| `RELAY_SHELL_EDGE_DRY_RUN` | Set to `1` to log the resolved values and print the parameterized Caddyfile template, then exit without installing. Caddy substitutes the `{$RELAY_SHELL_EDGE_*}` placeholders at service start. |
+| `RELAY_SHELL_EDGE_DRY_RUN` | Set to `1` as root to print resolved values and the parameterized Caddyfile, then exit before installation or Caddy validation. Keep this output private. `RELAY_SHELL_EDGE_VALIDATE_ONLY=1` exits earlier. Caddy substitutes the `{$RELAY_SHELL_EDGE_*}` placeholders at service start. |
 | `RELAY_SHELL_EDGE_FORCE` | Set to `1` to overwrite an existing `/etc/caddy/Caddyfile` that this installer did not write. Without it, the installer refuses to clobber a Caddyfile that may serve other sites on the host. |
 | `RELAY_SHELL_EDGE_CADDY_GPG_FPR` | Pin the Caddy apt repo signing key: the installer fails closed if the fetched key's fingerprint does not match (DEP-1). The key is fetched over TLS but otherwise trust-on-first-use; the installer always logs the observed fingerprint, so set this to that value (after confirming it at <https://caddyserver.com/docs/install>) to enforce it. Unset = unpinned, with a warning. Only used when the installer provisions Caddy via apt. The key is dearmored non-interactively, so the installer also works without a terminal (cloud-init, CI, `ssh` without `-t`); a failed download, an empty or unreadable key stops it with a `FATAL` message and no temporary key is left behind. |
 

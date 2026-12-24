@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Clarified the public OAuth request body limit and added routing checks
+  at 64,000 and 64,001 bytes (A14-D10). Only comments changed in the
+  Caddyfile. `--verify-deploy` can report this as drift. Review the diff
+  before replacing a local file.
 - Repeated SSH lookups skip unnecessary checks of unrelated connections.
   The pool still checks the requested connection on every lookup and
   reaps idle connections on the first lookup after expiry (PERF-2).
