@@ -73,6 +73,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Release builds and SBOMs now use the installer's hash-locked pip version
+  across runner images. Both CycloneDX formats must include it exactly once.
 - Each audit logger keeps its own file, stderr routing and write-failure
   status when multiple relay instances run in one process.
 - MCP discovery and legacy initialization now report the same package

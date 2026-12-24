@@ -142,7 +142,7 @@ def _check_sboms(directory: Path, tag: str) -> subprocess.CompletedProcess[str]:
     )
     script = step.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     return subprocess.run(
-        [sys.executable, "-I", "-c", script, "sbom.json", "sbom.xml", tag],
+        [sys.executable, "-I", "-c", script, "sbom.json", "sbom.xml", tag, "bootstrap.txt"],
         cwd=directory,
         capture_output=True,
         text=True,
@@ -150,8 +150,12 @@ def _check_sboms(directory: Path, tag: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _write_sboms(directory: Path, version: str, wheel: Path | None = None) -> None:
+def _write_sboms(
+    directory: Path, version: str, wheel: Path | None = None, *, pip: tuple[str, ...] = ("1.2.3",)
+) -> None:
     """Model the local archive or directory reference produced from pip's direct_url.json."""
+    (directory / "bootstrap.txt").write_text("pip==1.2.3\n")
+    pip_xml = "".join(f"<component><name>pip</name><version>{v}</version></component>" for v in pip)
     uri = (wheel or directory).as_uri()
     refs: list[dict[str, object]] = [{"type": "distribution", "url": uri}]
     hashes = ""
@@ -167,6 +171,7 @@ def _write_sboms(directory: Path, version: str, wheel: Path | None = None) -> No
                 "components": [
                     {"name": "mcp", "version": "2.3.0"},
                     {"name": "relay-shell", "version": version, "externalReferences": refs},
+                    *({"name": "pip", "version": v} for v in pip),
                 ],
             }
         )
@@ -177,7 +182,7 @@ def _write_sboms(directory: Path, version: str, wheel: Path | None = None) -> No
         f"<component><name>relay-shell</name><version>{version}</version>"
         f'<externalReferences><reference type="distribution"><url>{uri}</url>{hashes}</reference>'
         '<reference type="website"><url>https://example.org/</url></reference>'
-        "</externalReferences></component></components></bom>"
+        f"</externalReferences></component>{pip_xml}</components></bom>"
     )
 
 
@@ -198,6 +203,29 @@ def test_sbom_admission_requires_matching_release_version(
     assert (result.returncode == 0) == accepted
     if not accepted:
         assert "SBOM_RELEASE_IDENTITY_REFUSED" in result.stderr
+
+
+@pytest.mark.parametrize("versions", [(), ("1.2.2",), ("1.2.3", "1.2.3")])
+def test_sbom_requires_one_locked_pip(tmp_path: Path, versions: tuple[str, ...]) -> None:
+    _write_sboms(tmp_path, "0.6.0", pip=versions)
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and "SBOM_BOOTSTRAP_REFUSED" in result.stderr
+
+
+@pytest.mark.parametrize("lock", ["", "pip==1.2.3\npip==1.2.3\n"])
+def test_sbom_refuses_missing_or_ambiguous_pin(tmp_path: Path, lock: str) -> None:
+    _write_sboms(tmp_path, "0.6.0")
+    (tmp_path / "bootstrap.txt").write_text(lock)
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and "SBOM_BOOTSTRAP_REFUSED" in result.stderr
+
+
+def test_sbom_refuses_different_pip_in_xml(tmp_path: Path) -> None:
+    _write_sboms(tmp_path, "0.6.0")
+    xml = tmp_path / "sbom.xml"
+    xml.write_text(xml.read_text().replace("1.2.3", "1.2.2"))
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and "SBOM_COMPONENTS_REFUSED" in result.stderr
 
 
 def _wheel(directory: Path) -> Path:

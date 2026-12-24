@@ -206,19 +206,54 @@ def test_tooling_locks_are_fully_hashed_and_agree_with_requirements() -> None:
 def test_pip_audit_covers_the_release_tooling_locks() -> None:
     text = (WORKFLOWS / "pip-audit.yml").read_text(encoding="utf-8")
     assert "-r requirements-build.txt" in text and "-r requirements-sbom.txt" in text
+    assert "-r requirements-bootstrap.txt" in text
 
 
 def test_tooling_locks_come_from_the_workflow_revision_not_the_release_checkout() -> None:
     # A workflow_dispatch recovery of an older tag checks out a commit that predates the
     # lock files, so they are fetched by SHA from the commit the workflow runs at.
     for workflow, job, lock in (
+        (RELEASE, "build", "requirements-bootstrap.txt"),
         (RELEASE, "build", "requirements-build.txt"),
+        (SBOM, "sbom", "requirements-bootstrap.txt"),
+        (SBOM, "sbom", "requirements-build.txt"),
         (SBOM, "sbom", "requirements-sbom.txt"),
     ):
         text = _run_text(workflow["jobs"][job])
         assert f"contents/{lock}?ref=${{WORKFLOW_SHA}}" in text
         assert f'-r "$RUNNER_TEMP/{lock}"' in text
         assert f"-r {lock}" not in text
+
+
+@pytest.mark.parametrize(
+    ("job", "python"),
+    [
+        (RELEASE["jobs"]["build"], "python"),
+        (SBOM["jobs"]["sbom"], ".sbom-venv/bin/python"),
+        (SBOM["jobs"]["sbom"], ".sbom-builder/bin/python"),
+        (SBOM["jobs"]["sbom"], ".sbom-tool/bin/python"),
+    ],
+)
+def test_each_environment_bootstraps_pip_first(job: dict[str, Any], python: str) -> None:
+    assert set(_lock("requirements-bootstrap.txt")) == {"pip"}
+    installs = [line for line in _pip_lines(job) if line.startswith(python + " ")]
+    assert len(installs) >= 2
+    assert shlex.split(installs[0]) == [
+        python,
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        "--no-deps",
+        "--force-reinstall",
+        "--require-hashes",
+        "-r",
+        "$RUNNER_TEMP/requirements-bootstrap.txt",
+    ]
+    if python in {"python", ".sbom-venv/bin/python"}:
+        # A dispatch for an older tag takes the other side of the profile branch.
+        text = _run_text(job)
+        assert text.index(installs[0]) < text.index("if [ -r requirements/")
 
 
 def test_sbom_pins_the_cyclonedx_spec_version() -> None:

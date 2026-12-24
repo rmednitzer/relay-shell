@@ -74,7 +74,11 @@ def rehearse(python: str, output: Path) -> None:
         version = tomllib.loads((checkout / "pyproject.toml").read_text())["project"]["version"]
         tooling = work / "workflow-locks"
         tooling.mkdir()
-        for name in ("requirements-build.txt", "requirements-sbom.txt"):
+        for name in (
+            "requirements-bootstrap.txt",
+            "requirements-build.txt",
+            "requirements-sbom.txt",
+        ):
             shutil.copy2(checkout / name, tooling / name)
         env = {
             **os.environ,
@@ -106,6 +110,32 @@ def rehearse(python: str, output: Path) -> None:
         workflow_step("sbom.yml", "sbom", "Generate CycloneDX SBOM", checkout, env)
 
         runtime = checkout / ".sbom-venv"
+        sbom_path = checkout / f"relay-shell-v{version}.cdx.json"
+        sbom = json.loads(sbom_path.read_text())
+        # The workflow checked the single pip component in both formats against
+        # the bootstrap lock. Check the actual environments before recovery.
+        (bootstrap_pip,) = [
+            item["version"] for item in sbom["components"] if item["name"].lower() == "pip"
+        ]
+        environments = [work / "release-env", runtime, checkout / ".sbom-tool"]
+        if (checkout / "requirements/runtime-py3.14.txt").is_file():
+            environments.append(checkout / ".sbom-builder")
+        for root in environments:
+            installed = subprocess.check_output(
+                [
+                    str(root / "bin/python"),
+                    "-I",
+                    "-c",
+                    "from importlib.metadata import version; print(version('pip'))",
+                ],
+                cwd=checkout,
+                env=env,
+                text=True,
+                timeout=30,
+            ).strip()
+            if installed != bootstrap_pip:
+                raise ValueError(f"{root.name} bootstrap differs from the SBOM")
+
         snapshot = work / "saved-runtime"
         expected = inventory(runtime)
         shutil.copytree(runtime, snapshot, symlinks=True)
@@ -130,8 +160,6 @@ def rehearse(python: str, output: Path) -> None:
         run([executable, "-m", "pip", "check"], checkout, env)
         run([executable, "-c", "import relay_shell.server"], checkout, env)
 
-        sbom_path = checkout / f"relay-shell-v{version}.cdx.json"
-        sbom = json.loads(sbom_path.read_text())
         names = {item["name"].lower().replace("_", "-") for item in sbom["components"]}
         if not {"relay-shell", "mcp", "asyncssh"} <= names or names & {
             "pytest",
@@ -147,6 +175,7 @@ def rehearse(python: str, output: Path) -> None:
         receipt = {
             "source_commit": source,
             "python": target_version,
+            "bootstrap_pip": bootstrap_pip,
             "artifacts": {p.name: digest(p) for p in files},
             "runtime_components": len(names),
             "restored_files": len(expected),

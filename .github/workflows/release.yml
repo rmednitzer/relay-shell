@@ -9,8 +9,8 @@ name: release
 #   2. build      - complete hashed development profile (historical tags retain
 #                   direct constraints), full test suite on Python 3.14 (per-PR CI
 #                   qualifies Ubuntu 24.04/3.12 and Ubuntu 26.04/3.14), then `python -m build`
-#                   to produce wheel + sdist. Build tooling comes from the
-#                   hash-locked requirements-build.txt and the build runs with
+#                   to produce wheel + sdist. The workflow revision pins pip
+#                   and the build tools with hashes. The build runs with
 #                   --no-isolation so no unpinned backend is fetched. This job
 #                   installs packages, so it holds NO OIDC or write token.
 #   3. attest     - downloads the dist artifact and signs a SLSA build
@@ -177,10 +177,10 @@ jobs:
           python-version: "3.14"
           # Keep pip caching off as well as denying Actions cache access above.
 
-      - name: Fetch the hash-locked build tooling from the workflow revision
-        # The tag being released may predate requirements-build.txt (a
+      - name: Fetch the bootstrap and build locks from the workflow revision
+        # The tag being released may predate the tooling locks (a
         # workflow_dispatch recovery of an older release checks out that old
-        # commit). The lock therefore comes from the commit this workflow runs at
+        # commit). The locks therefore come from the commit this workflow runs at
         # (github.sha: the tag's commit on a tag push, `main` on a dispatch, which
         # the verify job restricts to main), by SHA, not from the release checkout.
         env:
@@ -190,13 +190,19 @@ jobs:
         run: |
           set -euo pipefail
           gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPO}/contents/requirements-bootstrap.txt?ref=${WORKFLOW_SHA}" \
+            > "$RUNNER_TEMP/requirements-bootstrap.txt"
+          gh api -H "Accept: application/vnd.github.raw" \
             "repos/${REPO}/contents/requirements-build.txt?ref=${WORKFLOW_SHA}" \
             > "$RUNNER_TEMP/requirements-build.txt"
+          test -s "$RUNNER_TEMP/requirements-bootstrap.txt"
           test -s "$RUNNER_TEMP/requirements-build.txt"
 
       - name: Install build tooling (hash-locked) and the package
         run: |
-          # Build tooling first, from the hash-locked file, so the later
+          # Verify the wheel even when setup-python seeded the pinned version.
+          python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
+          # Install build tooling from the hash-locked file so the later
           # --no-build-isolation installs and `python -m build` use these exact
           # (not freshly resolved) hatchling/build/twine.
           python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
