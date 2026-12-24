@@ -84,6 +84,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Installs without the repository locks now require MCP 2.4.0, Pydantic
+  2.14.2 and AnyIO 4.14.2 or later within their existing major versions
+  (SEC-3). MCP 2.4.0 accepts revocation requests from public clients
+  without a client secret. The new minimums also cover fixes for
+  [HTTP body limits](https://github.com/modelcontextprotocol/python-sdk/security/advisories/GHSA-fmmv-w9g8-j3gc),
+  [JSON validation](https://github.com/pydantic/pydantic/security/advisories/GHSA-qpmf-fgh3-ff25)
+  and [TLS hostnames](https://github.com/agronholm/anyio/security/advisories/GHSA-82r6-8w77-94w6).
+  Both tested profiles already meet these requirements.
 - The package now requires Starlette `>=1.11.2,<2` (SEC-3). Both tested
   profiles pin 1.11.2. The new minimum extends the previous pin’s
   [multipart parsing](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6)

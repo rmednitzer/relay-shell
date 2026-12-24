@@ -13,7 +13,7 @@ MCP client (Claude / Inspector / SDK)
         |
         |  stdio  |  streamable-HTTP (+ optional OAuth 2.1, behind a TLS/CIDR proxy)
         v
-   MCPServer (mcp>=2,<3)
+   MCPServer (mcp>=2.4.0,<3)
         v
    Relay.run()  ── redaction ───> audit args
         |        ── policy.check ──> tier + admit/deny      (size gate, then deny list)

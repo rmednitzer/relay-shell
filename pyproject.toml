@@ -22,18 +22,18 @@ classifiers = [
   "Topic :: System :: Shells",
 ]
 dependencies = [
-  "mcp>=2,<3",
-  "pydantic>=2.12,<3",
+  "mcp>=2.4.0,<3",
+  "pydantic>=2.14.2,<3",
   "pydantic-settings>=2.14.2,<3",
   "asyncssh>=2.25.0,<3",
   "uvicorn>=0.34,<1",
   "starlette>=1.11.2,<2",
-  "anyio>=4.10,<5",
+  "anyio>=4.14.2,<5",
 ]
 
 [project.optional-dependencies]
 # Kept as an empty alias so `pip install "relay-shell[http]"` in older notes still works:
-# `mcp>=2` already depends on PyJWT[crypto] and asyncssh on cryptography, and nothing in
+# The MCP SDK already depends on PyJWT[crypto] and asyncssh on cryptography, and nothing in
 # `src/` imports either directly.
 http = []
 dev = [

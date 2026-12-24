@@ -1,7 +1,7 @@
 # Relay Shell
 
 v0.6.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
-`mcp>=2,<3` · Apache-2.0
+`mcp>=2.4.0,<3` · Apache-2.0
 
 `relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
 client a shell on hosts you administer. It runs local commands and scripts, keeps
@@ -249,7 +249,7 @@ Besides the audit record, notices and bounds above:
 | Host OS | Ubuntu 24.04 / 26.04 LTS | 24.04 uses Python 3.12; 26.04 uses Python 3.14. Both run full tests and installer/recovery rehearsals. macOS is development-only. |
 | Windows | SSH target only | Over OpenSSH with PowerShell 7; not supported as a host (no PTY contract, no systemd). |
 | Transports | `stdio`, `streamable-http` | stdio is the default; HTTP binds loopback and needs a TLS edge. |
-| MCP SDK | `mcp>=2,<3` (pinned 2.4.0) | Pinned in `requirements.txt` and the hashed locks; a bump triggers a fresh validation pass. |
+| MCP SDK | `mcp>=2.4.0,<3` (pinned 2.4.0) | Public clients need 2.4.0 or later to revoke tokens without a client secret. Revalidate each SDK update. |
 | SSH library | `asyncssh>=2.25.0,<3` (pinned 2.25.0) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
 
 ## Development
