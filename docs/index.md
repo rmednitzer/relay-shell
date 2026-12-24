@@ -39,8 +39,8 @@ operator choices. Start with the [deployment guide](deployment.md) and
 - **Resource bounds:** input and output caps, session and forward limits, a cap on
   concurrently running one-shot calls (further calls wait, up to a bounded queue past which
   a call is refused without running) and one-shot command timeouts. Persistent sessions have no maximum lifetime; SFTP transfers default to
-  no per-call deadline. The SSH connection cache can exceed its cap briefly when every cached
-  connection is in use. See the [resource model](architecture.md#concurrency-and-resource-model)
+  no per-call deadline. The SSH cache can exceed its target when every cached connection
+  is in use. See the [resource model](architecture.md#concurrency-and-resource-model)
   and [ADR 0017](adr/0017-bounded-execution-lane.md).
 - **Observability:** over HTTP, `/metrics` serves Prometheus counters, gauges and
   call-latency histograms, and `/healthz` / `/readyz` answer liveness and readiness; a relay

@@ -10,10 +10,13 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import pytest
 
+from relay_shell import sshpool
 from relay_shell.config import Settings
 from relay_shell.inventory import Inventory
 from relay_shell.sshpool import SshPool
@@ -24,8 +27,10 @@ class _MockConn:
 
     def __init__(self) -> None:
         self._closed = False
+        self.probes = 0
 
     def is_closed(self) -> bool:
+        self.probes += 1
         return self._closed
 
     def close(self) -> None:
@@ -392,6 +397,63 @@ def test_parse_forward_spec_valid_and_malformed() -> None:
         assert "unpack" not in msg
 
 
+@pytest.mark.parametrize("trigger", ["miss", "interval", "idle"])
+async def test_warm_hits_check_only_the_target_until_a_sweep_is_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    now = 2000.0
+    monkeypatch.setattr(sshpool, "time", SimpleNamespace(monotonic=lambda: now))
+    pool = _make_pool(tmp_path)
+    target, peer = _MockConn(), _MockConn()
+    key = sshpool._conn_key("warm.example", None, None, "ignore")
+    pool._conns[key] = sshpool._ConnEntry(target, last_used=now)
+    timeout = 10 if trigger == "idle" else 0
+    pool.settings = pool.settings.model_copy(update={"ssh_idle_timeout": timeout})
+    monkeypatch.setattr(asyncssh, "connect", AsyncMock(return_value=_MockConn()))
+    pool._conns["peer"] = sshpool._ConnEntry(peer, last_used=now - 9.5)
+    await pool._sweep_conns()
+    target.probes = peer.probes = 0
+    now += 0.25
+    for _ in range(3):
+        assert await pool.connect("warm.example") is target
+    assert target.probes >= 3
+    assert peer.probes == 0
+
+    if trigger != "idle":
+        peer.close()
+    if trigger == "miss":
+        await pool.connect("new.example")
+    else:
+        # Both deadlines are measured from the full sweep, never from a hit.
+        now += 0.5 if trigger == "idle" else 0.75
+        assert await pool.connect("warm.example") is target
+    assert "peer" not in pool._conns
+    assert peer.is_closed()
+
+
+@pytest.mark.parametrize("failure", ["closed", "probe", "expired"])
+async def test_warm_hit_never_reuses_a_stale_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    now = time.monotonic()
+    monkeypatch.setattr(sshpool, "time", SimpleNamespace(monotonic=lambda: now))
+    pool = _make_pool(tmp_path)
+    old, fresh = _MockConn(), _MockConn()
+    key = sshpool._conn_key("warm.example", None, None, "ignore")
+    pool._conns[key] = sshpool._ConnEntry(old, last_used=now)
+    await pool._sweep_conns()
+    if failure == "expired":
+        pool._conns[key].last_used -= pool.settings.ssh_idle_timeout + 1
+    elif failure == "closed":
+        old.close()
+    else:
+        monkeypatch.setattr(old, "is_closed", Mock(side_effect=RuntimeError("unavailable")))
+    monkeypatch.setattr(asyncssh, "connect", AsyncMock(return_value=fresh))
+    assert await pool.connect("warm.example") is fresh
+    assert old._closed
+    assert pool._conns[key].conn is fresh
+
+
 async def test_sweep_conns_respects_pins(tmp_path: Path) -> None:
     """Idle reaper must not evict a pinned (in-use) connection.
 
@@ -592,8 +654,7 @@ async def test_conn_cache_enforces_max_conns(
 async def test_conn_cache_cap_never_evicts_pinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A pinned (in-use) connection is never evicted to honour the cap; the
-    cache is transiently exceeded rather than dropping a live connection."""
+    """Insertion preserves a pinned connection and retries eviction on a later insert."""
     conns: list[_MockConn] = []
 
     async def fake_connect(*_a: object, **_k: object) -> _MockConn:
@@ -620,8 +681,13 @@ async def test_conn_cache_cap_never_evicts_pinned(
     # A second distinct target cannot evict the pinned entry, so both remain.
     await pool.connect("other.example")
     assert not first.is_closed(), "a pinned connection must never be evicted"
-    assert len(pool._conns) == 2, "cap is transiently exceeded rather than dropping a live conn"
+    assert len(pool._conns) == 2, "a live holder takes precedence over the cache limit"
     await pool._unpin(entry)
+    assert len(pool._conns) == 2  # releasing the pin does not sweep the cache
+    last = await pool.connect("next.example")
+    assert len(pool._conns) == 1
+    assert first.is_closed() and conns[1].is_closed()
+    assert not last.is_closed()
 
 
 class _BulkStream:
