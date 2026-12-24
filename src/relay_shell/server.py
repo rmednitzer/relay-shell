@@ -55,7 +55,7 @@ from .approval import (
     render_challenge_args,
 )
 from .audit import AuditLogger
-from .auth.resource import ResourceBoundMCPServer
+from .auth.resource import OAuthRequestLimits, ResourceBoundMCPServer
 from .binding import (
     ContentBinding,
     bind_content,
@@ -1426,6 +1426,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
     # Both discovery and legacy initialization should match the server_info tool.
     mcp = RelayMCPServer("relay-shell", version=__version__, **server_kwargs)
+    if cfg.transport == "http" and cfg.auth_enabled and cfg.auth_requests_per_minute:
+        mcp.oauth_limits = OAuthRequestLimits(cfg.auth_requests_per_minute)
 
     # ---- local shell -------------------------------------------------------
     @mcp.tool(annotations=_tool_annotations("shell_exec"))

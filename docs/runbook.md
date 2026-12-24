@@ -1122,10 +1122,6 @@ Closed:
 
 Open:
 
-- **A14-D10 (residual)** covers public OAuth request rates. The template
-  limits body size and filters redirect headers. Request frequency remains
-  a site decision. See
-  [public OAuth request limits](deployment.md#public-oauth-request-limits).
 - **A14-A11b (residual)**: `client_secret` is stored as the SDK compares it (raw); hashing
   it needs SDK support.
 
@@ -1134,6 +1130,7 @@ Closed:
 | ID | What | Record |
 |----|------|--------|
 | AU-6r | Mask positional passwords and inline cookies in simple shell commands. Preserve curl destinations when an option value looks like a flag. Signature planning refuses incomplete effect scans. | Patterns versions 20 and 21, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
+| A14-D10 | Optional per-route OAuth request limits, off by default. The operator sets the rate. Test the four SDK routes, body limits and redirect log filtering after SDK or edge changes. Per-client and cross-process limits belong at the edge. | [ADR 0023](adr/0023-oauth-request-limits.md), [deployment checks](deployment.md#public-oauth-request-limits) |
 | B-025 (P3) | Native little-endian AArch64 syscall notifications in filter version 4. Verified on a live Linux arm64 guest with emulated hardware. Review an existing opt-in before upgrading. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md), [deployment](deployment.md#6b-syscall-level-audit-channel-optional) |
 | B-021 (P3) | Opt-in syscall auditing defaults to off. Requires `CAP_SYS_ADMIN`, never sets `no_new_privs` and depends on a live listener. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
 | B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |

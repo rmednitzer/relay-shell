@@ -193,6 +193,8 @@ class Settings(BaseSettings):
     # carried over as approved. Set false only where the edge itself authenticates
     # the caller.
     auth_require_approval: bool = True
+    # Each public OAuth route has its own rolling window. Zero disables it.
+    auth_requests_per_minute: int = Field(default=0, ge=0, le=60_000)
     auth_access_ttl: int = Field(default=3600, ge=60)
     auth_refresh_ttl: int = Field(default=2_592_000, ge=300)
     auth_code_ttl: int = Field(default=300, ge=30)

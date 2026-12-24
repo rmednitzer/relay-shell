@@ -301,6 +301,31 @@ once the first client registers:
 Set it to `false` for a multi-client deployment, where ordinary DCR (including
 metadata updates) applies.
 
+## Optional request limits
+
+Set `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` to an integer from 1 to 60,000
+to cap each of `/register`, `/authorize`, `/token` and `/revoke` separately.
+For example, with a value of 30, the relay admits up to 30 token requests
+in any 60 seconds. Those requests leave all 30 revocation slots available.
+Code exchange and refresh share the token budget. All clients share each
+route, including callers that fail authentication.
+
+The default is `0` (off). With HTTP and OAuth enabled, the startup log and
+`server_info.warnings` flag an unlimited relay. Check any limits at the edge
+separately. Each server process keeps its own windows and starts empty.
+The relay counts admissions before reading the body. Browser preflights
+without an Authorization header are free. Other OPTIONS requests can reach
+the SDK and count. Discovery, health and MCP calls do not use these budgets.
+
+On **HTTP 429**, the relay has declined this attempt before processing it.
+Wait at least the number of seconds in `Retry-After` before retrying.
+Another caller can take the next slot. A refused revocation leaves the
+token unchanged. Verify revocation and investigate repeated refusals.
+A timeout on an earlier exchange is different. That exchange may have
+succeeded, so resolve its outcome before reusing a refresh token.
+See [deployment checks](deployment.md#public-oauth-request-limits) and
+[ADR 0023](adr/0023-oauth-request-limits.md).
+
 ## Defaults at a glance
 
 | Setting | Env var | Default | Meaning |
@@ -308,6 +333,7 @@ metadata updates) applies.
 | Enabled | `RELAY_SHELL_AUTH_ENABLED` | `false` | Master switch (HTTP transport only). |
 | Single client | `RELAY_SHELL_AUTH_SINGLE_CLIENT` | `true` | Freeze DCR after the first client. |
 | Require approval | `RELAY_SHELL_AUTH_REQUIRE_APPROVAL` | `true` | A new client is pending until `relay-shell --auth-approve`. |
+| Requests per minute | `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` | `0` (off) | Per route and process, shared by all clients. |
 | Access TTL | `RELAY_SHELL_AUTH_ACCESS_TTL` | `3600` (1 h) | Bearer access-token lifetime. |
 | Refresh TTL | `RELAY_SHELL_AUTH_REFRESH_TTL` | `2592000` (30 d) | Refresh-token lifetime (resets on each rotation). |
 | Code TTL | `RELAY_SHELL_AUTH_CODE_TTL` | `300` (5 min) | Authorization-code lifetime (single-use). |
