@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import gc
 import gzip
 import json
 import os
 from pathlib import Path
+
+import pytest
 
 from relay_shell.audit import AuditLogger, verify_chain
 from relay_shell.util import sha256_hex
@@ -152,24 +155,61 @@ def test_tail_bounded_by_requested_lines_not_file_size(tmp_path: Path) -> None:
     assert len(out.encode()) < 4_000
 
 
-def test_audit_logger_closes_prior_handler_on_reinit(tmp_path: Path) -> None:
-    """F-7 regression: re-init closes, not just removes, the prior handler.
-
-    The audit logger is process-global (``logging.getLogger("relay_shell.audit")``);
-    ``removeHandler`` without ``close()`` leaked one fd per construction
-    (``--check-config``, tests that build several AuditLoggers).
-    """
+def test_discarded_logger_closes_its_file_handler(tmp_path: Path) -> None:
+    """F-7: even a retained handler must release the discarded logger's file."""
     path = tmp_path / "a.jsonl"
     log1 = AuditLogger(str(path))
-    handler1 = log1._log.handlers[0]
+    handler1 = log1._file_sink
+    assert handler1 is not None
     # Force a write: some Python versions open the stream lazily on first emit.
     log1.record(tool="t", args={}, output="x", exit_code=0, tier=0)
     assert handler1.stream is not None
 
-    AuditLogger(str(path))  # re-init the same process-global logger
-
-    # FileHandler.close() sets self.stream = None.
+    del log1
+    gc.collect()
     assert handler1.stream is None
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_active_loggers_keep_their_destinations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], chain: bool
+) -> None:
+    first = AuditLogger(str(tmp_path / "a.jsonl"), also_stderr=True, chain=chain)
+    first.record(tool="one", args={}, output="", exit_code=0, tier=0)
+    second = AuditLogger(str(tmp_path / "b.jsonl"), chain=chain)
+    second.record(tool="two", args={}, output="", exit_code=0, tier=0)
+    first.record(tool="three", args={}, output="", exit_code=0, tier=0)
+
+    assert [json.loads(line)["tool"] for line in first.tail(3).splitlines()] == ["one", "three"]
+    assert json.loads(second.tail(3))["tool"] == "two"
+    echo = capsys.readouterr().err.splitlines()
+    assert all(line.startswith("AUDIT ") for line in echo)
+    assert [json.loads(line.removeprefix("AUDIT "))["tool"] for line in echo] == ["one", "three"]
+    if chain:
+        assert verify_chain(first.path).ok
+        assert verify_chain(second.path).ok
+
+
+def test_stderr_fallback_stays_with_its_logger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fallback = AuditLogger(str(tmp_path))  # A directory cannot be the log file.
+    healthy = AuditLogger(str(tmp_path / "a.jsonl"))
+    assert fallback.degraded and not healthy.degraded
+    fallback.record(tool="fallback", args={}, output="", exit_code=0, tier=0)
+    healthy.record(tool="healthy", args={}, output="", exit_code=0, tier=0)
+    assert json.loads(capsys.readouterr().err)["tool"] == "fallback"
+    assert json.loads(healthy.tail(2))["tool"] == "healthy"
+
+
+def test_loggers_can_share_one_chain_in_process(tmp_path: Path) -> None:
+    path = str(tmp_path / "shared.jsonl")
+    first = AuditLogger(path, chain=True)
+    second = AuditLogger(path, chain=True)
+    for i, logger in enumerate((first, second, first, second)):
+        logger.record(tool=str(i), args={}, output="", exit_code=0, tier=0)
+    assert [json.loads(line)["tool"] for line in first.tail(4).splitlines()] == ["0", "1", "2", "3"]
+    assert verify_chain(path).ok
 
 
 def test_audit_cef_format(tmp_path: Path) -> None:
@@ -620,7 +660,9 @@ def test_runtime_write_failure_marks_the_audit_sink_degraded(tmp_path: Path) -> 
     path = tmp_path / "audit.jsonl"
     log = AuditLogger(str(path))
     assert log.degraded is False
-    sink = log._log.handlers[0]
+    sink = log._file_sink
+    assert sink is not None and sink.stream is not None
+    peer = AuditLogger(str(tmp_path / "peer.jsonl"), chain=True)
 
     def _boom(_msg: str) -> None:
         raise OSError(28, "No space left on device")
@@ -629,6 +671,10 @@ def test_runtime_write_failure_marks_the_audit_sink_degraded(tmp_path: Path) -> 
     log.record(tool="shell_exec", args={}, output="x", exit_code=0, tier=0)
     assert log.degraded is True
     assert "write failed" in log.degraded_reason
+    peer.record(tool="peer", args={}, output="", exit_code=0, tier=0)
+    assert not peer.degraded
+    assert json.loads(peer.tail(2))["tool"] == "peer"
+    assert verify_chain(peer.path).ok
 
 
 def test_lone_surrogate_in_args_does_not_drop_the_record(tmp_path: Path) -> None:

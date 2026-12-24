@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-14
+- Note (2026-12-24): Each live logger owns its handlers.
 
 ## Context
 
@@ -173,3 +174,24 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
   at startup; a second source of truth adds a way to disagree.
 - **Refuse to start when another process holds the log.** It would break the stdio model,
   which starts one process per client, and add a refusal (ADR 0013).
+
+## 2026-12-24 — Handler ownership within one process
+
+The CLI uses one logger. A process embedding several relay instances can have
+several destinations. Each instance must send records and report write failures
+only through its own handlers. Writers that deliberately share a file still
+coordinate through the lock above.
+
+- **CS-3 / UCA-9.** Reconfiguring a shared handler while an earlier logger is
+  live can omit a record from its trail or append it to the wrong one (H-1,
+  H-3 → L-1, L-2). That also risks disclosing audit metadata to another reader.
+  Checking a chain alone cannot establish that its records belong there.
+- **SC-9.** Keep the file, fallback and optional echo local to the logger.
+  Closing a live peer's file is premature. Retaining discarded handlers can
+  exhaust descriptors (H-2). Keep only a weak reference back to the owner
+  and close its file on collection. The shared stderr stream stays open.
+- **Verification.** Interleave writes to separate files and to a shared chain,
+  check stderr and inject a write failure in `tests/test_audit.py`. Check
+  descriptor lifetime in `tests/test_audit_chain_processes.py`. Operators
+  still need separate paths and permissions for separate audiences. Preserve
+  existing logs and compare with off-host evidence if routing is in doubt.

@@ -73,6 +73,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Each audit logger keeps its own file, stderr routing and write-failure
+  status when multiple relay instances run in one process.
 - MCP discovery and legacy initialization now report the same package
   version as `server_info`.
 - `session_send` reports the UTF-8 bytes sent, including any appended
