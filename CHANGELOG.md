@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Repeated SSH lookups skip unnecessary checks of unrelated connections.
+  The pool still checks the requested connection on every lookup and
+  reaps idle connections on the first lookup after expiry (PERF-2).
 - Interactive sessions copy fewer bytes on large reads. The output cap,
   order of unread bytes and dropped-byte count stay the same (PERF-3).
 - `asyncssh>=2.25.0` is now required (was `>=2.23.0`). Signed approval passes its SSHSIG

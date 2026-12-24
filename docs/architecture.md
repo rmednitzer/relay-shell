@@ -263,10 +263,11 @@ produced.
   create/list so there is no fragile always-on reaper task. Closing a local PTY sends
   SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of its process group
   ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)).
-- The SSH connection cache holds at most `RELAY_SHELL_MAX_CONNS` (default 256) entries: a new
-  connection evicts the least-recently-used entry not in use, and a cache whose entries are
-  all in use (sessions, forwards, running calls) exceeds the cap briefly rather than drop a
-  live connection. `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
+- On insertion, the SSH pool evicts the least recently used unpinned connections to meet
+  `RELAY_SHELL_MAX_CONNS` (default 256). Sessions, forwards and in-flight calls can pin
+  enough connections to exceed this target. Releasing a pin makes the entry eligible for
+  eviction on a later insertion or [idle sweep](deployment.md#7-ssh-credential-scoping).
+  `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
 - `Relay.run()` admits run-to-completion calls through one FIFO execution lane of
   `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32) slots after the policy and confirmation
   gates, with at most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) waiters; the slot covers

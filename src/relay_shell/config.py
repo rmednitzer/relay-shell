@@ -78,13 +78,9 @@ class Settings(BaseSettings):
     max_timeout: int = Field(default=900, ge=1, le=86_400)
     max_sessions: int = Field(default=64, ge=1, le=1024)
     max_forwards: int = Field(default=64, ge=1, le=1024)
-    # Hard ceiling on the live SSH connection cache (`SshPool._conns`). Without
-    # it only opportunistic idle eviction (`ssh_idle_timeout`) bounds the cache,
-    # so varying target or per-call auth (`user`/`port`/`key_path`) across many
-    # reachable hosts can accumulate live connections between sweeps. A full
-    # cache evicts the least-recently-used *unpinned* entry on a new connect;
-    # connections in use (session, forward, in-flight run) are never evicted, so
-    # the cap can be exceeded only by those.
+    # On insertion the SSH pool evicts the least recently used unpinned
+    # entries to meet this target. It can stay over the target if too many
+    # connections are in use. Releasing a pin does not itself run eviction.
     max_conns: int = Field(default=256, ge=1, le=4096)
     # Run-to-completion calls (shell_exec, shell_script, ssh_exec, ssh_fanout,
     # ssh_check, ssh_keyscan, ssh_upload, ssh_download) running at once. Each
@@ -178,9 +174,8 @@ class Settings(BaseSettings):
     ssh_allow_weaker_known_hosts: bool = True
     ssh_connect_timeout: int = Field(default=10, ge=1, le=120)
     ssh_keepalive: int = Field(default=30, ge=0, le=600)
-    # Idle eviction for cached SSH connections. 0 disables the reaper. A
-    # non-zero value drops a connection unused for that many seconds the next
-    # time the pool is consulted; see SshPool._sweep_conns.
+    # Reap unpinned connections on the first lookup after their idle
+    # deadline. Zero disables idle eviction only. See SshPool._sweep_conns.
     ssh_idle_timeout: int = Field(default=1800, ge=0, le=86400)
 
     # OAuth 2.1 (HTTP transport only)

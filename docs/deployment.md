@@ -670,14 +670,19 @@ is always the mode actually used (per call, then inventory, then the server defa
 `server_info.ssh.allow_weaker_known_hosts` reports the setting. The default is `true`
 (historical behaviour); use `false` wherever the server default is `strict`.
 
-The SSH connection pool caches one connection per `user@host:port` and
-reuses it for follow-up calls. `RELAY_SHELL_SSH_IDLE_TIMEOUT` (default
-1800 seconds) drops a cached connection that has not been used for that
-many seconds the next time the pool is consulted; set `0` to keep the
-historical behavior (closed connections are still purged on the next
-sweep). Long-running deployments that fan out across a large host
-inventory should leave the reaper on so a long-lived server does not
-accumulate idle handles.
+The SSH pool reuses connections only when the resolved host, user,
+port, host-key verification mode, identity file and jump host match.
+Every lookup checks the requested connection. An active session, forward
+or in-flight operation protects its connection from idle eviction.
+`RELAY_SHELL_SSH_IDLE_TIMEOUT` defaults to 1800 seconds. The first lookup
+after an unpinned connection exceeds that idle time drops it. Set `0` to
+disable idle eviction. Keep it enabled for large inventories.
+
+A lookup for a new key checks the entire pool. Repeated hits also check
+the entire pool on the first lookup after one second or an earlier idle
+deadline. An unrelated closed entry can stay cached until that check.
+Requesting its key discards it immediately, even with idle eviction off.
+There is no background reaper.
 
 ## 8. Policy posture
 
@@ -943,10 +948,12 @@ Notes on the settings marked "below":
   [ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
   `RELAY_SHELL_DEFAULT_TIMEOUT` is used when a `shell_exec` / `ssh_exec` caller omits the
   timeout; `_MAX_TIMEOUT` clamps every call (other tools keep their own documented defaults).
-- **Sessions, forwards and connections:** `RELAY_SHELL_MAX_SESSIONS` / `_MAX_FORWARDS` /
-  `_MAX_CONNS` cap PTY sessions, port forwards and the SSH connection cache; a full cache
-  evicts the least-recently-used connection not in use. `_SESSION_IDLE_TIMEOUT` reaps idle PTY
-  sessions and `_SESSION_BUFFER_BYTES` bounds each session's output buffer.
+- **Session and forward limits** come from `RELAY_SHELL_MAX_SESSIONS` and `_MAX_FORWARDS`.
+  On insertion the SSH pool evicts the least recently
+  used unpinned entries to meet `_MAX_CONNS`. If too many connections are in use, the
+  cache can exceed this target until a later insertion, idle sweep or closure.
+  `_SESSION_IDLE_TIMEOUT` reaps idle PTY sessions and `_SESSION_BUFFER_BYTES` bounds
+  each session's output buffer.
 - **Execution lane:** `RELAY_SHELL_MAX_CONCURRENT_CALLS` bounds how many run-to-completion
   calls (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`,
   `ssh_upload`, `ssh_download`) run at once. Further calls wait in arrival order;

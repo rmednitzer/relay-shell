@@ -131,7 +131,7 @@ Performance follow-up (measure before acting):
 | ID | Item | Sev | Effort | Rationale | Owner role |
 |----|------|-----|--------|-----------|------------|
 | PERF-1 | `AuditLogger._emit` does a synchronous file write+flush on the event loop (the read path is already offloaded via `asyncio.to_thread`) | low | S | Local append is fast; offload only if a slow/networked audit sink shows up. Consistency, not a measured stall. | maintainer |
-| PERF-2 | `SshPool._sweep_conns` is O(n) over cached connections under one lock per `connect()` | low | S | n is bounded by the connection cache (small); revisit only for very large fleets. | maintainer |
+| PERF-2 | SSH lookups polled every cached connection under one lock | low | S | **Addressed in source.** A synthetic hit in a 4096-entry cache made 4097 health checks. Between full sweeps a hit checks only the requested connection. New keys and idle deadlines still trigger a full sweep. | maintainer |
 | PERF-3 | Temporary copies on session overflow and drain | low | S | **Addressed in source.** Discard overflow before appending, retain only the needed prompt suffix and decode each slice directly. A synthetic 64 KiB read with a 4 KiB cap lowered peak traced allocations from about 129 KiB to 8 KiB. Keep the bounded bytearray. | maintainer |
 
 ## Closed (follow-up work after the audit pass)

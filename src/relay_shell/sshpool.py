@@ -1,8 +1,9 @@
 """asyncssh-backed connection pool, SFTP, port forwarding, and a PTY adapter.
 
-Connections are cached per ``user@host:port`` and reused. ``ssh_config`` is
-handed to asyncssh so its full semantics (``ProxyJump``, per-host options) are
-honoured; explicit arguments overlay it. ``known_hosts`` policy is explicit:
+Cache keys include the resolved host, user, port, host-key verification
+mode, identity file and jump host. AsyncSSH reads ``ssh_config`` for
+``ProxyJump`` and other per-host options. Explicit arguments override it.
+The ``known_hosts`` policy is explicit:
 ``strict`` (verify against the known_hosts file), ``ignore`` (no verification),
 or ``accept-new`` (trust-on-first-use, persisted to the known_hosts file).
 
@@ -268,20 +269,28 @@ class SshPool:
     # cache and dial, and the second would silently leak the first connection.
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _next_sweep: float = field(default=0.0, init=False)
 
-    async def _sweep_conns(self) -> None:
+    async def _sweep_conns(self, requested: str | None = None) -> None:
         """Evict closed or idle connections from the cache.
 
-        Like ``SessionRegistry._sweep``, runs opportunistically on every
-        ``connect()`` rather than as a background task. ``ssh_idle_timeout=0``
-        disables idle eviction; closed connections are still purged so a
-        re-connect does not return a dead handle.
+        Always check the requested key. Check its peers on a miss, an
+        explicit sweep or the first lookup at the next deadline. Setting
+        ``ssh_idle_timeout=0`` disables only idle eviction.
         """
         timeout = float(getattr(self.settings, "ssh_idle_timeout", 0) or 0)
-        now = time.monotonic()
         doomed: list[Any] = []
         async with self._lock:
-            for key in list(self._conns):
+            now = time.monotonic()
+            if requested is None or requested not in self._conns or now >= self._next_sweep:
+                keys = tuple(self._conns)
+                # Poll unrelated closed peers once a second during repeated
+                # hits. A new or unpinned entry starts a fresh idle window
+                # of at least one second when idle eviction is enabled.
+                self._next_sweep = now + 1.0
+            else:
+                keys = (requested,)
+            for key in keys:
                 entry = self._conns[key]
                 try:
                     closed = entry.conn.is_closed()
@@ -292,6 +301,9 @@ class SshPool:
                 idle_evict = timeout > 0 and entry.pins == 0 and now - entry.last_used > timeout
                 if closed or idle_evict:
                     doomed.append(self._conns.pop(key).conn)
+                elif timeout > 0 and entry.pins == 0:
+                    # A hit can bring the next sweep forward, never postpone it.
+                    self._next_sweep = min(self._next_sweep, entry.last_used + timeout)
         for conn in doomed:
             with contextlib.suppress(Exception):
                 conn.close()
@@ -300,11 +312,9 @@ class SshPool:
         """Keys of the least-recently-used *unpinned* cached connections to drop
         so inserting ``need`` more entries keeps ``_conns`` within ``max_conns``.
 
-        Caller holds ``_lock``. Idle eviction (``ssh_idle_timeout``) is
-        opportunistic and unbounded in count, so this adds a hard ceiling beneath
-        ``max_sessions`` / ``max_forwards``. Pinned entries are never candidates:
-        if every entry is pinned the cap is transiently exceeded rather than
-        dropping a live connection.
+        Caller holds ``_lock``. If too many entries are pinned, the cache
+        can exceed the target. Releasing a pin makes the entry eligible for
+        eviction on a later insertion or idle sweep.
         """
         cap = int(getattr(self.settings, "max_conns", 0) or 0)
         if cap <= 0:
@@ -420,7 +430,7 @@ class SshPool:
             )
         key = _conn_key(spec.hostname, eff_user or None, eff_port or None, mode, eff_key, eff_jump)
 
-        await self._sweep_conns()
+        await self._sweep_conns(key)
         # Cache lookup and single-flight claim happen together under the lock. If
         # another coroutine is already connecting to this key we await its future;
         # otherwise we claim the slot and connect outside the lock so other hosts
