@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Interactive sessions copy fewer bytes on large reads. The output cap,
+  order of unread bytes and dropped-byte count stay the same (PERF-3).
 - `asyncssh>=2.25.0` is now required (was `>=2.23.0`). Signed approval passes its SSHSIG
   namespace to `validate_sshsig()`, which from 2.25.0 rejects any namespace but `file` by
   default. asyncssh 2.25.0 also changes what operators may notice:

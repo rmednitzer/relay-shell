@@ -1043,19 +1043,19 @@ Open:
 - **OPS-2 (L4, P3)**: layer KEV/EPSS exploit-prioritization signal on top of the
   existing `pip-audit` gate (advisory only; `pip-audit` already fails closed). Low
   value for the small pinned set; revisit if it grows.
-- **PERF-1/2/3 (P3, low)**: deferred from the 2026-07-15 adversarial+perf pass
-  (`BACKLOG.md`), none on a measured hot path: the synchronous audit write+flush on
-  the event loop (offload like the read path only if a slow sink appears);
-  `SshPool._sweep_conns` O(n) under lock per connect; and `Session.buffer`
-  `bytearray` front-deletion. The hot-path redaction/classify costs from that pass
-  (RED-6a/P1/POL-2 ReDoS and the unbounded scan) were fixed in the pass PR; see
-  [`audit/2026-07-15-adversarial-engagement.md`](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md).
+- **PERF-1/2 (P3, low)**: measure before changing the synchronous audit
+  write and flush on the event loop or the SSH pool sweep on every connect.
+  Revisit audit offload if a slow sink causes stalls. The
+  [2026-07-15 review](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md)
+  also covered the redaction and classification issues resolved in that pass
+  (RED-6a, P1 and POL-2).
 
 Closed:
 
 | ID | What | Record |
 |----|------|--------|
 | B-014 | `RELAY_SHELL_AUDIT_FORMAT` with `jsonl` / `cef` / `leef` formatters (PR #47) | `audit/2026-05-27-engagement.md` |
+| PERF-3 | Sessions discard overflow before appending and decode the retained slice directly. Check that a partial drain followed by a read larger than the cap preserves the newest bytes, counts only lost output and keeps the prompt visible to the registry after a drain. | `tests/test_sessions.py::test_session_overflow_keeps_the_unread_suffix_and_prompt` |
 | AUD-1 (L2, P2) | Split disposition: **shipped** read-only `audit_tail` filters (`tool`/`tier`/`denied`); **declined** in-band chain verify (stays `--verify-audit`; the audited model must not drive verification of its own trail, ADR 0007); correlate-by-input-hash **N/A** (only output is hashed) | `BACKLOG.md` |
 
 ### 7.4 Docs and contribution

@@ -157,7 +157,7 @@ def _take_decoded(data: bytes | bytearray, limit: int) -> tuple[int, str]:
     found by bisection; at least one byte is taken so a read always progresses.
     """
     end = _utf8_cut(data, limit)
-    text = bytes(data[:end]).decode("utf-8", "replace")
+    text = data[:end].decode("utf-8", "replace")
     if len(text.encode("utf-8")) <= limit:
         return end, text
     lo, hi = 0, end  # text(lo) fits, text(hi) does not
@@ -165,13 +165,13 @@ def _take_decoded(data: bytes | bytearray, limit: int) -> tuple[int, str]:
     while hi - lo > 1:
         mid = (lo + hi) // 2
         cut = _utf8_cut(data, mid)
-        candidate = bytes(data[:cut]).decode("utf-8", "replace")
+        candidate = data[:cut].decode("utf-8", "replace")
         if len(candidate.encode("utf-8")) <= limit:
             lo, best = mid, (cut, candidate)
         else:
             hi = mid
     if best[0] == 0:
-        return 1, bytes(data[:1]).decode("utf-8", "replace")
+        return 1, data[:1].decode("utf-8", "replace")
     return best
 
 
@@ -471,15 +471,21 @@ class SessionRegistry:
             self._sessions[sid] = sess
 
         def _sink(data: bytes) -> None:
-            sess.produced += len(data)
-            sess.buffer += data
-            sess.tail += data
-            if len(sess.tail) > _TAIL_BYTES:
-                del sess.tail[:-_TAIL_BYTES]
-            overflow = len(sess.buffer) - self._cap
+            size = len(data)
+            sess.produced += size
+            # Discard before appending, including any prefix of this read
+            # that already falls outside the window.
+            overflow = len(sess.buffer) + size - self._cap
             if overflow > 0:
-                del sess.buffer[:overflow]
                 sess.dropped += overflow
+                del sess.buffer[:overflow]
+            sess.buffer += data if size <= self._cap else data[size - self._cap :]
+            if size >= _TAIL_BYTES:
+                sess.tail[:] = data[-_TAIL_BYTES:]
+            else:
+                sess.tail += data
+                if len(sess.tail) > _TAIL_BYTES:
+                    del sess.tail[:-_TAIL_BYTES]
             if not sess._event.is_set():
                 sess._event.set()
 
