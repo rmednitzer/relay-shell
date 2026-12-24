@@ -1,0 +1,5 @@
+name: Check Actions cache mode
+description: Fail rehearsal unless the runner reports that cache access is disabled.
+runs:
+  using: node24
+  main: index.js

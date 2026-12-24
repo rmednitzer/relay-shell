@@ -67,6 +67,10 @@ pytest -q
 Use CPython 3.12 on Ubuntu 24.04 LTS or CPython 3.14 on Ubuntu 26.04 LTS,
 with the matching development lock. Other profiles are not qualified.
 
+To exercise the rehearsal cache check locally, put Node.js 24 on `PATH`.
+The action has no npm dependencies. Without Node.js, pytest skips its
+execution test locally. GitHub Actions requires the test to run.
+
 ### Pre-commit
 
 The repository ships a `.pre-commit-config.yaml` that mirrors the

@@ -1272,7 +1272,7 @@ preflight refusal; operational restore acceptance remains deployment-specific.
 `release-rehearsal` runs on PRs and main with a read-only repository token
 and no signing or publishing rights. Its package and recovery jobs check
 the [Actions cache mode](#release-codeql-disposition-and-merge-enforcement)
-before checkout. `scripts/rehearse_release.py` archives the
+immediately after checkout. `scripts/rehearse_release.py` archives the
 committed source into a disposable directory and executes the named release
 install/build/distribution-check and SBOM preparation/generation shell steps
 verbatim. It uses Python 3.14 and the same workflow-revision tooling locks.
@@ -1320,9 +1320,12 @@ the reusable SBOM workflow and to its standalone dispatch. Distribution
 and receipt uploads use workflow artifacts, a separate service.
 
 Check **Set up job** for `Cache mode: none` in both Ubuntu rehearsals and
-the cross-version run. Each checks `ACTIONS_CACHE_MODE` before checkout
-and stops if it is missing or different. The variable reports the mode.
-Setting it by hand cannot restrict the token. If the check fails, hold
+the cross-version run. Immediately after the pinned checkout, a local
+JavaScript action checks `ACTIONS_CACHE_MODE` and stops the job if the
+value is missing or differs from `none`. The [runner](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs)
+passes the mode to JavaScript actions. Ordinary shell steps do not receive
+it. Setting the variable by hand cannot restrict the token.
+If the check fails, hold
 the release, verify [runner support and job overrides](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#controlling-cache-access-with-cache-mode)
 and repeat the rehearsal on the corrected revision. A rehearsal does
 not run the signing or publication jobs. Check their setup logs separately

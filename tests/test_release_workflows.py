@@ -7,8 +7,10 @@ packages must not hold the OIDC/write token, tooling must be hash-locked, and a
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -91,23 +93,38 @@ def test_release_jobs_cannot_read_or_write_actions_caches(workflow: dict[str, An
 
 
 @pytest.mark.parametrize("name", ["rehearse", "cross-version"])
-def test_rehearsal_checks_runner_cache_mode_before_checkout(name: str) -> None:
+def test_rehearsal_checks_runner_cache_mode_immediately_after_checkout(name: str) -> None:
     job = REHEARSAL["jobs"][name]
-    first = _steps(job)[0]
-    # Check the runner's value before a checkout or action can change the environment.
-    for scope in (REHEARSAL, job, first):
+    checkout, guard = _steps(job)[:2]
+    assert re.fullmatch(r"actions/checkout@[a-f0-9]{40}", checkout["uses"])
+    assert checkout["with"]["persist-credentials"] is False
+    assert guard["uses"] == "./.github/actions/check-cache-mode"
+    assert "if" not in guard
+    for scope in (REHEARSAL, job, checkout, guard):
         assert "ACTIONS_CACHE_MODE" not in scope.get("env", {})
-    assert "if" not in first and not first.get("continue-on-error")
-    assert "run" in first
-    for mode in (None, "", "read", "write", "write-only", "none"):
+        assert not scope.get("continue-on-error")
+
+
+def test_cache_mode_action_requires_an_explicit_none() -> None:
+    action = ROOT / ".github/actions/check-cache-mode"
+    metadata = yaml.safe_load((action / "action.yml").read_text(encoding="utf-8"))
+    assert metadata["runs"] == {"using": "node24", "main": "index.js"}
+    node = shutil.which("node")
+    if node is None and not os.environ.get("GITHUB_ACTIONS"):
+        pytest.skip("Node.js is needed to exercise the local GitHub action")
+    assert node is not None
+    for mode in (None, "", "read", "write", "write-only", "unknown", "none"):
         result = subprocess.run(
-            ["bash", "-e", "-c", first["run"]],
+            [node, action / "index.js"],
             env={} if mode is None else {"ACTIONS_CACHE_MODE": mode},
             capture_output=True,
             timeout=5,
             check=False,
         )
         assert (result.returncode == 0) == (mode == "none"), mode
+        assert not result.stdout
+        if mode and mode != "none":
+            assert mode.encode() not in result.stderr
 
 
 def test_release_builds_without_fetching_an_unpinned_backend() -> None:
