@@ -120,7 +120,10 @@ server instructions and `operating_guide`, and the MCP tool annotations
   before the next record, so it stays one invalid line; ADR 0019). Undecodable file names and
   other lone surrogates are written as backslash escapes, so every record is valid UTF-8 and
   its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without a completion
-  record; opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
+  record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
+  With `RELAY_SHELL_AUDIT_OFFLOAD=true`, each tool waits for its append attempt
+  even on cancellation. A slow sink can still delay replies. After a disconnect,
+  reconcile effects before retrying. Neither mode guarantees crash durability.
 - **Syscall audit channel (optional).** With `RELAY_SHELL_SECCOMP_NOTIFY=true` and
   `CAP_SYS_ADMIN`, a locally spawned child's `execve`, privilege, namespace, mount, write-`open`
   and privilege-relevant `prctl` syscalls are recorded as extra audit lines

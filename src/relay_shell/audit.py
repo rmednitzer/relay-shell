@@ -2,8 +2,11 @@
 
 One record per line: a JSON object by default, or CEF / LEEF
 (``RELAY_SHELL_AUDIT_FORMAT``). The output *body* is never written - only its
-SHA-256 and byte length - so the log is safe to ship off-host. Arguments are
-redacted by the caller (see :mod:`relay_shell.redaction`) before they arrive here.
+SHA-256 and byte length. Callers redact arguments before they arrive here
+(see :mod:`relay_shell.redaction`). Protect metadata and digests too.
+
+Tool calls wait for their own append attempt. With ``RELAY_SHELL_AUDIT_OFFLOAD``,
+one append at a time runs in a worker while the server loop remains available.
 
 With ``RELAY_SHELL_AUDIT_CHAIN`` (JSONL only) each record carries ``seq``,
 ``prev`` and ``chain`` so :func:`verify_chain` can detect an edit, insertion,
@@ -21,6 +24,7 @@ logger degrades to stderr (or silence) and records ``degraded=True``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import fcntl
@@ -35,12 +39,16 @@ import sys
 import threading
 import weakref
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import Context
 from dataclasses import dataclass
 from io import TextIOWrapper
 from logging.handlers import WatchedFileHandler
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NotRequired, TypedDict, Unpack
+
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 
 from .util import now_iso, sha256_hex
 
@@ -640,6 +648,20 @@ def _close_quietly(fd: int) -> None:
         os.close(fd)
 
 
+class _CallFields(TypedDict):
+    tool: str
+    args: dict[str, Any]
+    output: str
+    exit_code: int | None
+    tier: int
+    request_id: NotRequired[str]
+    client_id: NotRequired[str]
+    denied: NotRequired[bool]
+    action: NotRequired[str]
+    content: NotRequired[Mapping[str, Any] | None]
+    confirm_consumed: NotRequired[bool]
+
+
 class AuditLogger:
     """Writes structured audit records. Construction never raises."""
 
@@ -649,11 +671,16 @@ class AuditLogger:
         also_stderr: bool = False,
         fmt: str = "jsonl",
         chain: bool = False,
+        offload: bool = False,
     ) -> None:
         self.path = path
         self.degraded = False
         self.degraded_reason = ""
         self.format = fmt
+        self.offload = offload
+        # A completion signal only. Waiting calls stay on the server's event
+        # loop and submit no work until the previous append finishes.
+        self._last_append: asyncio.Future[None] | None = None
         # `_chain_lock` keeps seq monotonic and prev == previous chain when
         # another thread records (e.g. the seccomp-notify supervisor, ADR 0006).
         # `_lock_fd` does the same across relay processes sharing the log (ADR 0019).
@@ -903,22 +930,9 @@ class AuditLogger:
         with contextlib.suppress(OSError):
             sink.end_partial_line()
 
-    def record(
-        self,
-        *,
-        tool: str,
-        args: dict[str, Any],
-        output: str,
-        exit_code: int | None,
-        tier: int,
-        request_id: str = "",
-        client_id: str = "",
-        denied: bool = False,
-        action: str = "",
-        content: Mapping[str, Any] | None = None,
-        confirm_consumed: bool = False,
-    ) -> None:
-        """Append one audit line. Best-effort; swallows its own errors.
+    @staticmethod
+    def _call_entry(fields: _CallFields) -> dict[str, Any]:
+        """Build the same output-free entry for synchronous and async callers.
 
         ``action`` is an optional, additive marker for a control-plane phase of
         a call (the Tier-3 confirmation broker sets ``confirm_plan`` on the
@@ -929,30 +943,100 @@ class AuditLogger:
         confirmed Tier-3 call (bound paths with their SHA-256, unbound references
         with the reason; ADR 0020), written only when non-empty.
         ``confirm_consumed`` marks a call that used its Tier-3 confirmation token
-        but never started (``queue_full``, ``cancelled_queued``; ADR 0017), so it
-        needs a new confirmation; written only when true.
+        but never started (queue refusal, cancellation in the queue or during
+        intent). It needs a new confirmation. Written only when true.
         """
+        output = fields["output"]
         entry: dict[str, Any] = {
             "ts": now_iso(),
-            "tool": tool,
-            "tier": tier,
-            "denied": denied,
-            "args": args,
+            "tool": fields["tool"],
+            "tier": fields["tier"],
+            "denied": fields.get("denied", False),
+            "args": fields["args"],
             "output_sha256": sha256_hex(output),
             "output_len": len(output.encode("utf-8", "replace")),
-            "exit_code": exit_code,
+            "exit_code": fields["exit_code"],
         }
-        if request_id:
+        if request_id := fields.get("request_id"):
             entry["request_id"] = request_id
-        if client_id:
+        if client_id := fields.get("client_id"):
             entry["client_id"] = client_id
-        if action:
+        if action := fields.get("action"):
             entry["action"] = action
-        if content:
+        if content := fields.get("content"):
             entry["content"] = dict(content)
-        if confirm_consumed:
+        if fields.get("confirm_consumed"):
             entry["confirm_consumed"] = True
-        self._emit(entry)
+        return entry
+
+    def record(self, **fields: Unpack[_CallFields]) -> None:
+        """Append synchronously, including from resource and prompt worker threads."""
+        self._emit(self._call_entry(fields))
+
+    async def record_async(self, **fields: Unpack[_CallFields]) -> None:
+        """Wait for this tool's append attempt, then propagate any cancellation."""
+        if not self.offload:
+            self.record(**fields)
+            return
+
+        # Reserve a turn without yielding. Only one append per logger may be
+        # outstanding in the executor. A future carries no record or result.
+        loop = asyncio.get_running_loop()
+        previous = self._last_append
+        self._last_append = finished = loop.create_future()
+        cancelled: asyncio.CancelledError | None = None
+
+        async def settle(pending: asyncio.Future[None]) -> None:
+            nonlocal cancelled
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as exc:
+                    # A cancelled executor future also cancels the shield.
+                    # Only a caller cancellation should cancel the tool.
+                    caller = asyncio.current_task()
+                    if not pending.cancelled() or (caller is not None and caller.cancelling()):
+                        cancelled = exc
+            if pending.cancelled():
+                raise RuntimeError("audit worker stopped before append")
+            pending.result()
+
+        try:
+            # AnyIO cancels at every checkpoint in a cancelled scope. Shield
+            # that scope and handle direct (even repeated) Task.cancel above.
+            with CancelScope(shield=True):
+                if previous is not None:
+                    await settle(previous)
+                append = self._append_once(self._call_entry(fields))
+                try:
+                    # Do not let a new thread inherit the request context.
+                    await settle(Context().run(loop.run_in_executor, None, append))
+                except (RuntimeError, OSError):
+                    self.mark_degraded("audit worker unavailable, writing synchronously")
+                    append()
+        finally:
+            finished.set_result(None)
+            if self._last_append is finished:
+                self._last_append = None
+        if cancelled is not None:
+            raise cancelled
+        await checkpoint_if_cancelled()
+
+    def _append_once(self, entry: dict[str, Any]) -> Callable[[], None]:
+        # Executor startup can fail after enqueueing. In that case the
+        # synchronous fallback and a late worker must not both append.
+        lock = threading.Lock()
+        attempted = False
+
+        def append_once() -> None:
+            nonlocal attempted
+            with lock:
+                if not attempted:
+                    attempted = True
+                    # Also isolate the write from a reused thread's context.
+                    Context().run(self._emit, entry)
+
+        return append_once
 
     def mark_degraded(self, reason: str) -> None:
         """Flag the sink degraded after a runtime failure elsewhere (ADR 0006).

@@ -706,6 +706,7 @@ class Relay:
             also_stderr=settings.audit_stderr,
             fmt=settings.audit_format,
             chain=settings.audit_chain,
+            offload=settings.audit_offload,
         )
         self.policy = Policy(
             settings.policy_mode,
@@ -822,6 +823,44 @@ class Relay:
         shell_fields = _shell_fields(tool, audit_args)
         red = redact_args(audit_args, shell_fields=shell_fields)
         mode = self.settings.policy_mode
+
+        async def record(
+            *,
+            output: str,
+            tier: int,
+            outcome: str | None,
+            exit_code: int | None = None,
+            denied: bool = False,
+            action: str = "",
+            content: dict[str, Any] | None = None,
+            confirm_consumed: bool = False,
+        ) -> None:
+            # A disconnect while waiting for the append cannot change an
+            # already known outcome or skip its counter (ADR 0021).
+            try:
+                await self.audit.record_async(
+                    tool=tool,
+                    args=red,
+                    output=output,
+                    exit_code=exit_code,
+                    tier=tier,
+                    request_id=request_id,
+                    client_id=client_id,
+                    denied=denied,
+                    action=action,
+                    content=content,
+                    confirm_consumed=confirm_consumed,
+                )
+            finally:
+                if outcome is not None:  # Intent is not a second tool call.
+                    self.metrics.inc_tool_call(
+                        duration=time.monotonic() - started,
+                        tool=tool,
+                        tier=tier,
+                        mode=mode,
+                        outcome=outcome,
+                    )
+
         if len(policy_text) > self.settings.max_input:
             # Bound classification work even when it runs in a worker. The audit
             # view above is shortened for display and cannot stand in for policy text.
@@ -830,23 +869,7 @@ class Relay:
                 f"[DENIED tier {int(tier)} ({tier.name}): input is {len(policy_text)} "
                 f"characters, over RELAY_SHELL_MAX_INPUT ({self.settings.max_input})]"
             )
-            self.audit.record(
-                tool=tool,
-                args=red,
-                output=body,
-                exit_code=None,
-                tier=int(tier),
-                request_id=request_id,
-                client_id=client_id,
-                denied=True,
-            )
-            self.metrics.inc_tool_call(
-                duration=time.monotonic() - started,
-                tool=tool,
-                tier=int(tier),
-                mode=mode,
-                outcome="denied",
-            )
+            await record(output=body, tier=int(tier), denied=True, outcome="denied")
             mark_failed()
             return body
         # The local scripts a command runs are classified with it (ADR 0022). Reading them
@@ -860,23 +883,7 @@ class Relay:
             decision = self.policy.check(tool, policy_text, min_tier, opaque=opaque)
         if not decision.allowed:
             body = f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): {decision.reason}]"
-            self.audit.record(
-                tool=tool,
-                args=red,
-                output=body,
-                exit_code=None,
-                tier=int(decision.tier),
-                request_id=request_id,
-                client_id=client_id,
-                denied=True,
-            )
-            self.metrics.inc_tool_call(
-                duration=time.monotonic() - started,
-                tool=tool,
-                tier=int(decision.tier),
-                mode=mode,
-                outcome="denied",
-            )
+            await record(output=body, tier=int(decision.tier), denied=True, outcome="denied")
             mark_failed()
             return body
 
@@ -925,23 +932,12 @@ class Relay:
                             "calls, or run a local script file by path (its content is "
                             "then bound by hash and listed in the challenge, ADR 0020)]"
                         )
-                        self.audit.record(
-                            tool=tool,
-                            args=red,
+                        await record(
                             output=body,
-                            exit_code=None,
                             tier=int(decision.tier),
-                            request_id=request_id,
-                            client_id=client_id,
                             denied=True,
                             action="confirm_too_large",
                             content=binding.audit_view(),
-                        )
-                        self.metrics.inc_tool_call(
-                            duration=time.monotonic() - started,
-                            tool=tool,
-                            tier=int(decision.tier),
-                            mode=mode,
                             outcome="denied",
                         )
                         mark_failed()
@@ -973,23 +969,12 @@ class Relay:
                         "pending confirmations, all already confirmed; complete those calls "
                         f"or wait up to {ttl}s for them to expire, then re-issue this call]"
                     )
-                    self.audit.record(
-                        tool=tool,
-                        args=red,
+                    await record(
                         output=body,
-                        exit_code=None,
                         tier=int(decision.tier),
-                        request_id=request_id,
-                        client_id=client_id,
                         denied=True,
                         action="confirm_full",
                         content=binding.audit_view(),
-                    )
-                    self.metrics.inc_tool_call(
-                        duration=time.monotonic() - started,
-                        tool=tool,
-                        tier=int(decision.tier),
-                        mode=mode,
                         outcome="denied",
                     )
                     mark_failed()
@@ -1013,22 +998,11 @@ class Relay:
                         f"re-issue this exact call within {challenge.ttl}s.]"
                     )
                 body += _binding_lines(binding)
-                self.audit.record(
-                    tool=tool,
-                    args=red,
+                await record(
                     output=body,
-                    exit_code=None,
                     tier=int(decision.tier),
-                    request_id=request_id,
-                    client_id=client_id,
                     action="confirm_plan",
                     content=binding.audit_view(),
-                )
-                self.metrics.inc_tool_call(
-                    duration=time.monotonic() - started,
-                    tool=tool,
-                    tier=int(decision.tier),
-                    mode=mode,
                     outcome="confirm_required",
                 )
                 # Nothing ran: the caller has to act before the call can succeed.
@@ -1049,23 +1023,12 @@ class Relay:
                 # (fails closed), as for a call cancelled while it waited: the record
                 # says so and the text asks for a new confirmation, not a plain retry.
                 body = _queue_full_text(lane.max_queued, confirm_consumed=bool(confirm_action))
-                self.audit.record(
-                    tool=tool,
-                    args=red,
+                await record(
                     output=body,
-                    exit_code=None,
                     tier=int(decision.tier),
-                    request_id=request_id,
-                    client_id=client_id,
                     action="queue_full",
                     content=binding.audit_view() if confirm_action else None,
                     confirm_consumed=bool(confirm_action),
-                )
-                self.metrics.inc_tool_call(
-                    duration=time.monotonic() - started,
-                    tool=tool,
-                    tier=int(decision.tier),
-                    mode=mode,
                     outcome="queue_full",
                 )
                 mark_failed()
@@ -1073,74 +1036,58 @@ class Relay:
             except asyncio.CancelledError:
                 # The caller went away before the call started: nothing ran. A
                 # confirmation token consumed above stays consumed (fails closed).
-                self.audit.record(
-                    tool=tool,
-                    args=red,
+                await record(
                     output=_CANCELLED_QUEUED,
-                    exit_code=None,
                     tier=int(decision.tier),
-                    request_id=request_id,
-                    client_id=client_id,
                     action="cancelled_queued",
                     content=binding.audit_view() if confirm_action else None,
                     confirm_consumed=bool(confirm_action),
-                )
-                self.metrics.inc_tool_call(
-                    duration=time.monotonic() - started,
-                    tool=tool,
-                    tier=int(decision.tier),
-                    mode=mode,
                     outcome="cancelled_queued",
                 )
                 raise
             self.metrics.observe_execution_wait(waited)
         try:
-            if confirm_action and binding.refs:
-                # A confirmed call can wait in the lane: check the bound files again
-                # just before it runs (ADR 0020). A change refuses this call; the
-                # consumed token stays consumed, so the operator confirms afresh.
+            # Recheck after the execution lane (ADR 0020). Either writer
+            # can wait on a lock during intent, so check again after it.
+            bound = bool(confirm_action and binding.refs)
+            current = binding
+            changed: list[str] = []
+            if bound:
                 current = await asyncio.to_thread(bind_content, tool, bind_args)
                 changed = binding.changed(current)
-                if changed:
-                    body = (
-                        f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
-                        f"{', '.join(changed)} changed after the confirmation; plan the call "
-                        "again to confirm the current content]"
-                    )
-                    self.audit.record(
-                        tool=tool,
-                        args=red,
-                        output=body,
-                        exit_code=None,
+            if not changed and self.settings.audit_intent:
+                try:
+                    await record(output="", tier=int(decision.tier), action="intent", outcome=None)
+                    if bound:
+                        current = await asyncio.to_thread(bind_content, tool, bind_args)
+                        changed = binding.changed(current)
+                except asyncio.CancelledError:
+                    # The intent append finished but work never started.
+                    await record(
+                        output="[CANCELLED]",
                         tier=int(decision.tier),
-                        request_id=request_id,
-                        client_id=client_id,
-                        denied=True,
-                        action="confirm_stale",
-                        content=current.audit_view(),
+                        outcome="cancelled",
+                        action="cancelled",
+                        content=binding.audit_view() if confirm_action else None,
+                        confirm_consumed=bool(confirm_action),
                     )
-                    self.metrics.inc_tool_call(
-                        duration=time.monotonic() - started,
-                        tool=tool,
-                        tier=int(decision.tier),
-                        mode=mode,
-                        outcome="denied",
-                    )
-                    mark_failed()
-                    return body
-            if self.settings.audit_intent:
-                # Write-ahead record (opt-in): the executed-command trail survives a
-                # relay crash or SIGKILL between here and the completion record.
-                self.audit.record(
-                    tool=tool,
-                    args=red,
-                    output="",
-                    exit_code=None,
-                    tier=int(decision.tier),
-                    request_id=request_id,
-                    client_id=client_id,
-                    action="intent",
+                    raise
+            if changed:
+                body = (
+                    f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
+                    f"{', '.join(changed)} changed after the confirmation; plan the call "
+                    "again to confirm the current content]"
                 )
+                await record(
+                    output=body,
+                    tier=int(decision.tier),
+                    denied=True,
+                    action="confirm_stale",
+                    content=current.audit_view(),
+                    outcome="denied",
+                )
+                mark_failed()
+                return body
 
             errored = False
             # Activate the per-call seccomp-notify monitor (ADR 0006) for work(). None
@@ -1158,21 +1105,10 @@ class Relay:
                 # cancels the call mid-flight. The executors tear their child down
                 # on cancellation, but the call must still leave an audit record
                 # (the work may already have had effects), then propagate.
-                self.audit.record(
-                    tool=tool,
-                    args=red,
+                await record(
                     output="[CANCELLED]",
-                    exit_code=None,
                     tier=int(decision.tier),
-                    request_id=request_id,
-                    client_id=client_id,
                     action="cancelled",
-                )
-                self.metrics.inc_tool_call(
-                    duration=time.monotonic() - started,
-                    tool=tool,
-                    tier=int(decision.tier),
-                    mode=mode,
                     outcome="cancelled",
                 )
                 raise
@@ -1185,7 +1121,8 @@ class Relay:
             finally:
                 seccomp.clear_active(token)
         finally:
-            # The slot covers the work only; auditing and truncation run outside it.
+            # Keep the slot through preflight and work. A normal completion
+            # is truncated and audited after the slot is released.
             if lane is not None:
                 lane.release()
 
@@ -1211,25 +1148,15 @@ class Relay:
         trim = truncate_keep_tail if keep_tail else truncate
         body = trim(body, self.clamp_output(max_output))
         final = f"[exit {exit_code}]\n{body}" if exit_code is not None else body
-        self.audit.record(
-            tool=tool,
-            args=red,
-            output=final,
-            exit_code=exit_code,
-            tier=int(decision.tier),
-            request_id=request_id,
-            client_id=client_id,
-            action=confirm_action,
-            content=binding.audit_view() if confirm_action else None,
-        )
         # A timeout or a contained failure counts as an error, matching the isError
         # flag (ADR 0016, ADR 0021); a non-zero exit is the command's result: ok.
         outcome = "error" if failed_call else "ok"
-        self.metrics.inc_tool_call(
-            duration=time.monotonic() - started,
-            tool=tool,
+        await record(
+            output=final,
+            exit_code=exit_code,
             tier=int(decision.tier),
-            mode=mode,
+            action=confirm_action,
+            content=binding.audit_view() if confirm_action else None,
             outcome=outcome,
         )
         if self.settings.unsafe_notices:
@@ -2380,6 +2307,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                     # (ADR 0019); False with the chain on means they are not.
                     "chain_lock": app.audit.chain_lock,
                     "intent": cfg.audit_intent,
+                    "offload": app.audit.offload,
                 },
                 "confirm": {
                     "tier3": cfg.confirm_tier3,

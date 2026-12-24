@@ -202,10 +202,13 @@ async def test_refusals_never_wait_for_a_slot(settings: Settings) -> None:
     await busy
 
 
+@pytest.mark.parametrize("offload", [False, True])
 async def test_cancel_while_queued_is_audited_as_never_started(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, offload: bool
 ) -> None:
-    cfg = settings.model_copy(update={"max_concurrent_calls": 1, "audit_intent": True})
+    cfg = settings.model_copy(
+        update={"max_concurrent_calls": 1, "audit_intent": True, "audit_offload": offload}
+    )
     mcp = build_server(cfg)
     lane = mcp.relay.lane  # type: ignore[attr-defined]
     marker = tmp_path / "must-not-exist"

@@ -509,7 +509,7 @@ Vector, Fluent Bit, and `journalctl` → `systemd-journal-remote`.
 
 ### 6a-i. Cancelled calls and the write-ahead record
 
-A call whose caller goes away mid-flight (client disconnect, MCP cancellation,
+A call cancelled during execution (client disconnect, MCP cancellation or
 transport timeout) is audited with `action=cancelled` (output hash of the fixed
 marker `[CANCELLED]`, `exit_code` null) and counted on `/metrics` as
 `outcome="cancelled"`. The local command's process group is terminated and the relay requests remote
@@ -524,8 +524,27 @@ the relay itself mid-command leaves no record of a command that may have run. Se
 `RELAY_SHELL_AUDIT_INTENT=true` to also append an `action=intent` record (same
 `args`, `exit_code` null) *before* the work starts; the completion record
 follows. Default off keeps one record per call and every record byte-identical.
-`server_info.audit.intent` reports the live state. A log consumer that counts
-records per call must treat an `intent` record as the call's start, not a call.
+`server_info.audit.intent` reports the live state. Count the terminal record
+once per call. An intent alone cannot tell you whether the command started.
+When confirmation binds files, the relay checks them again after the intent
+append. A change produces `confirm_stale` and requires fresh confirmation.
+
+**Slow audit writes.** Set `RELAY_SHELL_AUDIT_OFFLOAD=true` to let the event
+loop handle unrelated work during a tool append. The default is `false`.
+Check `server_info.audit.offload` for the configured mode. At most one tool
+append per logger is submitted to the executor. Other tool callers wait in
+arrival order and retain their own requests and results. This does not limit
+incoming traffic. Keep the execution and transport limits appropriate for
+the host. A stuck disk or lock can still delay replies and shutdown.
+
+The relay waits for each append attempt, including on cancellation. A caller
+cancelled during intent never starts work and gets a `cancelled` record.
+If work already finished, the terminal record keeps its actual outcome even
+when the client misses the response. A consumed confirmation stays spent.
+Reconcile effects before retrying. If the executor is unavailable, the relay
+marks the audit sink degraded and attempts the append synchronously. Check
+the worker pool and storage, then verify the log. To return to synchronous
+writes, unset the option or set it to `false` on the next planned restart.
 
 ### 6a-ii. Input typed into sessions
 
@@ -972,6 +991,7 @@ annotated template. Every setting, with its default:
 | `AUDIT_SESSION_INPUT` | `redacted` | `redacted`, `hash` | §6a-ii |
 | `AUDIT_CHAIN` | `false` | bool (needs `jsonl`) | §6a |
 | `AUDIT_INTENT` | `false` | bool | §6a-i |
+| `AUDIT_OFFLOAD` | `false` | bool | §6a-i |
 | `SECCOMP_NOTIFY` | `false` | bool | §6b |
 | `SECCOMP_NOTIFY_CAP` | `256` | 1..65536 | §6b |
 | `SSH_CONFIG` | `~/.ssh/config` | path | below |

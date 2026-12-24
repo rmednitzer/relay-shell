@@ -375,10 +375,11 @@ async def test_ssh_hosts_wrapper(settings: Settings) -> None:
 # --- server_info gets a direct unit test (closes T-002) --------------
 
 
-async def test_server_info_reports_documented_fields(settings: Settings) -> None:
+@pytest.mark.parametrize("offload", [False, True])
+async def test_server_info_reports_documented_fields(settings: Settings, offload: bool) -> None:
     # T-002 from runbook section 5.3: a direct check that every documented field
     # is present catches silent removals.
-    mcp = build_server(settings)
+    mcp = build_server(settings.model_copy(update={"audit_offload": offload}))
     content = (await mcp.call_tool("server_info", {})).content
     info = json.loads(_text(content))
     # Top-level fields per docs/tools.md.
@@ -390,6 +391,7 @@ async def test_server_info_reports_documented_fields(settings: Settings) -> None
     assert "format" in info["audit"]
     assert "chain" in info["audit"]
     assert "chain_lock" in info["audit"]
+    assert info["audit"]["offload"] is offload
     for limit in (
         "default_timeout",
         "max_timeout",

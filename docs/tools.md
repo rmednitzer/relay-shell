@@ -190,8 +190,10 @@ confirmed Tier-3 call (`operation_confirm`) that is refused or cancelled this wa
 its token: the refusal ends `its Tier-3 confirmation was used; re-issue it later and confirm
 again` instead of `retry later`, and either record adds `confirm_consumed: true` and the
 call's file binding (`content`). Every other tool (session I/O and `session_kill`, listings,
-`server_info`, `audit_tail`, `operation_confirm`, spawns and forwards) never waits, so the
-server can always be inspected and work stopped. `server_info.execution` and the
+`server_info`, `audit_tail`, `operation_confirm`, spawns and forwards) bypasses
+the execution queue. Each reply still waits for its audit append attempt,
+including with [offloading enabled](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
+`server_info.execution` and the
 `relay_shell_execution_*` metrics show occupancy.
 
 Tests: `tests/test_execution_lane.py`.
@@ -393,7 +395,8 @@ Version, transport, policy mode, `warnings` (the permissive settings in effect, 
 `refused_total`, `queue_wait_max_s`; ADR 0017), `audit` (path,
 `session_input` mode, `degraded` flag, format, `chain` (the tamper-evident hash chain state,
 ADR 0007), `chain_lock` (whether chained writers in other relay processes are serialized
-through `.<log name>.lock`, ADR 0019), `intent` (write-ahead records)), `confirm` (the Tier-3
+through `.<log name>.lock`, ADR 0019), `intent` (write-ahead records) and
+`offload` (tool audit writes in a worker)), `confirm` (the Tier-3
 confirmation broker: `tier3` enabled, `ttl`, live `pending` token count, `approval` mode
 (`client` or `signature`; empty when the broker is off) and the allowed `signers` (principal
 and key fingerprint); ADR 0009,

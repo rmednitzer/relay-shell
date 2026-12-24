@@ -12,13 +12,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
+import threading
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
+from relay_shell.audit import verify_chain
 from relay_shell.config import Settings
 from relay_shell.inventory import Inventory
 from relay_shell.server import Relay
@@ -44,9 +49,9 @@ def _wait_for_text(path: Path, timeout: float = 5.0) -> str:
     raise AssertionError(f"{path} was never written")
 
 
-async def _run(relay: Relay, work: Any, *, text: str = "echo hi") -> str:
+async def _run(relay: Relay, work: Any, *, text: str = "echo hi", tool: str = "shell_exec") -> str:
     return await relay.run(
-        tool="shell_exec",
+        tool=tool,
         ctx=None,
         audit_args={"command": text},
         policy_text=text,
@@ -55,8 +60,9 @@ async def _run(relay: Relay, work: Any, *, text: str = "echo hi") -> str:
     )
 
 
-async def test_cancelled_call_is_audited_and_reraised(settings: Settings) -> None:
-    relay = Relay(settings)
+@pytest.mark.parametrize("offload", [False, True])
+async def test_cancelled_call_is_audited_and_reraised(settings: Settings, offload: bool) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": offload}))
     started = asyncio.Event()
 
     async def work() -> tuple[str, int | None]:
@@ -153,8 +159,11 @@ async def test_cancel_terminates_the_remote_command(
     assert conn.proc.terminated
 
 
-async def test_intent_record_is_written_before_the_work_runs(settings: Settings) -> None:
-    relay = Relay(settings.model_copy(update={"audit_intent": True}))
+@pytest.mark.parametrize("offload", [False, True])
+async def test_intent_record_is_written_before_the_work_runs(
+    settings: Settings, offload: bool
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_intent": True, "audit_offload": offload}))
     seen_during_work: list[dict[str, Any]] = []
 
     async def work() -> tuple[str, int | None]:
@@ -214,3 +223,195 @@ async def test_cancel_before_start_does_not_break_the_runner(settings: Settings)
     with contextlib.suppress(asyncio.CancelledError):
         await task
     assert (await _run(relay, quick)).startswith("[exit 0]")
+
+
+async def _success() -> tuple[str, int]:
+    return "synthetic output", 0
+
+
+def _hold_appends(
+    relay: Relay, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Event, threading.Event]:
+    """Only block a worker. An accidental inline append fails without hanging pytest."""
+    ready, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    caller = threading.get_ident()
+    emit = relay.audit._emit
+
+    def held(entry: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(ready.set)
+        if threading.get_ident() != caller and not release.wait(5):
+            raise AssertionError("append was never released")
+        emit(entry)
+
+    monkeypatch.setattr(relay.audit, "_emit", held)
+    return ready, release
+
+
+async def test_offload_is_opt_in(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert not settings.audit_offload
+    relay = Relay(settings)
+    calls = []
+    monkeypatch.setattr(relay.audit, "_emit", lambda entry: calls.append(threading.get_ident()))
+    await _run(relay, _success)
+    assert calls == [threading.get_ident()]
+    monkeypatch.setenv("RELAY_SHELL_AUDIT_OFFLOAD", "true")
+    assert Settings().audit_offload
+
+
+async def test_offload_waits_in_order_through_cancellation(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": True, "audit_chain": True}))
+    ready, release = _hold_appends(relay, monkeypatch)
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    submissions = []
+
+    def track(executor: Any, fn: Any, *args: Any) -> Any:
+        submissions.append(args)
+        return submit(executor, fn, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", track)
+    # Use inline classification so only the audit writer submits executor work.
+    calls = [
+        asyncio.create_task(_run(relay, _success, text=f"echo {i}", tool="ssh_exec"))
+        for i in range(8)
+    ]
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        for task in calls[:2]:  # writer and next waiter
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        await asyncio.sleep(0)
+        assert len(submissions) == 1
+        assert all(not t.done() for t in calls)
+        assert _records(settings) == []
+    finally:
+        release.set()
+    results = await asyncio.wait_for(asyncio.gather(*calls, return_exceptions=True), 5)
+    assert all(isinstance(r, asyncio.CancelledError) for r in results[:2])
+    assert results[2:] == ["[exit 0]\nsynthetic output"] * 6
+    records = _records(settings)
+    assert [r["args"]["command"] for r in records] == [f"echo {i}" for i in range(8)]
+    assert all(r["exit_code"] == 0 and "action" not in r for r in records)
+    assert verify_chain(settings.audit_path).ok
+    counters = relay.metrics.snapshot_counters()["relay_shell_tool_calls_total"]
+    assert sum(counters.values()) == 8
+
+
+@pytest.mark.parametrize("scope_cancel", [False, True])
+async def test_cancel_during_offloaded_intent_never_starts_work(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, scope_cancel: bool
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": True, "audit_intent": True}))
+    ready, release = _hold_appends(relay, monkeypatch)
+    ran = False
+
+    async def work() -> tuple[str, int]:
+        nonlocal ran
+        ran = True
+        return "unexpected", 0
+
+    scope = anyio.CancelScope()
+
+    async def call() -> None:
+        with scope:
+            await _run(relay, work)
+            pytest.fail("cancellation was lost")
+
+    task = asyncio.create_task(call())
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        if scope_cancel:
+            scope.cancel()
+        else:
+            task.cancel()
+        await asyncio.sleep(0)
+        assert not ran and not task.done()
+    finally:
+        release.set()
+    if scope_cancel:
+        await asyncio.wait_for(task, 5)
+        assert scope.cancelled_caught
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert not ran and relay.lane.in_flight == 0
+    assert [r["action"] for r in _records(settings)] == ["intent", "cancelled"]
+
+
+async def test_offloaded_denial_keeps_output_and_request_context_out_of_worker(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": True, "policy_deny": "forbidden"}))
+    marker = ContextVar("marker", default="")
+    marker.set("request context")
+    captured = []
+    emit = relay.audit._emit
+
+    def inspect(entry: dict[str, Any]) -> None:
+        captured.append((marker.get(), entry.copy()))
+        emit(entry)
+
+    monkeypatch.setattr(relay.audit, "_emit", inspect)
+    body = await _run(relay, _success, text="forbidden")
+    assert body.startswith("[DENIED")
+    ((context, entry),) = captured
+    assert not context and entry["denied"] and entry["output_sha256"] == sha256_hex(body)
+    assert body not in json.dumps(entry)
+    assert _records(settings) == [entry]
+
+
+@pytest.mark.parametrize("failure", ["submit", "worker", "shutdown", "cancel_pending"])
+async def test_offload_unavailable_executor_and_late_worker_append_once(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": True, "audit_chain": True}))
+    queued = []
+
+    def unavailable(executor: Any, fn: Any, *args: Any) -> asyncio.Future[None]:
+        queued.append((fn, args))
+        if failure == "submit":
+            raise RuntimeError("thread unavailable")
+        result = asyncio.get_running_loop().create_future()
+        if failure == "worker":
+            result.set_exception(RuntimeError("worker unavailable"))
+        elif failure == "cancel_pending":
+            asyncio.get_running_loop().call_soon(result.cancel)
+        else:
+            result.cancel()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "run_in_executor", unavailable)
+        assert await _run(relay, _success, tool="ssh_exec") == "[exit 0]\nsynthetic output"
+    assert relay.audit.degraded
+    assert len(_records(settings)) == 1
+    ((fn, args),) = queued
+    await asyncio.to_thread(fn, *args)
+    await _run(relay, _success)
+    assert [r["seq"] for r in _records(settings)] == [0, 1]
+    assert verify_chain(settings.audit_path).ok
+
+
+async def test_offloaded_write_failure_stays_visible(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay = Relay(settings.model_copy(update={"audit_offload": True, "audit_chain": True}))
+    await _run(relay, _success)
+    sink = relay.audit._file_sink
+    assert sink is not None and sink.stream is not None
+
+    def fail(_line: str) -> None:
+        raise OSError("no space left")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(logging, "raiseExceptions", False)
+        patch.setattr(sink.stream, "write", fail)
+        assert await _run(relay, _success) == "[exit 0]\nsynthetic output"
+        assert relay.audit.degraded
+    await _run(relay, _success)
+    assert [r["seq"] for r in _records(settings)] == [0, 2]
+    assert not verify_chain(settings.audit_path).ok
