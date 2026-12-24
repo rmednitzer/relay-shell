@@ -820,7 +820,8 @@ trusted from `main`). It has six gated jobs, in this order:
      GitHub's "Verified" badge plays no part). A lightweight, unsigned, GPG-signed or
      retired-key tag fails here, before anything is built
      ([`release-trust.md`](release-trust.md)).
-  2. **build** - on Python 3.14, install the tagged
+  2. **build** - on Python 3.14, install pip from the workflow revision's
+     `requirements-bootstrap.txt`, then install the tagged
      `requirements/development-py3.14.txt` with hashes and binary-only dependencies,
      constrained by the independently fetched workflow-revision
      `requirements-build.txt`; install the checkout with `--no-deps --no-build-isolation`.
@@ -833,7 +834,8 @@ trusted from `main`). It has six gated jobs, in this order:
      never share a job with package installs.
   4. **sbom** - after verify *and* build passed, calls `sbom.yml` as a reusable
      workflow: a read-only job generates the runtime CycloneDX SBOM and a job that
-     installs nothing attests it (see below).
+     installs nothing attests it (see below). The runtime, wheel builder and
+     generator environments each use the same bootstrap lock as **build**.
   5. **publish** - runs in the `pypi` GitHub environment; uses OIDC
      (`pypa/gh-action-pypi-publish`) to upload to PyPI. No long-lived
      token. The environment has a required reviewer, so a human approves
@@ -1278,6 +1280,8 @@ immediately after checkout. `scripts/rehearse_release.py` archives the
 committed source into a disposable directory and executes the named release
 install/build/distribution-check and SBOM preparation/generation shell steps
 verbatim. It uses Python 3.14 and the same workflow-revision tooling locks.
+The receipt's `bootstrap_pip` records the pip version checked in the build
+and SBOM environments against the generated inventory.
 The release workflow keeps Hypothesis storage under the runner temporary directory
 so its pre-build test run cannot add generated caches to the source distribution.
 The normal two-profile Ubuntu/Python CI matrix runs the full test suite; the rehearsal does
@@ -1301,6 +1305,19 @@ recovery only: no service account, systemd activation, configuration, audit stat
 live requests, cross-host restore or atomic installer rollback is qualified.
 An operator must still preserve and restore deployment-specific state before
 activation; failed installation must not be treated as permission to restart.
+
+**Bootstrap drift (A14-D7).** Runner images can seed different pip versions.
+An SBOM that silently omits pip or reflects the runner's seed can mislead
+operators assessing the installed runtime. Both workflows fetch the bootstrap
+lock by workflow commit, including when a historical checkout lacks it. Each
+environment reinstalls the hashed wheel before other package installs. The
+SBOM job requires one matching pip component and equal JSON and XML inventories
+before upload. On a mismatch, stop before attestation, check the selected
+workflow revision and rerun preparation with the corrected inputs. Never edit
+the inventory to fit a pin. A historical backfill describes the environment
+rebuilt today. It cannot establish what an earlier installation used.
+`tests/test_release_workflows.py` checks the install order and
+`tests/test_release_admission.py` checks refusal of inconsistent evidence.
 
 Release tag admission is exercised independently using ephemeral SSH keys and
 local Git remotes. Tests execute the workflow's actual resolver and verifier:

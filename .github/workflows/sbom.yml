@@ -5,7 +5,7 @@ name: sbom
 # (A14-D7):
 #
 #   sbom     - read-only token. Verifies the signed tag, builds a clean venv with
-#              only the runtime dependencies (complete hashed profile for current
+#              pinned pip and the runtime dependencies (complete hashed profile for current
 #              tags, legacy direct constraints for historical tags), runs hash-locked
 #              cyclonedx-bom from a separate venv against it, and uploads the files as an artifact.
 #   attest   - OIDC + attestations. Installs nothing: downloads the artifact and
@@ -110,9 +110,9 @@ jobs:
           test -s "$signers"
           git -c "gpg.ssh.allowedSignersFile=$signers" tag -v "$RELEASE_TAG"
 
-      - name: Fetch the hash-locked SBOM tool from the workflow revision
+      - name: Fetch the bootstrap, build and SBOM locks from the workflow revision
         # Backfilling an SBOM for an older tag checks out that old commit, which
-        # predates requirements-sbom.txt; take the lock from the commit this
+        # may predate the tooling locks. Take them from the commit this
         # workflow runs at (the tag's commit on a push, `main` on a dispatch).
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,22 +121,27 @@ jobs:
         run: |
           set -euo pipefail
           gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPO}/contents/requirements-bootstrap.txt?ref=${WORKFLOW_SHA}" \
+            > "$RUNNER_TEMP/requirements-bootstrap.txt"
+          gh api -H "Accept: application/vnd.github.raw" \
             "repos/${REPO}/contents/requirements-sbom.txt?ref=${WORKFLOW_SHA}" \
             > "$RUNNER_TEMP/requirements-sbom.txt"
           gh api -H "Accept: application/vnd.github.raw" \
             "repos/${REPO}/contents/requirements-build.txt?ref=${WORKFLOW_SHA}" \
             > "$RUNNER_TEMP/requirements-build.txt"
+          test -s "$RUNNER_TEMP/requirements-bootstrap.txt"
           test -s "$RUNNER_TEMP/requirements-sbom.txt"
           test -s "$RUNNER_TEMP/requirements-build.txt"
 
       - name: Install runtime dependencies and the hash-locked SBOM tool
         run: |
-          # Runtime environment: the package plus its dependencies only. The
-          # direct pins in requirements.txt are constraints (not requirements), so
-          # the dev/CI tools listed there are NOT installed and do not reach the SBOM.
+          # CycloneDX includes pip. Replace the runner's seed in every venv,
+          # including the runtime on historical tags, before other installs.
           python -m venv .sbom-venv
+          .sbom-venv/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
           if [ -r requirements/runtime-py3.14.txt ]; then
             python -m venv .sbom-builder
+            .sbom-builder/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
             .sbom-builder/bin/python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
             .sbom-builder/bin/python -m build --wheel --no-isolation --outdir .sbom-dist
             .sbom-venv/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements/runtime-py3.14.txt
@@ -149,6 +154,7 @@ jobs:
           # The SBOM tool lives in its own venv, from the hash-locked file, so it
           # is not itself listed as a component of the environment it describes.
           python -m venv .sbom-tool
+          .sbom-tool/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
           .sbom-tool/bin/python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-sbom.txt"
 
       - name: Generate CycloneDX SBOM
@@ -178,13 +184,13 @@ jobs:
             .sbom-venv/bin/python
           # Keep this check with the workflow. A signed historical tag can
           # predate both the runtime lock and today's repository helpers.
-          .sbom-tool/bin/python -I - "$OUT_JSON" "$OUT_XML" "$TAG_NAME" <<'PY'
+          .sbom-tool/bin/python -I - "$OUT_JSON" "$OUT_XML" "$TAG_NAME" "$RUNNER_TEMP/requirements-bootstrap.txt" <<'PY'
           import hashlib, json, re, sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
           from packaging.version import Version
 
-          json_path, xml_path, tag = sys.argv[1:]
+          json_path, xml_path, tag, bootstrap = sys.argv[1:]
           data = json.loads(Path(json_path).read_bytes())
           xml = ET.parse(xml_path).getroot()
           namespace = "http://cyclonedx.org/schema/bom/1.5"
@@ -207,6 +213,9 @@ jobs:
               (c.findtext("{*}name"), c.findtext("{*}version")) for c in xml_components
           ):
               raise SystemExit("SBOM_COMPONENTS_REFUSED")
+          pins = re.findall(r"(?m)^pip==([^\s;\\]+)", Path(bootstrap).read_text())
+          if len(pins) != 1 or [v for name, v in inventory if name.lower() == "pip"] != pins:
+              raise SystemExit("SBOM_BOOTSTRAP_REFUSED")
           projects = [c for c in components if c["name"] in ("relay-shell", "relay_shell")]
           if len(projects) != 1:
               raise SystemExit("SBOM_RELEASE_IDENTITY_REFUSED")
