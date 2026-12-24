@@ -434,7 +434,7 @@ Use this pattern for an automated HTTP client that already has a
 An operator-managed gateway checks the calling workload with mutual TLS.
 The relay still checks the client's OAuth access token. The shipped Caddy
 template and relay have no SPIFFE switch. Native support is deferred
-([SPIFFE-1](runbook.md#73-operations-observability)). Stdio, SSH host
+([SPIFFE-1](runbook.md#spiffe-1)). Stdio, SSH host
 verification, command policy and full host administration stay unchanged.
 
 **Prepare a dedicated endpoint.** Use a disposable instance for the first

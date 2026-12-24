@@ -1054,7 +1054,7 @@ Closed:
 
 Open:
 
-- **SPIFFE-1 (P3)** — Qualify [SPIFFE interoperability at an opt-in gateway](deployment.md#4b-opt-in-spiffe-gateway)
+- <a id="spiffe-1"></a>**SPIFFE-1 (P3)** — Qualify [SPIFFE interoperability at an opt-in gateway](deployment.md#4b-opt-in-spiffe-gateway)
   with a real workload issuer and proxy in a disposable environment. Record
   their versions, exact identity checks, rotation, outage and rollback results.
   Verify that no alternate route bypasses the gateway and that OAuth client
