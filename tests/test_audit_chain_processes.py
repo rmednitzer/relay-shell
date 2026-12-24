@@ -230,11 +230,11 @@ def test_chain_resyncs_again_after_a_successful_append(
 # --- the lock descriptor is released (review follow-up) ---------------------
 
 
-def _lock_fds(lock: Path) -> int:
+def _fds_for(path: Path) -> int:
     count = 0
     for fd in os.listdir("/proc/self/fd"):
         try:
-            if os.readlink(f"/proc/self/fd/{fd}") == str(lock):
+            if os.readlink(f"/proc/self/fd/{fd}") == str(path):
                 count += 1
         except OSError:
             continue
@@ -245,12 +245,14 @@ def _lock_fds(lock: Path) -> int:
 def test_discarded_loggers_release_the_lock_descriptor(tmp_path: Path) -> None:
     log = tmp_path / "audit.jsonl"
     lock = tmp_path / ".audit.jsonl.lock"
+    live = AuditLogger(str(log), chain=True)
     for _ in range(25):
         AuditLogger(str(log), chain=True)
     gc.collect()
-    # The newest logger is still live (the shared audit handler refers to it); the 24
-    # it replaced released their descriptors.
-    assert _lock_fds(lock) == 1
+    assert _fds_for(lock) == _fds_for(log) == 1
+    del live
+    gc.collect()
+    assert _fds_for(lock) == _fds_for(log) == 0
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
@@ -258,10 +260,10 @@ def test_close_releases_the_lock_descriptor(tmp_path: Path) -> None:
     log = tmp_path / "audit.jsonl"
     lock = tmp_path / ".audit.jsonl.lock"
     logger = AuditLogger(str(log), chain=True)
-    assert logger.chain_lock and _lock_fds(lock) == 1
+    assert logger.chain_lock and _fds_for(lock) == 1
     logger.close()
     logger.close()  # idempotent
-    assert not logger.chain_lock and _lock_fds(lock) == 0
+    assert not logger.chain_lock and _fds_for(lock) == 0
     # Still writes, as a single process without the lock does.
     logger.record(tool="t", args={}, output="", exit_code=0, tier=0)
     assert verify_chain(str(log)).ok

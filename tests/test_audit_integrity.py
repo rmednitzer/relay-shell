@@ -340,7 +340,8 @@ def test_a_torn_append_in_a_running_logger_stays_one_invalid_line(
     path = tmp_path / "audit.jsonl"
     log = AuditLogger(str(path), chain=True)
     _record(log, "id")
-    sink = log._log.handlers[0]
+    sink = log._file_sink
+    assert sink is not None and sink.stream is not None
     real_write = sink.stream.write
     monkeypatch.setattr(logging, "raiseExceptions", False)
 

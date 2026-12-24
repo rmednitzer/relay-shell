@@ -580,7 +580,7 @@ def verify_chain(path: str) -> ChainResult:
 
 
 class _AuditFileHandler(WatchedFileHandler):
-    owner: Any = None
+    owner: weakref.ReferenceType[AuditLogger] | None = None
     _initial_open = True
 
     def _open(self) -> TextIOWrapper[Any]:
@@ -628,9 +628,10 @@ class _AuditFileHandler(WatchedFileHandler):
             self.release()
 
     def handleError(self, record: logging.LogRecord) -> None:
-        if self.owner is not None:
-            self.owner.note_write_failure()
-            self.owner.mark_degraded("audit write failed at runtime")
+        owner = self.owner() if self.owner is not None else None
+        if owner is not None:
+            owner.note_write_failure()
+            owner.mark_degraded("audit write failed at runtime")
         super().handleError(record)
 
 
@@ -680,35 +681,29 @@ class AuditLogger:
         self._degrade_lock = threading.Lock()
         self._seq = 0
         self._prev = _CHAIN_GENESIS
-        self._log = logging.getLogger("relay_shell.audit")
-        self._log.setLevel(logging.INFO)
-        self._log.propagate = False
-        for handler in list(self._log.handlers):
-            # Close before removing: re-initializing on the process-global
-            # logger (--check-config, tests) otherwise leaks one fd per
-            # construction until GC.
-            with contextlib.suppress(Exception):
-                handler.close()
-            self._log.removeHandler(handler)
 
+        # A named logger would share handlers with every other instance.
+        # Keep routing and failure feedback local to this writer (ADR 0019).
         sink: logging.Handler
         try:
             target = Path(path).expanduser()
             target.parent.mkdir(parents=True, exist_ok=True)
             sink = _AuditFileHandler(str(target), encoding="utf-8", errors="backslashreplace")
-            sink.owner = self
+            # The finalizer retains the handler, so its owner link must be weak.
+            sink.owner = weakref.ref(self)
+            weakref.finalize(self, sink.close)
             self._file_sink = sink
         except (OSError, ValueError, RuntimeError) as exc:  # invalid/unwritable path -> degrade
             self.degraded = True
             self.degraded_reason = str(exc)
             sink = logging.StreamHandler(sys.stderr)
         sink.setFormatter(logging.Formatter("%(message)s"))
-        self._log.addHandler(sink)
+        self._handlers: list[logging.Handler] = [sink]
 
         if also_stderr and not self.degraded:
             echo = logging.StreamHandler(sys.stderr)
             echo.setFormatter(logging.Formatter("AUDIT %(message)s"))
-            self._log.addHandler(echo)
+            self._handlers.append(echo)
 
         if self.chain and not self.degraded:
             self._open_chain_lock()
@@ -1028,6 +1023,13 @@ class AuditLogger:
             entry["request_id"] = request_id
         self._emit(entry)
 
+    def _write(self, message: str) -> None:
+        record = logging.LogRecord(
+            "relay_shell.audit", logging.INFO, __file__, 0, message, (), None
+        )
+        for handler in self._handlers:
+            handler.handle(record)
+
     def _emit(self, entry: dict[str, Any]) -> None:
         """Format + append one record, advancing the hash chain under lock.
 
@@ -1062,13 +1064,13 @@ class AuditLogger:
                     entry["chain"] = chain
                     # The handler sets the flag again if this write fails.
                     self._append_failed = False
-                    self._log.info(formatter(entry))
+                    self._write(formatter(entry))
                     self._seq += 1
                     self._prev = chain
                     self._ends_clean = not self._append_failed
                     self._seen = self._stat_active()
             else:
-                self._log.info(formatter(entry))
+                self._write(formatter(entry))
 
     def tail(self, lines: int) -> str:
         """Return the last ``lines`` audit records as on-disk text lines.
