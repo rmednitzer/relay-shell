@@ -1093,6 +1093,14 @@ identify their internal dependencies. Follow [zensical/ui#359](https://github.co
 for source and build records. Verify both inputs against the shipped files
 before treating their dependency inventory as complete.
 
+The site check compares the generated JavaScript files with the SHA-256
+digests in the installed UI wheel's `RECORD`. It checks the bundle and
+worker URLs on every page, including the project prefix on the 404 page.
+It also checks the [search index format](https://github.com/zensical/ui/blob/v0.0.46/src/assets/javascripts/components/search/schema/index.ts),
+requires an entry for each guide and resolves section results to a single
+rendered ID. These checks detect missing or changed output. They cannot
+establish what went into the prebuilt Disco components.
+
 Run the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
 with a fresh lock and an offline wheel cache. Compare rendered paths,
 navigation and heading IDs with the published site. Keep standard page
@@ -1184,8 +1192,8 @@ cite them.
   [repository partial](https://github.com/rmednitzer/relay-shell/blob/main/docs/.overrides/partials/source.html)
   keeps the link without fetching GitHub statistics on page load.
   Strict mode can miss broken navigation entries and download links.
-  `scripts/check_docs_site.py` checks the generated HTML against the site
-  files before `docs.yml` can upload to Pages. Repeat the
+  `scripts/check_docs_site.py` checks the generated HTML, JavaScript and
+  [search index](#74-docs-and-contribution) before `docs.yml` can upload to Pages. Repeat the
   [browser checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
   after theme changes because scripts can initiate requests even when every
   asset in the HTML is local.
