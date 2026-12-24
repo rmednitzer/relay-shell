@@ -9,7 +9,7 @@ pydantic==2.14.4
 pydantic-settings==2.16.4
 asyncssh==2.25.0
 uvicorn==0.58.0
-starlette==1.11.1
+starlette==1.11.2
 anyio==4.16.0
 httpx==0.29.0
 PyJWT==2.15.1

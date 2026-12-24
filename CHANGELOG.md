@@ -58,7 +58,7 @@ All notable changes to this project are documented here. The format follows
     ([tools](docs/tools.md)).
 - Development requires `cryptography>=51.0.1,<52` (was `>=50.0.0,<51`).
 - Refreshed tested pins: `mcp` 2.3.0 to 2.4.0, `asyncssh` 2.24.2 to 2.25.0, `starlette`
-  1.10.0 to 1.11.1, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
+  1.10.0 to 1.11.2, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
   0.17.6 to 0.17.8 and `mypy` 2.4.1 to 2.5.0, with every hashed lock regenerated.
 - Zensical now builds the documentation from the existing Markdown and
   `mkdocs.yml`. This removes `ghp-import` and `mergedeep` from the build.
@@ -84,6 +84,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- The package now requires Starlette `>=1.11.2,<2` (SEC-3). Both tested
+  profiles pin 1.11.2. The new minimum extends the previous pin’s
+  [multipart parsing](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6)
+  and [route matching](https://github.com/Kludex/starlette/security/advisories/GHSA-r9ph-x68w-rx5r)
+  fixes to installs without a lockfile. Version 1.11.2 also fixes
+  [compound route matching](https://github.com/Kludex/starlette/security/advisories/GHSA-c375-xmjr-3hg8)
+  and [static file handling on Windows](https://github.com/Kludex/starlette/security/advisories/GHSA-x93w-7jmp-whwp).
+  The relay uses fixed HTTP paths and does not mount `StaticFiles`.
 - Release, SBOM and release rehearsal jobs now deny GitHub Actions cache
   reads and writes. The package and cross-version rehearsals check the
   runner's effective cache mode immediately after checkout.
