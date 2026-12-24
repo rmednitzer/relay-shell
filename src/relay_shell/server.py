@@ -1336,7 +1336,7 @@ class Relay:
         """Build a per-call seccomp-notify monitor, or ``None`` if disabled.
 
         ``None`` whenever the channel is off (the default) or the host lacks
-        the prerequisites (Linux/x86_64/kernel 5.5+/CAP_SYS_ADMIN), so the
+        a prerequisite checked by ``seccomp.platform_support()``, so the
         spawn path stays byte-identical. When active, every observed syscall
         is routed to the audit log (an additive ``syscall_notify`` line tied
         to this ``request_id``) and the bounded ``/metrics`` counters. For a

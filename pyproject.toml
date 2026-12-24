@@ -132,7 +132,7 @@ testpaths = ["tests"]
 addopts = "-q -m \"not fuzz\""
 markers = [
   "fuzz: hypothesis-driven property-based fuzz tests for redact/classify; nightly only",
-  "seccomp: seccomp-notify end-to-end tests; require Linux/x86_64/kernel>=5.5/CAP_SYS_ADMIN (auto-skip otherwise)",
+  "seccomp: end-to-end notifications on Linux >= 5.5 with CAP_SYS_ADMIN and a supported native ABI (auto-skip otherwise)",
 ]
 filterwarnings = ["ignore::DeprecationWarning"]
 

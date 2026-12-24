@@ -2,6 +2,7 @@
 
 - Status: Accepted (Proposed 2026-05-24)
 - Date: 2026-06-02
+- Note (2026-12-24): see the B-025 update below for AArch64, kernel requirements and listener loss.
 - Amended by ADR 0014 (2026-10-20): an isolated fresh-process launcher replaces the
   Python `preexec_fn` callback, monitor cleanup runs off the event loop, and filter
   version 3 adds `creat` and `openat2`.
@@ -293,3 +294,36 @@ post-fork callback with an isolated fresh interpreter, moves async stop/join off
 the event loop and adds creat/openat2 (filter version 3). Every openat2 is notified;
 flags behind user pointers are not decoded. Existing listener-loss and detached
 capacity limitations remain.
+
+**2026-12-24 · Native AArch64 (B-025, filter version 4).**
+The [kernel filter interface](https://docs.kernel.org/userspace-api/seccomp_filter.html)
+identifies an ABI and a syscall number together. The launcher and supervisor
+use the same native table. Check the architecture before interpreting the
+number. Both tables assume a 64-bit little-endian process. On AArch64,
+`creat()` and `open()` use `openat` through libc. The kernel has no separate
+native entries for them. The x86-64 filter program stays byte-identical.
+
+This extends [ADR 0014](0014-seccomp-launch-and-install-recovery.md#stpa-and-threat-analysis)
+SC-9 and UCA-12. In CS-B025 a numeric collision can make an operator
+attribute a write to the wrong call or miss it altogether. A wrong table
+can also notify a frequent unrelated syscall and consume listener capacity
+(L-1 and L-2). Reject unsupported ABIs before probing the kernel. A filter
+inherited by a foreign-ABI child allows those calls without reporting them.
+Check the name and number together when combining logs across architectures.
+
+The 5.5 floor applies to `CONTINUE`. The original decision also mentions
+`ADDFD`, which arrived in [Linux 5.9](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)
+and is unused here. The kernel waits for the listener's answer.
+
+The isolated launcher installs the filter before target execution.
+Missing notifications do not prove
+inactivity. If the last listener disappears, affected calls can fail with
+`ENOSYS`. Disabling the option affects future launches and cannot detach a
+filter from a running child. Preserve the supervisor until children finish.
+The monitor never reads a pointed-to buffer or makes an access decision.
+
+Verification pairs the portable BPF tests with a live arm64 Linux 6.12
+kernel on emulated hardware. Check both native execution and a foreign
+architecture in the interpreter, then exercise command, PTY, overflow,
+listener handoff and audit-chain behavior on the guest. Installer and
+release qualification remain separate.

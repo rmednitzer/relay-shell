@@ -552,8 +552,8 @@ Tests: `tests/test_prompts.py`.
 
 ## Syscall-notify audit events (ADR 0006)
 
-When `RELAY_SHELL_SECCOMP_NOTIFY=true` and the host supports it (Linux /
-`x86_64` / kernel ≥ 5.5 / `CAP_SYS_ADMIN`), a locally-spawned child is observed by a seccomp
+When `RELAY_SHELL_SECCOMP_NOTIFY=true` and the host supports it (Linux ≥ 5.5,
+native `x86_64` or `aarch64`, `CAP_SYS_ADMIN`), a locally-spawned child is observed by a seccomp
 user-notify supervisor that appends *additional* audit lines to the same
 JSONL stream. The child is a one-shot (`shell_exec` / `shell_script` / `ssh_keyscan`) or a
 local PTY session (`shell_spawn`, where the filter rides the session child for the session's
@@ -566,9 +566,16 @@ hash chain handle them like any other line:
 | `syscall_notify`          | `pid`, `syscall`, `nr`, `syscall_args` (six register values as signed int64), `syscall_args_hex` (the same six as exact unsigned hex)| one observed-and-continued syscall in the child (`execve`, a privilege/namespace/mount change, a write-`open`, a privilege-relevant `prctl`). No user buffer is dereferenced. |
 | `syscall_notify_overflow` | `pid`, `cap`                                                           | emitted once when the child crosses `RELAY_SHELL_SECCOMP_NOTIFY_CAP`; beyond it, emission stops but the child still runs to completion. |
 
-Both are tier 0 (passive observations, not tool calls), and the channel
-**never blocks** a syscall. Default off; when unsupported it cleanly no-ops
-and `server_info.seccomp.supported` is `false` with a `reason`.
+Both events are tier 0. Interpret `nr` using the host ABI. For example,
+`execve` is 59 on x86-64 and 221 on AArch64. Use `syscall` when aggregating
+across hosts. AArch64 has no native `open` or `creat` syscall. The filter
+observes write and create flags on `openat` and all calls to `openat2`,
+including read-only opens. Compatibility ABIs are outside this coverage.
+
+The supervisor only answers CONTINUE. The kernel waits for the answer
+and can return `ENOSYS` if every listener closes. The channel defaults
+to off. Unsupported hosts report `server_info.seccomp.supported` as
+`false` with a `reason`.
 
 Tests: `tests/test_seccomp.py`.
 
