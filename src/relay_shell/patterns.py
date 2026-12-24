@@ -272,7 +272,9 @@ __all__ = [
 #      run by an unlisted wrapper (`sg -c`, `script -qc`, `firejail`, `busybox`).
 # v20: AU-6r. Positional passwords, inline curl cookies and explicit password
 # input. Only the displayed arguments change. Command classification is unchanged.
-PATTERNS_VERSION = "20"
+# v21: Interpret curl option arguments before deciding whether a word sets a
+# cookie. Keep the destination visible and mask a later inline cookie.
+PATTERNS_VERSION = "21"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -542,15 +544,39 @@ POSITIONAL_COMMAND = re.compile(
     + r"(?P<cmd>htpasswd|wpa_passphrase|curl|echo|printf|chpasswd)(?=[ \t<])"
 )
 HTPASSWD_OPTION = re.compile(r"-[bcniBm25dspDv]*(?:[Cr]\d*)?")
-# A cookie file has no '=' in its argument. Only accept short option
-# clusters whose preceding flags take no value. In particular -B is not -b.
-_CURL_SHORT = r"-[fsSkLiIvq#]*"
-CURL_COOKIE_OPTION = re.compile(r"--cookie(?:=|$)|" + _CURL_SHORT + "b")
-# Common options which consume the next word. In `curl -o -b URL` the
-# literal -b is an output filename. Masking URL could hide the target.
+# curl 8.14.1, src/tool_getparam.c, aliases table. Only flags that take
+# no value may precede a value-taking flag in a short option cluster.
+_CURL_SHORT = r"-[#012346:BGIJLMNORSVZafgijklnpqsv]*"
+# --expand- changes how curl evaluates a value, not which word it consumes.
+_CURL_LONG = r"--(?:expand-)?"
+CURL_COOKIE_OPTION = re.compile(_CURL_LONG + r"cookie(?:=|$)|" + _CURL_SHORT + "b")
+# A value that looks like -b is still data. Consume it once or we can
+# mask a query URL and miss a later cookie. Keep the ARG_FILE and ARG_STRG
+# names together, excluding cookie, which the redactor handles separately.
+# This is a static table. Never run a caller-selected curl to discover flags.
 CURL_VALUE_OPTION = re.compile(
-    _CURL_SHORT + r"[AcDdFeHKoTuwXx]|--(?:user-agent|cookie-jar|dump-header|data|data-raw|"
-    r"data-binary|form|referer|header|config|output|upload-file|user|write-out|request|proxy|url)"
+    _CURL_SHORT
+    + r"[ACDEFHKPQTUXYcdehmortuwxyz]|"
+    + _CURL_LONG
+    + r"(?:abstract-unix-socket|alt-svc|aws-sigv4|cacert|capath|cert|cert-type|ciphers|config|"
+    r"connect-timeout|connect-to|continue-at|cookie-jar|create-file-mode|crlfile|curves|data|"
+    r"data-ascii|data-binary|data-raw|data-urlencode|delegation|dns-interface|dns-ipv4-addr|"
+    r"dns-ipv6-addr|dns-servers|doh-url|dump-header|ech|egd-file|engine|etag-compare|etag-save|"
+    r"expect100-timeout|form|form-string|ftp-account|ftp-alternative-to-user|ftp-method|"
+    r"ftp-port|ftp-ssl-ccc-mode|happy-eyeballs-timeout-ms|haproxy-clientip|header|help|"
+    r"hostpubmd5|hostpubsha256|hsts|interface|ip-tos|ipfs-gateway|json|keepalive-cnt|"
+    r"keepalive-time|key|key-type|krb|krb4|libcurl|limit-rate|local-port|login-options|"
+    r"mail-auth|mail-from|mail-rcpt|max-filesize|max-redirs|max-time|netrc-file|noproxy|"
+    r"oauth2-bearer|output|output-dir|parallel-max|pass|pinnedpubkey|preproxy|proto|"
+    r"proto-default|proto-redir|proxy|proxy-cacert|proxy-capath|proxy-cert|proxy-cert-type|"
+    r"proxy-ciphers|proxy-crlfile|proxy-header|proxy-key|proxy-key-type|proxy-pass|"
+    r"proxy-pinnedpubkey|proxy-service-name|proxy-tls13-ciphers|proxy-tlsauthtype|"
+    r"proxy-tlspassword|proxy-tlsuser|proxy-user|proxy1\.0|pubkey|quote|random-file|range|rate|"
+    r"referer|request|request-target|resolve|retry|retry-delay|retry-max-time|sasl-authzid|"
+    r"service-name|sigalgs|socks4|socks4a|socks5|socks5-gssapi-service|socks5-hostname|"
+    r"speed-limit|speed-time|ssl-sessions|stderr|telnet-option|tftp-blksize|time-cond|tls-max|"
+    r"tls13-ciphers|tlsauthtype|tlspassword|tlsuser|trace|trace-ascii|trace-config|unix-socket|"
+    r"upload-file|upload-flags|url|url-query|user|user-agent|variable|vlan-priority|write-out)"
 )
 # The pipe must feed sudo in stdin mode or chpasswd. Stop scanning sudo
 # options at its command, so `sudo cat -S` is never a password consumer.

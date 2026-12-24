@@ -69,6 +69,8 @@ All notable changes to this project are documented here. The format follows
 - Patterns version 20 masks common positional passwords and inline cookies
   in audit records and approval challenges (AU-6r). See the [limits](SECURITY.md).
   Classification, default open access and host privileges are unchanged.
+- Patterns version 21 keeps curl destinations visible when a value looks
+  like a cookie flag and still masks a following inline cookie.
 - Opt-in signature approval refuses a plan before issuing a token if any
   command, input or target exceeds the redaction scan window. A long masked
   value could previously conceal an unscanned tail. Token-only confirmation

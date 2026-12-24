@@ -389,9 +389,10 @@ def _cookie_spans(words: list[str], offsets: list[int]) -> Iterator[tuple[int, i
             i += 2
             continue
         cookie = patterns.CURL_COOKIE_OPTION.match(word)
-        if cookie and word != "--cookie=":
+        if cookie:
             skip = cookie.end()
-            if skip == len(word):
+            # An attached empty value leaves the next word untouched.
+            if skip == len(word) and not word.endswith("="):
                 i += 1
                 skip = 0
             if i < len(words) and "=" in words[i][skip:]:

@@ -240,6 +240,15 @@ and lead the operator to authorize the wrong action (L-2, H-4).
   the operation binding on the original arguments. Verify both displays with
   synthetic inputs in `tests/test_patterns.py`, `tests/test_redaction.py`
   and `tests/test_confirm_signature.py`.
+- **CS-9 / SC-4b, curl option values (2026-12-24).** A literal argument
+  can look like a cookie flag. Treating it as a new option can hide a
+  destination or leave a later cookie visible. The operation hash still
+  binds the inputs, but it cannot tell the approver where the request goes.
+  Consume each option's argument once, including in short flag groups.
+  Check that two destinations remain distinguishable in the signed plan
+  and audit record, both with and without a subsequent inline cookie.
+  The static option table cannot anticipate every curl version. Decline
+  the plan if the destination is unclear.
 - **CS-10 / SC-4a** A long value can shrink to a single marker. The final
   display can then fit the 4,096-character limit even though the redactor
   never saw the end of the command (H-4). Check scan completeness before

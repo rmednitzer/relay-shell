@@ -174,6 +174,13 @@ the audit cap and both signature limits. See the
 [redaction scope and response procedure](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md#what-redaction-covers).
 Do not paste audit records or approval lines into public reports.
 
+When refreshing curl coverage, compare the `aliases` table in
+[curl's option parser](https://github.com/curl/curl/blob/curl-8_14_1/src/tool_getparam.c)
+with the version in use. Check which short flags can be grouped and which
+options take a value. Include `--expand-` forms. In a local fixture, check
+the destination and cookie received by the server separately from the
+audit record and the unapproved plan. Keep the fixture off public networks.
+
 ### 2.6 Resource bounds and timeouts
 
 Call `server_info` through the actual client. Compare `limits` with the
@@ -1067,6 +1074,11 @@ For a generator or UI update, verify the PyPI attestations against the
 native wheel's CycloneDX inventory and `Cargo.lock` against Rust advisories.
 Review the UI release's `package-lock.json` for dependencies bundled into
 the site and for upstream build tools. The Python audit covers neither set.
+The [Disco client and worker](https://github.com/zensical/ui/tree/v0.0.46/src/assets/javascripts/components/search/client)
+in UI 0.0.46 are already minified. Rebuilding the outer bundles cannot
+identify their internal dependencies. Follow [zensical/ui#359](https://github.com/zensical/ui/issues/359)
+for source and build records. Verify both inputs against the shipped files
+before treating their dependency inventory as complete.
 
 Run the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
 with a fresh lock and an offline wheel cache. Compare rendered paths,
@@ -1102,7 +1114,7 @@ Closed:
 
 | ID | What | Record |
 |----|------|--------|
-| AU-6r | Mask positional passwords and inline cookies in simple shell commands. Signature planning refuses incomplete effect scans. | Patterns version 20, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
+| AU-6r | Mask positional passwords and inline cookies in simple shell commands. Preserve curl destinations when an option value looks like a flag. Signature planning refuses incomplete effect scans. | Patterns versions 20 and 21, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
 | B-021 (P3) | Opt-in, audit-only seccomp-notify channel (`RELAY_SHELL_SECCOMP_NOTIFY`, default off): never blocks, `CAP_SYS_ADMIN`-gated, never latches `no_new_privs`; Linux `x86_64`, kernel ≥ 5.5 | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
 | B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |
 | B-026 (P3) | Local PTY sessions adopt the per-call monitor (lifetime follows the session; the cap bounds events per session). Correction 2026-10-14 (A14-RS): asyncssh honours `ProxyCommand` and `Match exec` from the operator's `ssh_config`, which start a local process this channel does not observe; the caller-supplied host, user and jump values that reach those tokens are validated (§3.2, `sshpool.py`) | ADR 0006; CHANGELOG |

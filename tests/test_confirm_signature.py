@@ -427,6 +427,31 @@ async def test_server_challenge_shows_what_runs(tmp_path: Path) -> None:
     assert victim.exists()
 
 
+@pytest.mark.parametrize("with_cookie", [False, True])
+async def test_signed_curl_shows_the_target_and_masks_only_the_cookie(
+    tmp_path: Path, with_cookie: bool
+) -> None:
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", _key())))
+    mcp = build_server(cfg)
+    display, operations = set(), set()
+    for name in ("first", "second"):
+        target = f"https://{name}.example.invalid/path?q=one"
+        cookie = " -b sid=SAMPLE" if with_cookie else ""
+        command = f"true || curl --data-urlencode -b{cookie} '{target}'; printf 'rm -rf'"
+        result = await mcp.call_tool("shell_exec", {"command": command})
+        _, line = _plan(_text(result.content))
+        body = json.loads(line[len(CHALLENGE_PREFIX) :])
+        record = _records(cfg.audit_path)[-1]
+        assert record["action"] == "confirm_plan"
+        expected = command.replace("sid=SAMPLE", "[REDACTED]")
+        assert json.loads(body["args"])["command"] == record["args"]["command"] == expected
+        assert body.get("redacted", 0) == int(with_cookie)
+        assert "SAMPLE" not in line and "SAMPLE" not in json.dumps(record)
+        display.add(body["args"])
+        operations.add(body["op"])
+    assert len(display) == len(operations) == 2
+
+
 async def test_positional_credentials_are_hidden_but_still_bound(tmp_path: Path) -> None:
     """AU-6r: the same masked command can represent two different operations."""
     cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", _key())))

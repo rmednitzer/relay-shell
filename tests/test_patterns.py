@@ -122,6 +122,8 @@ def test_policy_consumes_the_published_tables() -> None:
         ('wpa_passphrase "guest wifi" "SAMPLE words"', 'wpa_passphrase "guest wifi" [REDACTED]'),
         (r"wpa_passphrase guest\ wifi SAMPLE\ words", r"wpa_passphrase guest\ wifi [REDACTED]"),
         ("curl -b sid=SAMPLE https://example.org", "curl -b [REDACTED] https://example.org"),
+        ("curl --expand-cookie sid=SAMPLE URL", "curl --expand-cookie [REDACTED] URL"),
+        ("curl --expand-cookie=sid=SAMPLE URL", "curl --expand-cookie=[REDACTED] URL"),
         ("curl -bsid=SAMPLE -b 'a=1; b=SAMPLE'", "curl -b[REDACTED] -b [REDACTED]"),
         ('curl --cookie="sid=SAMPLE" -o file', "curl --cookie=[REDACTED] -o file"),
         ('curl -b sid="SAMPLE$(id)"; pwd', 'curl -b "[REDACTED]$(id)"; pwd'),
@@ -179,6 +181,8 @@ def test_positional_credentials(command: str, expected: str) -> None:
         "curl -b cookies.txt --cookie=/tmp/jar --cookie-jar out",
         "curl -b - https://example.org/?q=test",
         "curl --cookie= https://example.org/?q=test",
+        "curl --expand-cookie= https://example.org/?q=test",
+        "curl --expand-cookie jar.txt https://example.org/?q=test",
         "curl -H 'X-Test: -b sid=sample' https://example.org",
         "curl -o -b https://example.org/?q=test",
         "curl --header -b https://example.org/?q=test",
@@ -198,6 +202,34 @@ def test_positional_credentials(command: str, expected: str) -> None:
 )
 def test_positional_credentials_leave_other_arguments_visible(command: str) -> None:
     assert redaction.redact_counted(command) == (command, 0)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-ascii",
+        "--data-urlencode",
+        "--expand-data",
+        "--expand-data-urlencode",
+        "--json",
+        "--url-query",
+        "--noproxy",
+        "--proxy-header",
+        "-Gd",
+    ],
+)
+def test_curl_values_do_not_change_cookie_positions(option: str) -> None:
+    target = "https://example.invalid/path?q=one"
+    prefix = f"curl {option} -b"
+    assert redaction.redact_counted(f"{prefix} {target}") == (f"{prefix} {target}", 0)
+    for flag in ("-b", "--cookie"):
+        command = f"{prefix} {flag} sid=SAMPLE {target}"
+        expected = f"{prefix} {flag} [REDACTED] {target}"
+        assert redaction.redact_counted(command) == (expected, 1)
+        assert redaction.redact_counted(expected) == (expected, 0)
 
 
 @pytest.mark.parametrize(

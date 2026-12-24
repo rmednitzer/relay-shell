@@ -183,7 +183,13 @@ specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
 | Program-specific flags | Examples include MySQL's compact `-p`, `curl -u`, `sshpass -p`, `docker login -p`, `redis-cli -a`, `openssl -pass`, `ssh-keygen -N`, `ldapsearch -w`, `nmcli` credentials and PowerShell `-Credential` and `ConvertTo-SecureString -AsPlainText`. The same short flag can mean something else on another command. |
 | Positional passwords (patterns version 20) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
 | Password input (version 20) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. |
-| Curl cookies (version 20) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
+| Curl cookies (versions 20 and 21) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
+
+Version 21 checks which options take an argument against
+[curl 8.14.1](https://github.com/curl/curl/blob/curl-8_14_1/src/tool_getparam.c).
+It recognizes groups of short flags and the `--expand-` prefix without
+evaluating variables. Different option sets can make an argument ambiguous.
+Withhold approval if the command or destination is unclear.
 
 **Limits.** Patterns are heuristics. They do not evaluate aliases, arbitrary
 wrappers, format programs or computed words. The audit view scans a bounded

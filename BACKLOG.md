@@ -24,7 +24,7 @@ reproduced by running code, `[R]` means verified by reading.
 | ID | Sev | Item | Effort | Why deferred / approach | Owner role |
 |----|-----|------|--------|-------------------------|------------|
 | SC-4 | MED | The documentation build resolved transitive dependencies without hashes `[V]` | S | **Addressed in source.** The direct pin now lives in `requirements-docs.in`. Its generated Python 3.12 lock keeps the existing `requirements-docs.txt` install path. The build requires hashed wheels in a fresh environment. Renovate refreshes the lock and pip-audit checks it. See runbook L8 and `tests/test_release_workflows.py`. | maintainer |
-| AU-6r | LOW | Positional passwords and inline cookies could appear in audit records `[V]` | M | **Addressed in source.** Patterns version 20 covers common `htpasswd -b`, `sudo -S`, `chpasswd`, `wpa_passphrase` and `curl -b` forms. See [limits](SECURITY.md), runbook §7.5 and `tests/test_patterns.py` for examples that must remain visible. | maintainer |
+| AU-6r | LOW | Positional passwords and inline cookies could appear in audit records `[V]` | M | **Addressed in source.** Patterns version 20 covers common `htpasswd -b`, `sudo -S`, `chpasswd`, `wpa_passphrase` and `curl -b` forms. Version 21 distinguishes curl option values from cookie flags. See [limits](SECURITY.md#what-redaction-covers), runbook §7.5 and the paired audit and approval tests. | maintainer |
 
 ## 2026-10-14 audit pass
 
