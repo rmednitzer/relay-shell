@@ -7,8 +7,10 @@ packages must not hold the OIDC/write token, tooling must be hash-locked, and a
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -22,6 +24,7 @@ ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
 SBOM = yaml.safe_load((WORKFLOWS / "sbom.yml").read_text(encoding="utf-8"))
+REHEARSAL = yaml.safe_load((WORKFLOWS / "release-rehearsal.yml").read_text(encoding="utf-8"))
 DOCS = yaml.safe_load((WORKFLOWS / "docs.yml").read_text(encoding="utf-8"))
 PIP_INSTALL = re.compile(r"\bpip install\b")
 
@@ -77,6 +80,51 @@ def test_jobs_with_oidc_or_write_tokens_install_nothing(workflow: dict[str, Any]
 def test_release_build_job_has_no_oidc_or_write_permission() -> None:
     perms = RELEASE["jobs"]["build"]["permissions"]
     assert perms == {"contents": "read"}
+
+
+@pytest.mark.parametrize(
+    "workflow", [RELEASE, SBOM, REHEARSAL], ids=["release", "sbom", "rehearsal"]
+)
+def test_release_jobs_cannot_read_or_write_actions_caches(workflow: dict[str, Any]) -> None:
+    """Cache tokens are scoped separately from GITHUB_TOKEN, even without actions/cache."""
+    assert workflow.get("cache-mode") == "none"
+    for name, job in workflow["jobs"].items():
+        assert job.get("cache-mode", workflow["cache-mode"]) == "none", name
+
+
+@pytest.mark.parametrize("name", ["rehearse", "cross-version"])
+def test_rehearsal_checks_runner_cache_mode_immediately_after_checkout(name: str) -> None:
+    job = REHEARSAL["jobs"][name]
+    checkout, guard = _steps(job)[:2]
+    assert re.fullmatch(r"actions/checkout@[a-f0-9]{40}", checkout["uses"])
+    assert checkout["with"]["persist-credentials"] is False
+    assert guard["uses"] == "./.github/actions/check-cache-mode"
+    assert "if" not in guard
+    for scope in (REHEARSAL, job, checkout, guard):
+        assert "ACTIONS_CACHE_MODE" not in scope.get("env", {})
+        assert not scope.get("continue-on-error")
+
+
+def test_cache_mode_action_requires_an_explicit_none() -> None:
+    action = ROOT / ".github/actions/check-cache-mode"
+    metadata = yaml.safe_load((action / "action.yml").read_text(encoding="utf-8"))
+    assert metadata["runs"] == {"using": "node24", "main": "index.js"}
+    node = shutil.which("node")
+    if node is None and not os.environ.get("GITHUB_ACTIONS"):
+        pytest.skip("Node.js is needed to exercise the local GitHub action")
+    assert node is not None
+    for mode in (None, "", "read", "write", "write-only", "unknown", "none"):
+        result = subprocess.run(
+            [node, action / "index.js"],
+            env={} if mode is None else {"ACTIONS_CACHE_MODE": mode},
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        assert (result.returncode == 0) == (mode == "none"), mode
+        assert not result.stdout
+        if mode and mode != "none":
+            assert mode.encode() not in result.stderr
 
 
 def test_release_builds_without_fetching_an_unpinned_backend() -> None:
@@ -318,7 +366,7 @@ def test_each_development_profile_is_installed_into_its_own_interpreter() -> Non
 
 
 def test_release_rehearsal_sets_up_each_interpreter_once() -> None:
-    jobs = yaml.safe_load((WORKFLOWS / "release-rehearsal.yml").read_text())["jobs"]
+    jobs = REHEARSAL["jobs"]
     versions = [
         str(step["with"]["python-version"])
         for step in _steps(jobs["cross-version"])

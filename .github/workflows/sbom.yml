@@ -45,6 +45,9 @@ on:
 permissions:
   contents: read
 
+# Cover direct dispatch as well as calls from the release workflow.
+cache-mode: none
+
 jobs:
   sbom:
     # A workflow_dispatch run executes the workflow file of the ref it was started

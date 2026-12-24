@@ -1269,8 +1269,10 @@ preflight refusal; operational restore acceptance remains deployment-specific.
 
 ### Release preparation and recovery rehearsal
 
-`release-rehearsal` runs on PRs and main with a read-only token, without shared
-caches, signing or publishing rights. `scripts/rehearse_release.py` archives the
+`release-rehearsal` runs on PRs and main with a read-only repository token
+and no signing or publishing rights. Its package and recovery jobs check
+the [Actions cache mode](#release-codeql-disposition-and-merge-enforcement)
+immediately after checkout. `scripts/rehearse_release.py` archives the
 committed source into a disposable directory and executes the named release
 install/build/distribution-check and SBOM preparation/generation shell steps
 verbatim. It uses Python 3.14 and the same workflow-revision tooling locks.
@@ -1309,11 +1311,34 @@ keys and tags are synthetic and local; no release tag is created by these tests.
 
 ### Release CodeQL disposition and merge enforcement
 
-CodeQL alerts 4, 5 and 6 report `actions/cache-poisoning/poisonable-step` for the
-release install, test and build steps after the dynamic release-commit checkout.
-The relevant risk includes stealing the runner cache token even when no explicit
-cache action is present; disabling pip caching alone is not a sufficient argument.
-See [the query's threat model](https://codeql.github.com/codeql-query-help/actions/actions-cache-poisoning-poisonable-step/).
+GitHub issues cache credentials separately from the repository token.
+A job that runs checked-out code with cache write access could affect later
+builds even when no step uses `actions/cache`. Release, SBOM and release
+rehearsal each set [`cache-mode: none`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode).
+GitHub scopes the cache token to deny reads and writes. This applies to
+the reusable SBOM workflow and to its standalone dispatch. Distribution
+and receipt uploads use workflow artifacts, a separate service.
+
+Check **Set up job** for `Cache mode: none` in both Ubuntu rehearsals and
+the cross-version run. Immediately after the pinned checkout, a local
+JavaScript action checks `ACTIONS_CACHE_MODE` and stops the job if the
+value is missing or differs from `none`. The [runner](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs)
+passes the mode to JavaScript actions. Ordinary shell steps do not receive
+it. Setting the variable by hand cannot restrict the token.
+If the check fails, hold
+the release, verify [runner support and job overrides](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#controlling-cache-access-with-cache-mode)
+and repeat the rehearsal on the corrected revision. A rehearsal does
+not run the signing or publication jobs. Check their setup logs separately
+when reviewing an authorized release.
+
+Review [CodeQL cache findings](https://codeql.github.com/codeql-query-help/actions/actions-cache-poisoning-poisonable-step/)
+against both token scope and source admission. The
+[2.27.7 query library](https://github.com/github/codeql/blob/codeql-cli/v2.27.7/actions/ql/lib/codeql/actions/security/CachePoisoningQuery.qll)
+infers default-branch cache writes from the trigger, including manual
+dispatch. It does not evaluate `cache-mode`. Track
+[upstream support](https://github.com/github/codeql/issues/23006) and
+recheck the query version when triaging reports. A clean PR scan alone
+cannot establish the effective permissions of the release workflow.
 
 The source admission path restricts dispatch to main, validates one canonical tag,
 requires an annotated SSH signature against the independently fetched protected-main
@@ -1336,14 +1361,12 @@ tests do not establish server-side tag-rule rejection. Owner error/compromise or
 changes to the outer rules can invalidate the tag-push argument. The owner must
 verify the target and canonical workflow before creating a release tag.
 
-The three reports are individually classified as false positives for the claimed
-**untrusted revision** path, rather than suppressed by query/path exclusions. This
-disposition assumes protected main and its signing and owner-only tag-creation authorities
-remain trusted; it does not establish that reviewed code or hashed third-party dependencies
-cannot be malicious. Reopen if admission,
-protected-main signer custody, owner-only tag creation, tag integrity, dispatch
-guards or checkout identity changes. This is a dated settings observation, not
-a claim that workflow tests enforce those external rules.
+The historical classification of alerts 4, 5 and 6 as false positives
+concerned the **untrusted revision** path through the install, test and
+build steps. Review each new report independently. Recheck cache scope,
+source admission, signer custody, tag rules, dispatch guards and checkout
+identity when any of them changes. Reviewed code and hashed dependencies
+can still be harmful. Workflow tests cannot enforce external repository rules.
 
 The main ruleset directly requires the two qualified Python checks, gitleaks, pip-audit,
 dependency review, both CodeQL jobs and release-rehearsal alongside ci-success. Checks are bound to

@@ -75,6 +75,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Release, SBOM and release rehearsal jobs now deny GitHub Actions cache
+  reads and writes. The package and cross-version rehearsals check the
+  runner's effective cache mode immediately after checkout.
 - Patterns version 20 masks common positional passwords and inline cookies
   in audit records and approval challenges (AU-6r). See the [limits](SECURITY.md).
   Classification, default open access and host privileges are unchanged.
