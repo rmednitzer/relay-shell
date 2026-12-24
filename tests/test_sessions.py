@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -200,6 +201,41 @@ class _RecordingTransport:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+async def test_session_overflow_keeps_the_unread_suffix_and_prompt() -> None:
+    """A read can overflow one end of the window or replace it entirely."""
+    ready: asyncio.Future[Callable[[bytes], None]] = asyncio.get_running_loop().create_future()
+
+    class Stream(_RecordingTransport):
+        async def read_loop(self, sink: object) -> None:
+            assert callable(sink)
+            ready.set_result(sink)
+            await asyncio.Event().wait()
+
+    reg = SessionRegistry(1, 60, 4096)
+    try:
+        sess = await reg.add(kind="ssh", title="stream", transport=Stream(), cols=80, rows=24)
+        feed = await asyncio.wait_for(ready, 2)
+        feed(b"a" * 4096)
+        assert await reg.recv(sess.id, 0, 1024) == "a" * 1024
+        feed(b"b" * 2048)
+        assert sess.buffer == b"a" * 2048 + b"b" * 2048
+        assert sess.dropped == 1024
+
+        burst = b"x" * (65536 - 5) + b"\nPass"
+        feed(burst)
+        feed(b"word: ")
+        expected = (burst + b"word: ")[-4096:]
+        assert sess.produced == 4096 + 2048 + len(burst) + 6
+        assert sess.dropped == sess.produced - 1024 - len(expected)
+        assert await reg.recv(sess.id, 0, 4096) == expected.decode()
+        assert not sess.buffer
+        assert await reg.awaiting_secret(sess.id)
+        await reg.send(sess.id, b"\n")
+        assert not await reg.awaiting_secret(sess.id)
+    finally:
+        await reg.shutdown()
 
 
 async def test_register_session_closes_transport_when_registry_refuses(tmp_path: Path) -> None:
