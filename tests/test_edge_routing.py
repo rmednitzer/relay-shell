@@ -119,10 +119,11 @@ def _recording_upstream(received: list[tuple[str, int]]) -> type[BaseHTTPRequest
 def test_mcp_edge_cidr_gate(tmp_path: Path, allowlisted: bool) -> None:
     caddy = _caddy(tmp_path)
     received: list[tuple[str, int]] = []
+    paths = ["/mcp", "/mcp/", "/metrics", "/healthz", "/readyz", "/.well-known/other"]
     with _edge(
         tmp_path, caddy, allowlisted=allowlisted, upstream_handler=_recording_upstream(received)
     ) as (port, _log):
-        for path in ("/mcp", "/mcp/", "/metrics"):
+        for path in paths:
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 conn.request("POST", path, headers={"X-Forwarded-For": "192.0.2.1"})
@@ -131,27 +132,41 @@ def test_mcp_edge_cidr_gate(tmp_path: Path, allowlisted: bool) -> None:
                 assert response.read() == (b"upstream" if allowlisted else b"Forbidden")
             finally:
                 conn.close()
-    assert [p for p, _ in received] == (["/mcp", "/mcp/", "/metrics"] if allowlisted else [])
+    assert [p for p, _ in received] == (paths if allowlisted else [])
 
 
-def test_public_oauth_paths_cap_the_request_body(tmp_path: Path) -> None:
-    """A14-D10: /register, /token and friends are open to any address, so their body is capped."""
+@pytest.mark.parametrize("allowlisted", [False, True])
+def test_public_oauth_paths_cap_the_request_body(tmp_path: Path, allowlisted: bool) -> None:
+    """A14-D10: every public handle caps a known-length body, regardless of source."""
     caddy = _caddy(tmp_path)
     received: list[tuple[str, int]] = []
+    paths = (
+        "/authorize",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/register",
+        "/token",
+        "/revoke",
+    )
+    limit = 64_000  # Caddy parses 64KB as decimal bytes.
     with _edge(
-        tmp_path, caddy, allowlisted=False, upstream_handler=_recording_upstream(received)
+        tmp_path, caddy, allowlisted=allowlisted, upstream_handler=_recording_upstream(received)
     ) as (port, _log):
-        for path in ("/register", "/token", "/revoke"):
-            small, big = b"x" * 1024, b"x" * (64 * 1024 + 4096)
-            for body, expected in ((small, 200), (big, 413)):
+        # Use the same synthetic POST even for discovery. This tests routing
+        # and body size independently of the OAuth server's method checks.
+        for path in paths:
+            accepted = 302 if path == "/authorize" else 200
+            for size in (1024, limit, limit + 1, 68 * 1024):
+                expected = accepted if size <= limit else 413
                 conn = HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
-                    conn.request("POST", path, body=body)
-                    assert conn.getresponse().status == expected, (path, len(body))
+                    conn.request("POST", path, body=b"x" * size)
+                    assert conn.getresponse().status == expected, (path, size)
                 finally:
                     conn.close()
-    sizes = {(p, n) for p, n in received}
-    assert ("/register", 1024) in sizes and not any(n > 64 * 1024 for _, n in received)
+    assert {(p, n) for p in paths for n in (1024, limit)} <= set(received)
+    assert all(n <= limit for _, n in received)
 
 
 def test_access_log_does_not_record_the_authorize_redirect_target(tmp_path: Path) -> None:
