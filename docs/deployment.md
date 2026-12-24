@@ -271,13 +271,21 @@ The rule does not cover `/mcp`. The relay checks `RELAY_SHELL_MAX_INPUT`
 **after parsing**, counting characters in a tool call's policy text.
 It cannot bound the HTTP body or the number of requests.
 
-**A14-D10 remains open for request rates.** The shipped Caddyfile has no
+**Optional OAuth request limits (A14-D10).** With HTTP and OAuth enabled,
+`RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` sets a separate rolling limit on each
+of the four [OAuth routes](auth.md#optional-request-limits). The default
+is `0` (off). Choose a rate from observed bursts, including sign-in and
+refresh after reconnects. A single client can exhaust one route for
+everyone. Each relay process has its own budget and a restart resets it.
+The limit does not protect the network, discovery endpoints or `/mcp`.
+
+The shipped Caddyfile has no
 request-rate limiter. Caddy's [rate limit module](https://caddyserver.com/docs/modules/http.handlers.rate_limit)
 is an optional extension. Limiting new connections at the firewall still
 allows multiple requests on one [HTTP/2 connection](https://www.rfc-editor.org/rfc/rfc9113#section-5).
 
-If your existing TLS edge supports request limits, have its operator test
-the policy in an isolated environment before enabling it.
+Test the relay and any edge limits in an isolated environment before
+enabling them. Use a trusted edge for per-client or fleet-wide limits.
 
 1. Use [per-route limits](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/)
    based on normal bursts and shared client addresses. Keep capacity for
@@ -288,10 +296,12 @@ the policy in an isolated environment before enabling it.
    Never use a caller-supplied forwarding header as proof of identity.
 3. Use synthetic requests against a test upstream. Check that normal requests
    pass, excess requests receive [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585#section-4)
-   and requests pass again after the window. Keep `/mcp` and health routes
+   with `Retry-After` and requests pass again after the window. Verify
+   that a registration burst leaves revocation available. Keep `/mcp` and health routes
    blocked from outside the allowlist. Record status and counts only.
-4. If normal use or revocation fails, restore the previous limit policy
-   and repeat the access checks. Keep the CIDR and body limits in place.
+4. If normal use or revocation fails, restore the previous limit policy.
+   Apply relay setting changes with a planned restart and repeat the
+   access checks. Keep OAuth, CIDR restrictions and body limits in place.
 
 #### Site-specific public `/mcp` exception (not the default template)
 

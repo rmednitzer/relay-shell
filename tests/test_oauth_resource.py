@@ -109,14 +109,16 @@ async def test_refresh_does_not_trust_forged_scope_or_audience_object(tmp_path: 
     assert access and access.resource == RESOURCE
 
 
+@pytest.mark.parametrize("limit", [0, 12])
 async def test_real_http_pkce_binding_and_wrong_resource_rejection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
 ) -> None:
     cfg = Settings(
         transport="http",
         auth_enabled=True,
         auth_issuer="http://127.0.0.1:8080",
         auth_resource_url=RESOURCE,
+        auth_requests_per_minute=limit,
         auth_state_dir=str(tmp_path / "oauth"),
         audit_path=str(tmp_path / "audit.jsonl"),
         ssh_config=str(tmp_path / "none"),
@@ -238,8 +240,25 @@ async def test_real_http_pkce_binding_and_wrong_resource_rejection(
         assert refused.status_code == 401
         metadata = await c.get("/.well-known/oauth-protected-resource/mcp")
         assert metadata.status_code == 200 and metadata.json()["resource"] == RESOURCE
+        # A rate-limited revocation must leave the token live. The identical
+        # request after the window must reach the provider and remove it.
+        now = 0
+        monkeypatch.setattr("relay_shell.auth.resource.monotonic_ns", lambda: now)
+        current = renewed.json()["access_token"]
+        revocation = {"client_id": cid, "token": current}
+        assert await p.load_access_token(current) is not None
+        if limit:
+            for _ in range(limit):
+                assert (await c.post("/revoke")).status_code == 401
+            blocked = await c.post("/revoke", data=revocation)
+            assert blocked.status_code == 429 and blocked.headers["retry-after"] == "60"
+            assert await p.load_access_token(current) is not None
+            now += 60_000_000_000
+        assert (await c.post("/revoke", data=revocation)).status_code == 200
+        assert await p.load_access_token(current) is None
     log = Path(cfg.audit_path).read_text()
     assert tokens["access_token"] not in log and tokens["refresh_token"] not in log
+    assert current not in log
 
 
 async def test_token_guard_bounds_body_and_preserves_other_paths() -> None:

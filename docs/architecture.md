@@ -202,7 +202,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `sshpool` | asyncssh connection cache, exec, SFTP, forwarding, PTY adapter. |
 | `auth` | Package for the optional OAuth 2.1 surface (HTTP only); re-exports the provider and its builders. |
 | `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). |
-| `auth/resource` | Exact RFC 8707 resource binding and bounded validation of the OAuth token `resource` parameter; the `MCPServer` subclass the server builds on (HTTP only). |
+| `auth/resource` | The HTTP server applies [optional per-route limits](adr/0023-oauth-request-limits.md) before reading bodies. It checks the token `resource` parameter against the exact RFC 8707 binding. |
 | `auth/admin` | Operator commands over the OAuth state: list, approve, reject clients (`--auth-*`). |
 | `verifier` | Drift-detection comparator powering `relay-shell --verify-deploy`. |
 | `server` | `MCPServer` assembly with the package version, audited runner, `call_tool` override for `isError`, health and metrics routes, tools, resources and prompts. |

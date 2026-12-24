@@ -42,6 +42,7 @@ full procedure.
 | [0020](0020-confirmation-content-binding.md) | Tier-3 confirmations bind the local files a command runs or reads | Accepted | 2026-12-14 | Under the opt-in broker, the scripts, `source` files, programs run by path and `dd if=` inputs a Tier-3 command names are hashed into the token's operation key, listed in the plan and the signed challenge (unbound references with the reason), re-checked before the call runs (`confirm_stale` on change) and recorded in a `content` audit field. Broker off: unchanged. |
 | [0021](0021-readiness-and-call-latency.md) | Readiness endpoint and call-latency metrics | Accepted | 2026-12-14 | HTTP `GET /healthz` (liveness) and `GET /readyz` (200/503; audit not degraded, OAuth state directory usable; booleans only, never refuses calls), `healthcheck.sh --ready`, `relay_app_ready` in the host collector, call-duration and execution-wait histograms, and timeouts counted as `outcome="error"`. |
 | [0022](0022-classifier-modern-surface.md) | Control planes, HTTP APIs and code the classifier cannot see | Accepted | 2026-12-14 | Patterns version 18: delete-family verbs after cloud and platform CLIs, `kubectl delete` of namespaces/volumes/CRDs/nodes and HTTP `DELETE` are Tier 3; create/update verbs and HTTP writes are Tier 2. A command whose effect its text does not show (inline code, `eval`, computed command name, piped program, unread script) is raised to `RELAY_SHELL_POLICY_OPAQUE_TIER` (default 2); local scripts are read (bounded) and classified. `open` refuses nothing new. 2026-12-15 (`PATTERNS_VERSION` 19): IaC/SQL/git/rsync deletes, read-subcommand and name-option exemptions; HTTP rules stay unanchored (no tier lower than v18). |
+| [0023](0023-oauth-request-limits.md) | Optional request limits on OAuth endpoints | Accepted | 2026-12-24 | Separate rolling one-minute limits for registration, authorization, exchange and revocation. Off by default. A caller can exhaust one route for all clients of a server. |
 
 ## When to write an ADR
 
@@ -59,7 +60,7 @@ recipes per case.
 
 ## How to write one
 
-1. Number sequentially. Next free number is **0023**.
+1. Number sequentially. Next free number is **0024**.
 2. Filename pattern: `NNNN-short-slug.md`.
 3. Required header:
 
@@ -75,7 +76,7 @@ recipes per case.
 4. Sections: `Context`, `Decision`, `Consequences`, and the alternatives
    (`Rejected alternatives`, `Alternatives considered`, or `Rejected` in the early ADRs).
    A decision that moves authority, admission or the audit record carries an STPA
-   section (as ADRs 0012-0022 do). A decision implemented in the same PR may close with a
+   section (as ADRs 0012-0023 do). A decision implemented in the same PR may close with a
    dated `Validation outcome`.
 5. Do not rewrite a decision. A later change is recorded as a dated section at the end
    and as one short line under `Date`:

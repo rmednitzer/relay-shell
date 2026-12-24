@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional per-route OAuth request limits (A14-D10). Set
+  `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` to enable them. The default is
+  `0` (off). HTTP servers with OAuth now warn when the relay has no rate
+  limit. See [request limits](docs/auth.md#optional-request-limits).
 - `relay-shell --version` and `python -m relay_shell --version` identify the
   local package without loading settings or opening the audit log. Run
   version and validation commands separately.
