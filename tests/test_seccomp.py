@@ -8,7 +8,7 @@ Two layers:
   anywhere (no privilege, no real filter install).
 * **Privileged end-to-end tests**: marked ``seccomp`` and skipped unless
   the host can actually install a USER_NOTIF listener
-  (Linux/x86_64/kernel>=5.5/CAP_SYS_ADMIN). They drive a real child and
+  (Linux on x86_64 or aarch64, kernel >= 5.5, CAP_SYS_ADMIN). They drive a real child and
   assert the observed syscalls, the fail-open posture, and the audit shape.
 """
 
@@ -56,13 +56,13 @@ def test_platform_support_shape() -> None:
 
 def test_filter_version_is_pinned() -> None:
     assert isinstance(seccomp.SECCOMP_FILTER_VERSION, int)
-    # 2: prctl option-filtering joined the set (B-024). Any later filter /
-    # notified-set change must keep bumping this.
-    assert seccomp.SECCOMP_FILTER_VERSION >= 2
+    # Version 4 added the native AArch64 table (B-025).
+    assert seccomp.SECCOMP_FILTER_VERSION >= 4
 
 
-def test_build_filter_is_well_formed() -> None:
-    prog = seccomp.build_filter("x86_64")
+@pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
+def test_build_filter_is_well_formed(arch: str) -> None:
+    prog = seccomp.build_filter(arch)
     assert len(prog) % 8 == 0
     instrs = [struct.unpack_from("HBBI", prog, i) for i in range(0, len(prog), 8)]
     # First instruction loads data.arch (BPF_LD|W|ABS at offset 4).
@@ -164,6 +164,50 @@ def test_simulated_filter_unconditional_and_arch_guard() -> None:
     assert _run_bpf(prog, arch=_SIM_ARCH, nr=1) == _ALLOW  # write(2): not in the set
     # A compat/foreign arch must fall to ALLOW even for a notified number.
     assert _run_bpf(prog, arch=0x40000003, nr=_SIM_NR["execve"]) == _ALLOW
+
+
+def test_aarch64_filter_uses_native_numbers_and_predicates() -> None:
+    # Independent Linux UAPI values. Reusing the production table here would
+    # let an incorrect syscall number pass both assembly and interpretation.
+    arch = 0xC00000B7
+    prog = seccomp.build_filter("aarch64")
+    assert seccomp._NR_SECCOMP["aarch64"] == 277
+    assert set(seccomp._SYSCALLS["aarch64"]) == {
+        spec.name for spec in seccomp.NOTIFIED_SYSCALLS
+    } - {"open", "creat"}
+    for nr, name in (
+        (39, "umount2"),
+        (40, "mount"),
+        (41, "pivot_root"),
+        (51, "chroot"),
+        (97, "unshare"),
+        (117, "ptrace"),
+        (143, "setregid"),
+        (144, "setgid"),
+        (145, "setreuid"),
+        (146, "setuid"),
+        (147, "setresuid"),
+        (149, "setresgid"),
+        (221, "execve"),
+        (268, "setns"),
+        (281, "execveat"),
+        (437, "openat2"),
+    ):
+        assert seccomp.syscall_name("aarch64", nr) == name
+        assert _run_bpf(prog, arch=arch, nr=nr) == _NOTIF
+        for foreign in (_SIM_ARCH, 0x40000028, 0x800000B7):
+            assert _run_bpf(prog, arch=foreign, nr=nr) == _ALLOW
+    for nr in (2, 59, 85, 257):  # x86-64 open, execve, creat and openat
+        assert _run_bpf(prog, arch=arch, nr=nr, args=(1, 1, 1, 0, 0, 0)) == _ALLOW
+    assert seccomp.syscall_name("aarch64", 56) == "openat"
+    # Use Linux flag values even when running the interpreter on another OS.
+    for flags in (0o1, 0o2, 0o100):
+        assert _run_bpf(prog, arch=arch, nr=56, args=(0, 0, flags, 0, 0, 0)) == _NOTIF
+    assert _run_bpf(prog, arch=arch, nr=56, args=(0, 1, 0, 0, 0, 0)) == _ALLOW
+    assert seccomp.syscall_name("aarch64", 167) == "prctl"
+    for opt in seccomp.PRCTL_NOTIFIED_OPTIONS:
+        assert _run_bpf(prog, arch=arch, nr=167, args=(opt, 0, 0, 0, 0, 0)) == _NOTIF
+    assert _run_bpf(prog, arch=arch, nr=167, args=(_PR_SET_NAME, 0, 0, 0, 0, 0)) == _ALLOW
 
 
 def test_simulated_open_write_flag_predicate() -> None:
@@ -518,7 +562,8 @@ def test_has_cap_sys_admin_returns_bool() -> None:
     assert isinstance(seccomp._has_cap_sys_admin(), bool)
 
 
-def test_platform_support_unsupported_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
+def test_platform_support_unsupported_reasons(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
     # Drive every gate in platform_support(). lru_cache is cleared before each
     # branch and once more in finally so the real value is recomputed after.
     try:
@@ -527,13 +572,22 @@ def test_platform_support_unsupported_reasons(monkeypatch: pytest.MonkeyPatch) -
         assert "not Linux" in seccomp.platform_support().reason
 
         monkeypatch.setattr(seccomp.sys, "platform", "linux")
-        monkeypatch.setattr(seccomp.platform, "machine", lambda: "x86_64")
         monkeypatch.setattr(seccomp.platform, "release", lambda: "6.0.0")
 
         seccomp.platform_support.cache_clear()
         monkeypatch.setattr(seccomp.platform, "machine", lambda: "risc-v")
         assert "unsupported arch" in seccomp.platform_support().reason
-        monkeypatch.setattr(seccomp.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(seccomp.platform, "machine", lambda: arch)
+
+        with monkeypatch.context() as abi:
+            seccomp.platform_support.cache_clear()
+            abi.setattr(seccomp.sys, "byteorder", "big")
+            assert "unsupported ABI" in seccomp.platform_support().reason
+
+        with monkeypatch.context() as abi:
+            seccomp.platform_support.cache_clear()
+            abi.setattr(seccomp.ctypes, "c_void_p", ctypes.c_uint32)
+            assert "unsupported ABI" in seccomp.platform_support().reason
 
         seccomp.platform_support.cache_clear()
         monkeypatch.setattr(seccomp.platform, "release", lambda: "4.19.0")
@@ -698,15 +752,17 @@ async def test_server_info_reports_seccomp_block(tmp_path: Path) -> None:
 @pytest.mark.seccomp
 @requires_seccomp
 async def test_prctl_filter_notifies_only_listed_options_live(tmp_path: Path) -> None:
-    # The live half of the B-024 pair: a real child issues one notified and
-    # one near-miss prctl; only the notified option may appear, and every
-    # observed prctl event must carry a listed option.
+    # The launcher must preserve the parent's no_new_privs state.
+    # Reading that state and setting a name must both stay silent.
+    inherited = ctypes.CDLL(None).prctl(_PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+    assert inherited in (0, 1)
     events: list[seccomp.SyscallEvent] = []
     monitor = seccomp.SeccompMonitor(
         cap=512, arch=_SUPPORT.arch, on_event=events.append, on_overflow=lambda p: None
     )
     body = (
         "import ctypes; libc = ctypes.CDLL(None); "
+        f"assert libc.prctl(39, 0, 0, 0, 0) == {inherited}; "
         "libc.prctl(15, b'relay-nm'); "  # PR_SET_NAME: near-miss, must stay silent
         "libc.prctl(8, 0); "  # PR_SET_KEEPCAPS: notified (harmless no-op value)
         "print('prctl-done')"
@@ -1051,7 +1107,7 @@ async def test_live_creat_and_openat2_are_observed(tmp_path: Path) -> None:
 
     events: list[seccomp.SyscallEvent] = []
     m = seccomp.SeccompMonitor(
-        cap=128, arch="x86_64", on_event=events.append, on_overflow=lambda _: None
+        cap=128, arch=_SUPPORT.arch, on_event=events.append, on_overflow=lambda _: None
     )
     script = r"""
 import ctypes, os
@@ -1060,7 +1116,11 @@ class How(ctypes.Structure):
     _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64),
                 ("resolve", ctypes.c_uint64)]
 path = b"creat-proof"
-fd = lib.syscall(85, path, 0o600)
+if os.uname().machine == "x86_64":
+    fd = lib.syscall(85, path, 0o600)
+else:
+    assert os.uname().machine == "aarch64"
+    fd = lib.creat(path, 0o600)  # libc uses openat on AArch64
 assert fd >= 0, ctypes.get_errno()
 os.write(fd, b"proof")
 os.close(fd)
@@ -1075,7 +1135,10 @@ print("continued")
     try:
         out, code = await run_script(script, interpreter="python", timeout=10, cwd=str(tmp_path))
         assert code == 0 and out == "continued\n"
-        assert {"creat", "openat2"} <= {event.syscall for event in events}
+        created = ("creat", 85) if _SUPPORT.arch == "x86_64" else ("openat", 56)
+        assert {created, ("openat2", 437)} <= {(event.syscall, event.nr) for event in events}
+        if _SUPPORT.arch == "aarch64":
+            assert any(e.nr == 56 and e.args[2] & os.O_CREAT for e in events)
     finally:
         seccomp.clear_active(token)
         await m.astop()

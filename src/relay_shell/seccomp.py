@@ -1,19 +1,16 @@
 """Opt-in, audit-only syscall notification channel (ADR 0006, B-021).
 
-This module gives a *forensic* view of what a locally-spawned child does
-*after* ``exec`` returns, without re-introducing a sandbox. It installs a
-``seccomp-bpf`` filter on the child that traps a small, high-signal set of
-syscalls in **user-notification** mode (``SECCOMP_RET_USER_NOTIF``); a
-supervisor thread in the parent reads each notification, emits one audit
-event, and **always** answers ``SECCOMP_USER_NOTIF_FLAG_CONTINUE`` so the
-syscall proceeds exactly as it would have. Nothing is blocked, no argument
-is rewritten, no child is killed.
+This module observes selected syscalls made by a local child, starting
+with the target ``exec``. A ``seccomp-bpf`` filter requests user notifications
+(``SECCOMP_RET_USER_NOTIF``). The parent records events up to the configured
+cap. Its only response is ``SECCOMP_USER_NOTIF_FLAG_CONTINUE``. The kernel
+waits for that response, so listener availability matters.
 
 The filter is installed by a fresh launcher: this file, run by absolute path in
 an isolated interpreter (``-I -S``), installs it and then execs the target in
 the same process, so no Python callback runs between fork and exec in the
-threaded parent (ADR 0014). Filter version 3 also notifies ``creat`` and every
-``openat2``, whose flags are not dereferenced.
+threaded parent (ADR 0014). Every ``openat2`` is reported without
+dereferencing its flags.
 
 Posture invariant (ADR 0002 preserved verbatim): a seccomp filter can be
 installed with ``CAP_SYS_ADMIN`` or by first latching ``no_new_privs``. Only
@@ -29,8 +26,9 @@ Scope: the one-shot local executor (``shell_exec`` / ``shell_script``
 PTY sessions (``shell_spawn`` via :mod:`relay_shell.sessions`, where the
 monitor's lifetime follows the session, runbook B-026). SSH sessions have
 no local child (``asyncssh`` runs in-process), so nothing is observed there.
-Linux + ``x86_64`` only; any other platform or arch, or a kernel below 5.5,
-reports ``supported=False`` and no-ops.
+The channel requires native little-endian 64-bit Linux on ``x86_64`` or
+``aarch64`` and a kernel of at least 5.5. Other platforms report
+``supported=False`` and no-op.
 
 Filter-installation refusal leaves the target unfiltered and records degraded
 auditing. Once installed, the filter requires a live supervisor to answer
@@ -80,12 +78,13 @@ __all__ = [
 _log = logging.getLogger("relay_shell.seccomp")
 
 # Bump whenever the installed filter or the notified-syscall set changes, so
-# the audit trail and server_info can pin which policy produced an event.
+# server_info can identify the filter policy in use.
 # Mirrors patterns.PATTERNS_VERSION.
+# 4: native AArch64 support. The x86-64 program is unchanged.
 # 3: creat and all openat2 calls joined (pointer flags are not dereferenced).
 # 2: prctl joined the notified set, gated on the privilege-relevant
 #    PRCTL_NOTIFIED_OPTIONS via the eq-any predicate (runbook B-024).
-SECCOMP_FILTER_VERSION: Final = 3
+SECCOMP_FILTER_VERSION: Final = 4
 
 # --- kernel ABI constants (validated against a live host; see ADR 0006) -----
 
@@ -103,6 +102,7 @@ _SECCOMP_RET_USER_NOTIF = 0x7FC00000
 # not misread against the 64-bit number table: it falls through to ALLOW, i.e.
 # compat syscalls are not notified (an audit aid, not a sandbox).
 _AUDIT_ARCH_X86_64 = 0xC000003E
+_AUDIT_ARCH_AARCH64 = 0xC00000B7
 
 # Per-arch syscall numbers. Only validated arches ship here; an unknown arch makes
 # platform_support() report unsupported, so a guessed number can never notify the
@@ -130,10 +130,34 @@ _SYSCALLS: Final[dict[str, dict[str, int]]] = {
         "openat2": 437,
         "prctl": 157,
     },
+    # Linux arm64 UAPI (asm/unistd_64.h). libc routes open and creat to openat.
+    "aarch64": {
+        "execve": 221,
+        "execveat": 281,
+        "ptrace": 117,
+        "mount": 40,
+        "umount2": 39,
+        "unshare": 97,
+        "setns": 268,
+        "chroot": 51,
+        "pivot_root": 41,
+        "setuid": 146,
+        "setgid": 144,
+        "setreuid": 145,
+        "setregid": 143,
+        "setresuid": 147,
+        "setresgid": 149,
+        "openat": 56,
+        "openat2": 437,
+        "prctl": 167,
+    },
 }
-_AUDIT_ARCH: Final[dict[str, int]] = {"x86_64": _AUDIT_ARCH_X86_64}
+_AUDIT_ARCH: Final[dict[str, int]] = {
+    "x86_64": _AUDIT_ARCH_X86_64,
+    "aarch64": _AUDIT_ARCH_AARCH64,
+}
 # syscall(2) number for seccomp(2) itself, per arch.
-_NR_SECCOMP: Final[dict[str, int]] = {"x86_64": 317}
+_NR_SECCOMP: Final[dict[str, int]] = {"x86_64": 317, "aarch64": 277}
 
 # Open flags marking write/create intent: O_WRONLY(1) | O_RDWR(2) | O_CREAT(0o100).
 # A read-only open ANDs to 0 and is not notified, which keeps volume bounded (a
@@ -367,7 +391,7 @@ def build_filter(arch: str) -> bytes:
 
     conditional: list[_Notify] = []
     for spec in NOTIFIED_SYSCALLS:
-        if spec.name not in table:  # pragma: no cover - x86_64 table has every notified syscall
+        if spec.name not in table:  # No native open or creat on AArch64.
             continue
         if spec.eq_arg is not None and not spec.eq_values:
             # An empty eq-any set would assemble to a bare argument load that
@@ -475,7 +499,11 @@ def platform_support() -> PlatformSupport:
     if _libc is None:
         return PlatformSupport(False, "libc unavailable", arch, kernel)
     if arch not in _SYSCALLS:
-        return PlatformSupport(False, f"unsupported arch {arch!r} (x86_64 only)", arch, kernel)
+        return PlatformSupport(False, f"unsupported arch {arch!r}", arch, kernel)
+    # uname alone cannot identify a 32-bit process on a 64-bit kernel.
+    # The filter reads the low word at the start of each argument slot.
+    if sys.byteorder != "little" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return PlatformSupport(False, "unsupported ABI (need 64-bit little-endian)", arch, kernel)
     if not _kernel_at_least(kernel, 5, 5):
         return PlatformSupport(False, f"kernel {kernel} below 5.5 floor", arch, kernel)
     if not _has_cap_sys_admin():

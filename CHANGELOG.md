@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
 
 - The documentation build checks generated JavaScript against the installed
   UI wheel and verifies search worker URLs, guide coverage and result links.
+- Filter version 4 adds opt-in syscall auditing on native little-endian
+  AArch64 Linux (B-025). An existing opt-in can now take effect on upgrade.
+  The default stays off and the x86-64 filter program is unchanged.
 - Clarified the public OAuth request body limit and added routing checks
   at 64,000 and 64,001 bytes (A14-D10). Only comments changed in the
   Caddyfile. `--verify-deploy` can report this as drift. Review the diff

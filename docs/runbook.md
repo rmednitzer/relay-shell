@@ -1128,17 +1128,14 @@ Open:
   [public OAuth request limits](deployment.md#public-oauth-request-limits).
 - **A14-A11b (residual)**: `client_secret` is stored as the SDK compares it (raw); hashing
   it needs SDK support.
-- **B-025 (P3)**: `aarch64` support for the seccomp-notify channel, deferred from
-  B-021 (v1 ships `x86_64`-validated syscall numbers only; other arches no-op). Add
-  the arch's syscall-number and `AUDIT_ARCH` tables and validate the notify round
-  trip on a live `aarch64` host before `platform_support()` admits it.
 
 Closed:
 
 | ID | What | Record |
 |----|------|--------|
 | AU-6r | Mask positional passwords and inline cookies in simple shell commands. Preserve curl destinations when an option value looks like a flag. Signature planning refuses incomplete effect scans. | Patterns versions 20 and 21, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
-| B-021 (P3) | Opt-in, audit-only seccomp-notify channel (`RELAY_SHELL_SECCOMP_NOTIFY`, default off): never blocks, `CAP_SYS_ADMIN`-gated, never latches `no_new_privs`; Linux `x86_64`, kernel ≥ 5.5 | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
+| B-025 (P3) | Native little-endian AArch64 syscall notifications in filter version 4. Verified on a live Linux arm64 guest with emulated hardware. Review an existing opt-in before upgrading. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md), [deployment](deployment.md#6b-syscall-level-audit-channel-optional) |
+| B-021 (P3) | Opt-in syscall auditing defaults to off. Requires `CAP_SYS_ADMIN`, never sets `no_new_privs` and depends on a live listener. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
 | B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |
 | B-026 (P3) | Local PTY sessions adopt the per-call monitor (lifetime follows the session; the cap bounds events per session). Correction 2026-10-14 (A14-RS): asyncssh honours `ProxyCommand` and `Match exec` from the operator's `ssh_config`, which start a local process this channel does not observe; the caller-supplied host, user and jump values that reach those tokens are validated (§3.2, `sshpool.py`) | ADR 0006; CHANGELOG |
 | B-023 (P2) | Opt-in tamper-evident audit hash chain (`RELAY_SHELL_AUDIT_CHAIN`) with `relay-shell --verify-audit`; closes the in-record integrity gap G-1 | [ADR 0007](adr/0007-audit-hash-chain.md) |

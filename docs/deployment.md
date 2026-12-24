@@ -626,17 +626,24 @@ on that path.
 
 The opt-in path uses a fresh isolated Python launcher (`-I -S`) before target
 exec, rather than a threaded-parent Python `preexec_fn`. Monitor shutdown runs
-off the event loop. Filter version 3 records all `openat2` calls because its
-flags are behind a user pointer; these events do not establish write intent.
+off the event loop. Since filter version 3, the channel observes every
+`openat2` call. Its flags are behind a user pointer, so these events do
+not establish write intent.
 See [ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md).
+
+**Upgrading an AArch64 host.** Filter version 4 can activate an existing
+`RELAY_SHELL_SECCOMP_NOTIFY=true` setting that previously had no effect.
+To keep the previous behavior, set it to `false` before upgrading. The
+default remains off. On AArch64, libc implements `creat()` through `openat`.
+The x86-64 filter program is unchanged.
 
 **Activation is gated, by design.** A seccomp filter installs with
 `CAP_SYS_ADMIN` *or* by latching `no_new_privs`; the latter would silently
 disable set-uid escalation in the child (`sudo` would break). To preserve the
 privileged-admin posture verbatim, the channel installs **only** with
 `CAP_SYS_ADMIN` (e.g. running as root) and never latches `no_new_privs`. It
-also requires Linux / `x86_64` / kernel ≥ 5.5 and a notify ABI matching the
-build. Where any prerequisite is missing it **cleanly no-ops**: local spawns
+also requires Linux ≥ 5.5, a native little-endian 64-bit process on
+`x86_64` or `aarch64` and a matching notify ABI. If a prerequisite is missing, local spawns
 are byte-identical to the off path, and `server_info.seccomp.supported` is
 `false` with a `reason` (also logged once at startup). There is no system
 package to install: the channel is pure `ctypes`.
