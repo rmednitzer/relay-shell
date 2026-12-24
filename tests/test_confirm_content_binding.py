@@ -309,6 +309,31 @@ async def test_a_call_without_file_references_is_planned_as_before(tmp_path: Pat
     assert "content" not in _records(cfg)[-1]
 
 
+@pytest.mark.parametrize("offload", [False, True])
+async def test_confirmed_file_is_rechecked_after_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload: bool
+) -> None:
+    cfg = _settings(tmp_path, audit_offload=offload, audit_intent=True)
+    script, marker, cmd = _setup(tmp_path)
+    mcp = build_server(cfg)
+    await _plan_and_arm(mcp, cmd)
+    audit = mcp.relay.audit  # type: ignore[attr-defined]
+    emit = audit._emit
+
+    def replace_during_intent(entry: dict[str, Any]) -> None:
+        if entry.get("action") == "intent" and entry["tool"] == "shell_exec":
+            script.write_text(f"touch {marker}\n# changed\n")
+        emit(entry)
+
+    monkeypatch.setattr(audit, "_emit", replace_during_intent)
+    reply = await mcp.call_tool("shell_exec", {"command": cmd})
+    assert reply.is_error and "changed after the confirmation" in text(reply.content)
+    assert not marker.exists()
+    assert _records(cfg)[-1]["action"] == "confirm_stale"
+    retry = await mcp.call_tool("shell_exec", {"command": cmd})
+    assert text(retry.content).startswith("[CONFIRM REQUIRED")
+
+
 async def test_unbound_references_are_shown_to_the_approver(tmp_path: Path) -> None:
     cfg = _settings(tmp_path)
     mcp = build_server(cfg)

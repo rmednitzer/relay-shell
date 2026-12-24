@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-14
 - Note (2026-12-24): Each live logger owns its handlers.
+- Note (2026-12-24): Optional offloading of tool audit appends (PERF-1).
 
 ## Context
 
@@ -195,3 +196,42 @@ coordinate through the lock above.
   descriptor lifetime in `tests/test_audit_chain_processes.py`. Operators
   still need separate paths and permissions for separate audiences. Preserve
   existing logs and compare with off-host evidence if routing is in doubt.
+
+## 2026-12-24 — Waiting for a slow audit sink (PERF-1)
+
+The default tool path writes synchronously. An operator can opt into
+`RELAY_SHELL_AUDIT_OFFLOAD=true` when a slow flush or a contended chain lock
+delays unrelated work on the server's event loop. This changes where a tool
+append runs. The caller still waits for the append attempt. A flush does
+not guarantee durable storage.
+
+- **CS-4 / UCA-10 (H-2 → L-2).** A stalled sink can delay every request.
+  Submitting every write to the common thread pool could instead tie up all
+  workers. **SC-10** allows one tool append at a time per logger. Callers on
+  the server loop wait their turn in arrival order. Only the current caller
+  submits work. The writer has no separate queue of records to drain at exit.
+  This bounds submitted work, not the number of incoming requests. A caller
+  retains its own request and result while waiting. The execution lane and its
+  queue keep their existing limits.
+- **CS-5 / UCA-11 (H-1, H-3 → L-1, L-2).** A disconnect while waiting or
+  writing could omit a terminal record or let a later record overtake it.
+  **SC-11** keeps the caller responsible through completion, including repeated
+  cancellation. Propagate cancellation afterwards. A completed command keeps
+  its real outcome. Do not retry an effect because its reply was lost.
+- **CS-6 / UCA-12.** Starting work before its requested intent append finishes
+  can leave an unexplained effect (H-3). An approved file can also change
+  during the wait. **SC-12** waits for intent, stops on cancellation and
+  checks bound content again after the wait
+  ([ADR 0020](0020-confirmation-content-binding.md)). A changed file requires
+  fresh confirmation. The existing final check-to-use race still applies.
+- **Data and verification.** The worker receives the redacted audit entry
+  with the output digest and length. Request context and raw output stay out
+  of the submission. Check blocked writes, ordering, cancellation, binding
+  changes and failure reporting in `tests/test_cancellation_audit.py` and
+  `tests/test_confirm_content_binding.py`, and
+  verify the resulting chain. Synchronous resource, prompt and supervisor
+  writers retain their existing locks. Cross-process order follows the file
+  lock. A stuck filesystem can still delay a reply indefinitely. Restore the
+  sink, check `server_info.audit` and verify the trail against off-host copies.
+  If the executor cannot accept a write, mark degradation and fall back to
+  synchronous delivery. A late worker and the fallback share a single attempt.

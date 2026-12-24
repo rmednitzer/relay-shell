@@ -148,6 +148,9 @@ class Settings(BaseSettings):
     # it a crash or SIGKILL mid-command leaves an executed command with no audit
     # trail. Default off keeps the one-record-per-call shape log consumers rely on.
     audit_intent: bool = False
+    # Keep one tool append at a time off the event loop. Calls still wait
+    # for their own write attempt, including on cancellation (ADR 0019).
+    audit_offload: bool = False
 
     # Syscall-level audit channel (ADR 0006; opt-in, default off). When on,
     # locally-spawned children get a seccomp-bpf USER_NOTIF filter and the

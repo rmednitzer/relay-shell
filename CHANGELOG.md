@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Set `RELAY_SHELL_AUDIT_OFFLOAD=true` to move tool audit writes off the
+  event loop (PERF-1). Each caller waits for its append attempt in order.
+  The default is synchronous. See [audit settings](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
 - Optional per-route OAuth request limits (A14-D10). Set
   `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` to enable them. The default is
   `0` (off). HTTP servers with OAuth now warn when the relay has no rate
@@ -73,6 +76,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Confirmed operations that use write-ahead logging recheck bound files
+  after the intent append in both writer modes.
 - Release builds and SBOMs now use the installer's hash-locked pip version
   across runner images. Both CycloneDX formats must include it exactly once.
 - Each audit logger keeps its own file, stderr routing and write-failure

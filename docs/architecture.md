@@ -104,7 +104,8 @@ After any wait, the runner hashes bound files again. A change results in
 
 `RELAY_SHELL_AUDIT_INTENT=true` adds a
 [write-ahead record](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
-before work starts. A surviving `action=intent` alone cannot establish
+before work starts. When confirmation binds files, the runner rechecks them
+after the intent append too. A surviving `action=intent` alone cannot establish
 whether the operation ran. The runner converts ordinary work exceptions
 to bounded errors. If the connection drops after an SSH command may have
 been sent, the outcome is unknown. Reconcile remote state before retrying.
@@ -131,6 +132,13 @@ output body stays out of the log. Optional fields include `request_id`,
 `content` and `confirm_consumed` when a confirmed call loses its place
 before execution. `RELAY_SHELL_AUDIT_CHAIN=true` adds `seq`, `prev` and
 `chain` for [tamper evidence](adr/0007-audit-hash-chain.md).
+
+Tool audit writes are synchronous by default. With `RELAY_SHELL_AUDIT_OFFLOAD=true`,
+each caller waits its turn on the server loop. The current caller submits
+one redacted entry to the loop's executor and waits for completion before
+the next submission ([ADR 0019](adr/0019-shared-audit-chain.md)). The same
+handler and chain locks protect the append. Resources, prompts and syscall
+observations keep their synchronous writes on their existing threads.
 
 The runner updates the tool-call counter and duration histogram on completion
 and on early exits. Failed and timed-out calls count as `error`. A command

@@ -1057,18 +1057,13 @@ Open:
 - **OPS-2 (L4, P3)**: layer KEV/EPSS exploit-prioritization signal on top of the
   existing `pip-audit` gate (advisory only; `pip-audit` already fails closed). Low
   value for the small pinned set; revisit if it grows.
-- **PERF-1 (P3, low)**: the audit writer appends and flushes synchronously
-  on the event loop. Revisit offloading writes if a slow sink causes
-  measurable stalls. Preserve record order and chain continuity. The
-  [2026-07-15 review](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md)
-  also covered the redaction and classification issues resolved in that pass
-  (RED-6a, P1 and POL-2).
 
 Closed:
 
 | ID | What | Record |
 |----|------|--------|
 | B-014 | `RELAY_SHELL_AUDIT_FORMAT` with `jsonl` / `cef` / `leef` formatters (PR #47) | `audit/2026-05-27-engagement.md` |
+| PERF-1 | Optional ordered tool audit writes. Hold an append, cancel both the writer and a waiting caller, then check order, terminal outcomes and chain continuity. Check content binding after intent in both modes. | [Deployment §6a-i](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record), `tests/test_cancellation_audit.py`, `tests/test_confirm_content_binding.py`, [original review](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md) |
 | PERF-2 | A repeated SSH lookup checks its own connection without polling every peer. Test both sides of the next sweep deadline. A closed or idle-expired target must never be reused. An active holder must prevent idle eviction. | [Deployment §7](deployment.md#7-ssh-credential-scoping), `tests/test_sshpool_unit.py` |
 | PERF-3 | Sessions discard overflow before appending and decode the retained slice directly. Check that a partial drain followed by a read larger than the cap preserves the newest bytes, counts only lost output and keeps the prompt visible to the registry after a drain. | `tests/test_sessions.py::test_session_overflow_keeps_the_unread_suffix_and_prompt` |
 | AUD-1 (L2, P2) | Split disposition: **shipped** read-only `audit_tail` filters (`tool`/`tier`/`denied`); **declined** in-band chain verify (stays `--verify-audit`; the audited model must not drive verification of its own trail, ADR 0007); correlate-by-input-hash **N/A** (only output is hashed) | `BACKLOG.md` |

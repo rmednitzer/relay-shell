@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-14
+- Note (2026-12-24): Recheck after write-ahead logging as well as the execution queue.
 
 ## Context
 
@@ -230,3 +231,13 @@ strict script's plain `cd /dir` is followed only when the script itself runs `se
   changes classification for every deployment (ADR 0003, ADR 0013); out of scope here.
 - **Refuse calls with unbound references.** Safer, but many legitimate commands contain a
   variable or a missing optional file; showing them to the approver leaves the decision there.
+
+## 2026-12-24 — Intent before dispatch
+
+The wait in UCA-2 can also occur during an optional intent append. Keep the
+check on admission to the execution lane. If that check passes and the relay
+writes an intent, check the bound files again before starting work. This
+applies to both [writer modes](0019-shared-audit-chain.md). A stale result
+leaves the token spent. The final check still cannot make reading and
+executing a file atomic. See
+`tests/test_confirm_content_binding.py::test_confirmed_file_is_rechecked_after_intent`.

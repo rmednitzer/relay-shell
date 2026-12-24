@@ -49,8 +49,10 @@ it does.
 
 Audit records describe completed, denied and cancelled calls; a process crash can leave an
 execution without a completion record, and opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an
-intent record before each execution. A failing audit sink marks the relay degraded while calls
-continue. The hash chain is keyless and cannot stop a writer from recomputing it; integrity
+intent record before each execution. For slow storage, [optional audit offloading](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+lets the event loop serve other requests while each tool waits for its write.
+A failing audit sink marks the relay degraded while calls continue.
+The hash chain is keyless and cannot stop a writer from recomputing it. Integrity
 needs independently retained off-host evidence. See the
 [audit lifecycle](docs/architecture.md#request-lifecycle) and
 [`docs/audit-shipper.md`](docs/audit-shipper.md).
