@@ -22,6 +22,7 @@ ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
 SBOM = yaml.safe_load((WORKFLOWS / "sbom.yml").read_text(encoding="utf-8"))
+REHEARSAL = yaml.safe_load((WORKFLOWS / "release-rehearsal.yml").read_text(encoding="utf-8"))
 DOCS = yaml.safe_load((WORKFLOWS / "docs.yml").read_text(encoding="utf-8"))
 PIP_INSTALL = re.compile(r"\bpip install\b")
 
@@ -77,6 +78,36 @@ def test_jobs_with_oidc_or_write_tokens_install_nothing(workflow: dict[str, Any]
 def test_release_build_job_has_no_oidc_or_write_permission() -> None:
     perms = RELEASE["jobs"]["build"]["permissions"]
     assert perms == {"contents": "read"}
+
+
+@pytest.mark.parametrize(
+    "workflow", [RELEASE, SBOM, REHEARSAL], ids=["release", "sbom", "rehearsal"]
+)
+def test_release_jobs_cannot_read_or_write_actions_caches(workflow: dict[str, Any]) -> None:
+    """Cache tokens are scoped separately from GITHUB_TOKEN, even without actions/cache."""
+    assert workflow.get("cache-mode") == "none"
+    for name, job in workflow["jobs"].items():
+        assert job.get("cache-mode", workflow["cache-mode"]) == "none", name
+
+
+@pytest.mark.parametrize("name", ["rehearse", "cross-version"])
+def test_rehearsal_checks_runner_cache_mode_before_checkout(name: str) -> None:
+    job = REHEARSAL["jobs"][name]
+    first = _steps(job)[0]
+    # Check the runner's value before a checkout or action can change the environment.
+    for scope in (REHEARSAL, job, first):
+        assert "ACTIONS_CACHE_MODE" not in scope.get("env", {})
+    assert "if" not in first and not first.get("continue-on-error")
+    assert "run" in first
+    for mode in (None, "", "read", "write", "write-only", "none"):
+        result = subprocess.run(
+            ["bash", "-e", "-c", first["run"]],
+            env={} if mode is None else {"ACTIONS_CACHE_MODE": mode},
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        assert (result.returncode == 0) == (mode == "none"), mode
 
 
 def test_release_builds_without_fetching_an_unpinned_backend() -> None:
@@ -318,7 +349,7 @@ def test_each_development_profile_is_installed_into_its_own_interpreter() -> Non
 
 
 def test_release_rehearsal_sets_up_each_interpreter_once() -> None:
-    jobs = yaml.safe_load((WORKFLOWS / "release-rehearsal.yml").read_text())["jobs"]
+    jobs = REHEARSAL["jobs"]
     versions = [
         str(step["with"]["python-version"])
         for step in _steps(jobs["cross-version"])

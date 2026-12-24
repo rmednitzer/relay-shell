@@ -9,6 +9,8 @@ on:
 permissions:
   contents: read
 
+# Match the release and SBOM token scope, including on pushes to main.
+cache-mode: none
 
 # Coalesce initial PR attempts; isolate reruns and retain non-PR evidence.
 concurrency:
@@ -28,6 +30,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-26.04]
     timeout-minutes: 15
     steps:
+      - name: Verify that Actions caching is disabled
+        run: test "${ACTIONS_CACHE_MODE:-}" = none
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -61,6 +65,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
+      - name: Verify that Actions caching is disabled
+        run: test "${ACTIONS_CACHE_MODE:-}" = none
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
