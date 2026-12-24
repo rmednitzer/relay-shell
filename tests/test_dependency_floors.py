@@ -53,13 +53,21 @@ def test_declared_floors_cover_what_dependencies_require(package: str) -> None:
         )
 
 
-def test_starlette_floor_covers_security_fixes() -> None:
-    # A wheel install does not read the repository locks. The SDK still
-    # accepts versions predating the form and routing fixes in 1.11.0 through 1.11.2.
-    starlette = _declared()["starlette"]
-    floor = _floor(starlette)
-    assert floor is not None and floor >= Version("1.11.2")
-    assert Version(version("starlette")) in starlette.specifier
+@pytest.mark.parametrize(
+    ("package", "minimum"),
+    [
+        ("mcp", "2.4.0"),  # Public clients can revoke without sending a secret.
+        ("pydantic", "2.14.2"),  # JSON and aliased field validation fixes.
+        ("starlette", "1.11.2"),  # Form parsing and routing fixes.
+        ("anyio", "4.14.2"),  # TLS hostname and worker fixes.
+    ],
+)
+def test_wheel_requirements_cover_runtime_fixes(package: str, minimum: str) -> None:
+    # A wheel install can resolve versions independently of the profile locks.
+    requirement = _declared()[package]
+    floor = _floor(requirement)
+    assert floor is not None and floor >= Version(minimum)
+    assert Version(version(package)) in requirement.specifier
 
 
 def test_http_extra_is_an_empty_alias() -> None:

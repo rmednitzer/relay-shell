@@ -69,6 +69,10 @@ type safety, and how much transport/auth code we own versus delegate.
     unless given another, so signed approval passes its own; older releases lack that
     argument, and the supported range moves to `asyncssh>=2.25.0,<3`. `mcp` stays at
     `>=2,<3`.
+  - On 2026-12-24 the supported range moves to `mcp>=2.4.0,<3`. The tested
+    pin stays at 2.4.0. SDKs 2.2.0 and 2.3.0 return HTTP 400 when a public
+    client omits the client secret on revocation. Check both the response
+    and token removal in `tests/test_oauth_resource.py` on each SDK update.
 
 ## Rejected
 
