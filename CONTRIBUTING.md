@@ -105,7 +105,10 @@ Keep an `id` for the previous bookmark when renaming a heading. Run both
 checks. The strict build validates Markdown links. The site check resolves
 local links, navigation, downloads and fragments against the rendered files.
 It also checks the repository link, the theme's automatic statistics hook
-and copied templates. It does not execute JavaScript.
+and copied templates. The same command compares generated JavaScript with
+the installed UI wheel's file list and SHA-256 digests, checks the bundle
+and search worker URLs on every page and resolves each search result.
+Run it in the same environment as the build. It does not execute JavaScript.
 
 After a theme or generator change, run
 `.venv-docs/bin/zensical serve --config-file mkdocs.yml`. Open a

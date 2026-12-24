@@ -7,6 +7,9 @@ packages must not hold the OIDC/write token, tooling must be hash-locked, and a
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -433,6 +436,112 @@ def test_docs_check_runs_before_upload() -> None:
     assert steps[upload]["with"]["path"] == "site"
 
 
+def _search_markup(prefix: str) -> str:
+    config = {"base": prefix, "search": f"{prefix}/assets/javascripts/workers/search.test.js"}
+    return (
+        f'<script id="__config" type="application/json">{json.dumps(config)}</script>'
+        f'<script src="{prefix}/assets/javascripts/bundle.test.js"></script>'
+    )
+
+
+def _docs_check(tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    # The development profile does not install the docs toolchain. Supply a
+    # minimal wheel record to the isolated script without importing theme code.
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import runpy, sys; sys.path.insert(0, 'packages'); "
+            "runpy.run_path(sys.argv[1], run_name='__main__')",
+            ROOT / "scripts/check_docs_site.py",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
+@pytest.fixture
+def docs_site(tmp_path: Path) -> Path:
+    site = tmp_path / "site"
+    info = tmp_path / "packages/zensical_ui-1.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Name: zensical-ui\nVersion: 1\n", encoding="utf-8")
+    records = []
+    for name in ("bundle.test.js", "workers/search.test.js"):
+        script = site / "assets/javascripts" / name
+        script.parent.mkdir(parents=True, exist_ok=True)
+        data = name.encode()
+        script.write_bytes(data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        records.append(
+            f"zensical_ui/templates/assets/javascripts/{name},sha256={digest},{len(data)}"
+        )
+    (info / "RECORD").write_text("\n".join(records) + "\n", encoding="utf-8")
+    link = '<a href="https://example.org/" class="md-source">Repository</a>'
+    canonical = '<link rel="canonical" href="https://docs.example.org/project/">'
+    (site / "index.html").write_text(
+        canonical + '<h1 id="home">Home</h1>' + link + _search_markup("."), encoding="utf-8"
+    )
+    (site / "guide").mkdir()
+    (site / "guide/index.html").write_text(link + _search_markup(".."), encoding="utf-8")
+    (site / "404.html").write_text(link + _search_markup("/project"), encoding="utf-8")
+    items = [{"location": url, "title": "Example", "text": ""} for url in ("", "#h%6Fme", "guide/")]
+    index = {"config": {"separator": " "}, "items": items}
+    (site / "search.json").write_text(json.dumps(index), encoding="utf-8")
+    return site
+
+
+@pytest.mark.parametrize(
+    ("target", "before", "after", "error"),
+    [
+        ("assets/javascripts/workers/search.test.js", "", None, "JavaScript inventory"),
+        ("assets/javascripts/bundle.test.js", "bundle", "changed", "JavaScript digest"),
+        ("extra.js", "", "unexpected", "JavaScript inventory"),
+        ("index.html", "./assets/", "https://example.org/assets/", "Unexpected search"),
+        ("index.html", 'src="./assets/', 'src="https://example.org/', "Unexpected search"),
+        ("index.html", "<h1", '<div id="__config"></div><h1', "Unexpected search"),
+        ("guide/index.html", "../assets/javascripts/workers", "../elsewhere", "Unexpected search"),
+        ("404.html", "/project/assets/", "//example.org/assets/", "Unexpected search"),
+        ("index.html", '"base": "."', '"base": ".."', "Unexpected search"),
+        ("index.html", "__config", "unused", "Unexpected search"),
+        ("index.html", "<h1", '<base href="https://example.org/"><h1', "Unexpected base"),
+        ("index.html", "<h1", '<div id="home"></div><h1', "Missing or ambiguous target"),
+        ("search.json", "", None, "Missing or invalid search index"),
+        ("search.json", "{", "!", "Missing or invalid search index"),
+        ("search.json", '"items"', '"unused"', "Missing or empty search result list"),
+        ("search.json", '"separator"', '"unused"', "Missing or invalid search separator"),
+        ("search.json", '"title"', '"unused"', "Invalid search content"),
+        ("search.json", '"text": ""', '"text": "", "path": 0', "Invalid search path"),
+        ("search.json", '"text": ""', '"text": "", "tags": [1]', "Invalid search tags"),
+        ("search.json", "#h%6Fme", "#missing", "Missing or ambiguous target"),
+        ("search.json", "#h%6Fme", "https://example.org/", "Missing or ambiguous target"),
+        ("search.json", "#h%6Fme", "../", "Missing or ambiguous target"),
+        ("search.json", "#h%6Fme", "guide/", "Invalid or duplicate search location"),
+        ("search.json", '"guide/"', "null", "Invalid or duplicate search location"),
+        ("search.json", "guide/", "#home", "Rendered page missing"),
+    ],
+)
+def test_docs_check_search(
+    docs_site: Path, target: str, before: str, after: str | None, error: str
+) -> None:
+    path = docs_site / target
+    if after is None:
+        path.unlink()
+    elif not before:
+        path.write_text(after, encoding="utf-8")
+    else:
+        text = path.read_text(encoding="utf-8")
+        assert before in text
+        path.write_text(text.replace(before, after, 1), encoding="utf-8")
+    result = _docs_check(docs_site.parent)
+    assert result.returncode == 1
+    assert result.stderr.startswith(error), result.stderr
+
+
 @pytest.mark.parametrize(
     ("path", "markup", "error"),
     [
@@ -482,21 +591,16 @@ def test_docs_check_runs_before_upload() -> None:
         ("404.html", "", "Missing repository link: site/404.html"),
     ],
 )
-def test_docs_check_rendered_html(tmp_path: Path, path: str, markup: str, error: str) -> None:
-    site = tmp_path / "site"
-    page = site / path
-    page.parent.mkdir(parents=True)
-    link = '<a href="https://example.org/" class="md-source">Repository</a>'
-    canonical = '<link rel="canonical" href="https://docs.example.org/project/">'
-    (site / "index.html").write_text(canonical + '<h1 id="home">Home</h1>' + link, encoding="utf-8")
-    page.write_text(link + markup if markup else "", encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-I", ROOT / "scripts/check_docs_site.py"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def test_docs_check_rendered_html(docs_site: Path, path: str, markup: str, error: str) -> None:
+    page = docs_site / path
+    page.parent.mkdir(parents=True, exist_ok=True)
+    if path == "index.html" or not markup:
+        link = '<a href="https://example.org/" class="md-source">Repository</a>'
+        page.write_text(link + markup if markup else "", encoding="utf-8")
+    else:
+        with page.open("a", encoding="utf-8") as output:
+            output.write(markup)
+    result = _docs_check(docs_site.parent)
     if error:
         assert result.returncode == 1
         assert result.stderr.strip() == error

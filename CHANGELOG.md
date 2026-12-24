@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The documentation build checks generated JavaScript against the installed
+  UI wheel and verifies search worker URLs, guide coverage and result links.
 - Clarified the public OAuth request body limit and added routing checks
   at 64,000 and 64,001 bytes (A14-D10). Only comments changed in the
   Caddyfile. `--verify-deploy` can report this as drift. Review the diff
