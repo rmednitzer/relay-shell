@@ -159,7 +159,23 @@ def test_redact_kills_kv_pair(nonce: int, keyword: str, sep: str) -> None:
     assert secret not in out, f"secret survived in {shape!r}: {secret!r} -> {out!r}"
 
 
-# --- redact: never removes shell syntax (PATTERNS_VERSION 19) ----------------
+@given(
+    nonce=st.integers(min_value=0, max_value=10**18),
+    prefix=st.sampled_from(["htpasswd -nb user ", "wpa_passphrase ssid ", "curl -b sid="]),
+    quote=st.sampled_from(["", "'", '"']),
+    suffix=st.sampled_from(["; pwd", "|cat", "&&id", ">out", "\nprintf done", "$(id)"]),
+)
+def test_positional_password_keeps_the_following_command(
+    nonce: int, prefix: str, quote: str, suffix: str
+) -> None:
+    value = _marker(nonce)
+    command = prefix + quote + value + quote + suffix
+    expected = prefix.removesuffix("sid=") + patterns.REDACTION_PLACEHOLDER + suffix
+    assert redact(command) == expected
+    assert redact(expected) == expected
+
+
+# --- redact: never removes shell syntax (PATTERNS_VERSION 19 onward) ---------
 #
 # Commands built from secret prefixes, shell syntax, words and balanced quoted
 # strings without syntax inside: every `;` `&` `|` `<` `>` `(` `)` backtick `$`
@@ -189,6 +205,12 @@ _SHELL_BLOCKS = st.sampled_from(
         "ssh-keygen -N ",
         "smbclient -U u%",
         "curl -u u:",
+        "curl -b sid=",
+        "htpasswd -nb alice ",
+        "wpa_passphrase ssid ",
+        "echo alice:",
+        " | chpasswd",
+        " | sudo -S id",
         "https://u:",
         "redis://:",
         "@h",

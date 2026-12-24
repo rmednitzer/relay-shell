@@ -53,6 +53,7 @@ host and enabled integration checks:
 # Ubuntu 24.04 / CPython 3.12 example; use python3.14 and the
 # development-py3.14.txt lock together on Ubuntu 26.04.
 python3.12 -m venv .venv && . .venv/bin/activate
+python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
 python -m pip install --only-binary=:all: --require-hashes -r requirements/development-py3.12.txt
 python -m pip install --no-deps --no-build-isolation -e ".[dev]"
 python -m pip check
@@ -78,10 +79,43 @@ pre-commit install            # set up the git hook
 pre-commit run --all-files    # one-time sweep
 ```
 
-The hooks are advisory locally; CI runs the same ruff and mypy gates directly.
+The hooks are advisory locally. CI runs the same ruff and mypy gates directly.
+
+### Documentation build
+
 Documentation validation runs on every PR and is required by the CI aggregate.
-To reproduce it locally, install `requirements-docs.txt` in a separate venv and run
-`mkdocs build --strict`. PR runs cannot upload or deploy Pages artifacts.
+To reproduce the Pages build, use a fresh Python 3.12 environment at the
+repository root, separate from the development profile.
+
+```bash
+python3.12 -m venv .venv-docs
+.venv-docs/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
+.venv-docs/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-docs.txt
+.venv-docs/bin/python -m pip check
+.venv-docs/bin/zensical build --config-file mkdocs.yml --clean --strict
+.venv-docs/bin/python -I scripts/check_docs_site.py
+```
+
+Zensical reads the existing `mkdocs.yml` and writes the site to `site/`.
+Keep an `id` for the previous bookmark when renaming a heading. Run both
+checks. The strict build validates Markdown links. The site check resolves
+local links, navigation, downloads and fragments against the rendered files.
+It also checks the repository link, the theme's automatic statistics hook
+and copied templates. It does not execute JavaScript.
+
+After a theme or generator change, run
+`.venv-docs/bin/zensical serve --config-file mkdocs.yml`. Open a
+fresh browser profile with the network panel recording. Reload the overview,
+search for `operation_confirm` and follow the result to the tool reference.
+Check the mobile menu and the repository and edit link destinations.
+Reopen a few old bookmarks several times from other pages. After the page
+finishes loading, the heading should remain visible below the header.
+Before following an external link, all page and search requests should stay
+on the preview origin. Stop publication on any unexpected request or broken link.
+
+If a wheel or hash is missing, check the lock against its input and upstream release.
+See [the lock refresh procedure](docs/runbook.md#refresh-the-dependency-locks).
+PR runs cannot upload or deploy Pages artifacts.
 
 A green local loop is the bar before pushing. If a check fails only in CI,
 compare the revision, locked dependencies, OS,

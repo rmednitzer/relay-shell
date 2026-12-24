@@ -1,11 +1,12 @@
 """End-to-end: launch the server as a subprocess and speak MCP over stdio.
 
-This exercises the real transport, the FastMCP wiring, the audited runner, and
+This exercises the real transport, the MCPServer wiring, the audited runner, and
 an actual tool call - no mocks.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -15,22 +16,27 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from relay_shell import __version__
+
 
 @pytest.mark.asyncio
 async def test_stdio_initialize_list_and_call(tmp_path: Path) -> None:
-    env = dict(os.environ)
-    env.update(
-        {
-            "RELAY_SHELL_TRANSPORT": "stdio",
-            "RELAY_SHELL_AUDIT_PATH": str(tmp_path / "audit.jsonl"),
-            "RELAY_SHELL_POLICY_MODE": "open",
-            "RELAY_SHELL_SSH_CONFIG": str(tmp_path / "no_cfg"),
-        }
+    # Keep a developer's service settings and working-directory .env out of
+    # the subprocess. The SDK supplies a minimal platform environment.
+    env = {
+        name: os.environ[name]
+        for name in ("COVERAGE_PROCESS_START", "COVERAGE_FILE", "PYTHONPATH", "TMPDIR")
+        if name in os.environ
+    }
+    env["RELAY_SHELL_AUDIT_PATH"] = str(tmp_path / "audit.jsonl")
+    env["RELAY_SHELL_SSH_CONFIG"] = str(tmp_path / "no_cfg")
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "relay_shell"], env=env, cwd=tmp_path
     )
-    params = StdioServerParameters(command=sys.executable, args=["-m", "relay_shell"], env=env)
 
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-        await session.initialize()
+        initialized = await session.initialize()
+        assert initialized.server_info.version == __version__
 
         listed = await session.list_tools()
         names = {t.name for t in listed.tools}
@@ -42,9 +48,12 @@ async def test_stdio_initialize_list_and_call(tmp_path: Path) -> None:
         info_text = "".join(
             block.text for block in info.content if getattr(block, "type", "") == "text"
         )
-        assert '"name": "relay-shell"' in info_text
-        assert '"policy_mode": "open"' in info_text
-        assert '"runtime"' in info_text
+        state = json.loads(info_text)
+        assert state["name"] == "relay-shell"
+        assert state["version"] == initialized.server_info.version
+        assert state["transport"] == "stdio" and state["policy_mode"] == "open"
+        assert state["confirm"]["tier3"] is False
+        assert "runtime" in state and not state["audit"]["degraded"]
 
         # The command (an argument) is deliberately audited; the OUTPUT body is
         # not - only its hash. Use a value that appears solely in the output.
@@ -63,3 +72,8 @@ async def test_stdio_initialize_list_and_call(tmp_path: Path) -> None:
     # Stdio has no authenticated OAuth principal to attribute.
     records = [json.loads(line) for line in audit.splitlines()]
     assert all(record.get("client_id", "") == "" for record in records)
+    assert [record["tool"] for record in records] == ["server_info", "shell_exec"]
+    for record, output in zip(records, (info_text, out), strict=True):
+        body = output.encode("utf-8")
+        assert record["output_len"] == len(body)
+        assert record["output_sha256"] == hashlib.sha256(body).hexdigest()

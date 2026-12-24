@@ -7,6 +7,8 @@
   `stateless_http` and `json_response` are `run()` keyword arguments
   (`http_transport_kwargs()` in `server.py`), not constructor arguments. The
   `mcp.server.auth.provider` and `mcp.shared.auth` targets are unchanged.
+- Note (2026-12-23): for SDK 2.4, use the [current validation targets](#validation-outcome-2026-12-23)
+  in place of the original FastMCP and client-identity checks below.
 
 ## Context
 
@@ -285,16 +287,62 @@ recommended next item); they are registered in the engagement pack §7 and
 deferred to `BACKLOG.md` / runbook §7. No security regression; the ADR 0002
 boundary and ADR 0003 tier semantics are unchanged.
 
+## Validation outcome (2026-12-23)
+
+Compared the source at `8b5ffb0` and the local changes with the locked
+CPython 3.12 and 3.14 environments. The checks used `mcp==2.4.0` and
+`asyncssh==2.25.0`. The two transports exposed the same 22 tools. Stdio
+discovery also returned two resources, one resource template and the
+`operating_guide` prompt. The example configuration and deployment defaults
+matched all 49 application settings. This was local validation. A release
+or deployment requires separate verification.
+
+For the current SDK, check the following interfaces in steps 1 and 3.
+
+- Use `MCPServer.list_tools()` and check `version`, `instructions`, `auth`
+  and `auth_server_provider` on the constructor. Check HTTP options on
+  `run_streamable_http_async` and exercise the real transport.
+- `Context.request_id` is correlation data. `Context.client_id` is absent.
+  Verify that `_ctx_ids` takes identity only from the authentication
+  middleware's `get_access_token()` and leaves it empty without OAuth.
+- Compare the nine provider methods listed above to `FileOAuthProvider`.
+  The additional `exchange_identity_assertion` hook inherits the SDK's
+  unsupported-grant response. Check the client, authorization and token
+  fields against their SDK models.
+- Check SSH options on `SSHClientConnectionOptions.prepare` and the
+  `namespace` parameter on `validate_sshsig`. Run the integration and signed
+  confirmation tests as well as inspecting signatures.
+
+The locations refer to the baseline. Resolutions below are in source,
+pending integration. No PR number has been assigned.
+
+| Priority | Baseline location | Finding and resolution |
+|---|---|---|
+| P1 | `src/relay_shell/redaction.py:445`, `server.py:916` | Masking a long value could hide an unscanned tail. Signature mode now requires a complete scan before issuing a token (ADR 0015). |
+| P1 | `docs/deployment.md:385,1027` | Repeating the setup or backup example could truncate evidence. Inspect the active log and create a unique private archive. |
+| P2 | `.github/workflows/docs.yml:50` | Documentation builds resolved unpinned transitive packages. SC-4 adds a separate reviewed lock, wheel hashes and a strict audit. |
+| P2 | `.github/workflows/sbom.yml:140,161–167` | An offline rehearsal found local build paths in both inventories. Use the wheel filename and verify the digest in both formats before upload. |
+| P2 | `mkdocs.yml:15–22` | The theme requested repository data on page load. An ordinary link removes the trigger. Check the rendered HTML and browser requests (runbook §7.4). |
+| P2 | `src/relay_shell/redaction.py:362` | Some positional passwords and inline cookies were visible. AU-6r adds command-specific masking with near-miss tests. |
+| P2 | `src/relay_shell/verifier.py:154,174` | Text normalization and marker stripping could hide changes. Compare exact line endings and strip only the installer marker line. |
+| P2 | `src/relay_shell/notices.py:180`, `docs/deployment.md:373` | A scanned host key still needs independent verification. Client secrets can be present in the registration store. Corrected both instructions. |
+| P3 | `src/relay_shell/__main__.py:57`, `server.py:1427` | The CLI lacked a version query and discovery omitted the package version. Compare `--version`, discovery and `server_info` in the same environment. |
+| P3 | `src/relay_shell/server.py:1710` | Session acknowledgements counted characters as bytes. A UTF-8 PTY test covers the correction. |
+| P3 | `tests/test_deploy_packaging.py:101` | A restrictive umask changed the fixture's starting mode. The test now sets and checks the intended mode. |
+| P3 | `docs/deployment.md:785–797` | Clarified the limits of Windows command classification and the difference between returned text and audited output metadata. |
+| P3 | `docs/runbook.md:563`, `docs/adr/0002-no-sandbox-full-access.md:25` | Retain bookmarks when changing these headings. A missing section target now fails the strict site build. |
+| P3 | `docs/adr/0005-codebase-validation.md:42–46`, `docs/runbook.md:103` | Updated SDK identity checks and distinguished tool-call records from syscall events. |
+
 ## Consequences
 
 - The runbook §2 audit pass is a concrete, repeatable procedure rather than a
   free-form review: re-run steps 1-4; deviations become a finding row in this
   table format.
 - Each `mcp` SDK bump triggers a fresh §2 pass (the step-3 symbol set is the
-  diff target). The most recent outcome appended here is 2026-06-21 (then
-  `mcp==1.27.2`); later bumps are listed in [ADR 0001](0001-runtime-and-sdk.md)
-  and later passes are recorded in the dated reports under `audit/`. The current
-  pins are in `requirements.txt` and `pyproject.toml`.
+  diff target). [ADR 0001](0001-runtime-and-sdk.md) records dependency
+  changes. Dated engagement reports live under `audit/`. See the
+  [profile locks](https://github.com/rmednitzer/relay-shell/tree/main/requirements)
+  for tested versions and `pyproject.toml` for the supported ranges.
 - Each subsequent ADR landing should record its own validation outcome in the
   same format (terse findings table, severity, resolution), so the audit trail
   of *decisions* and of *executions* stay symmetrical.

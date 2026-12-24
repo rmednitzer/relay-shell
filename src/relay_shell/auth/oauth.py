@@ -60,9 +60,8 @@ __all__ = [
 _log = logging.getLogger("relay_shell.auth")
 _SCOPES = ["mcp:tools"]
 _REFRESH_PREFIX = "refresh:"
-# Secrets (access / refresh tokens, authorization codes) are stored under the
-# SHA-256 of the secret, never the secret itself, so a copy of the state directory
-# (a backup, a stray file read) does not yield usable bearer credentials.
+# Token and code stores use SHA-256 keys. This does not cover the separate
+# registration store, which can contain client secrets. Protect all backups.
 _HASH_PREFIX = "sha256:"
 # What `secrets.token_urlsafe` can produce. A presented secret outside this set is
 # never looked up: it could otherwise be a *stored key* (`sha256:<hex>`,
@@ -70,12 +69,12 @@ _HASH_PREFIX = "sha256:"
 # `\Z`, not `$`: `$` also matches before a trailing newline, so `"token\n"` would pass.
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,512}\Z")
 # Marker left when a refresh token is rotated away (A14-A11b). Keyed like a hashed record
-# (`sha256:spent:<hash>`), so the legacy-record migration leaves it alone, and it carries the
-# spent token's own `expires_at`, so the ordinary expiry purge removes it.
+# (`sha256:spent:<hash>`), so the legacy-record migration leaves it alone. Rotation
+# extends retained markers to the new family's expiry, subject to the per-client cap.
 _SPENT_PREFIX = _HASH_PREFIX + "spent:"
 # A rotated-out refresh token presented again within this many seconds is treated as a
-# benign race (two requests loaded the same token, or a retry crossed the rotation) and
-# only refused; later it is treated as theft of a rotated token and revokes the client.
+# possible race and only refused. A later replay with a matching marker revokes
+# the client's tokens. The registration remains.
 _REUSE_GRACE_SECONDS = 10
 _MAX_SPENT_PER_CLIENT = 64
 
@@ -253,7 +252,7 @@ class FileOAuthProvider(OAuthAuthorizationServerProvider):  # type: ignore[type-
         self._lock = asyncio.Lock()
 
     def _migrate_secret_storage(self) -> None:
-        """Rewrite pre-hashing records so no raw secret stays on disk (idempotent).
+        """Migrate raw tokens and codes to hashed keys, leaving client records alone.
 
         Records written before secrets were hashed are keyed by the raw token / code
         (refresh tokens as ``refresh:<raw>``) and repeat it in a ``token`` / ``code``
@@ -583,10 +582,9 @@ class FileOAuthProvider(OAuthAuthorizationServerProvider):  # type: ignore[type-
     def _detect_refresh_reuse(self, records: dict[str, Any], raw: str, client_id: str) -> None:
         """Revoke a client's tokens when a rotated-out refresh token comes back.
 
-        Rotation makes every refresh token single-use, so a spent one reappearing later
-        means two parties hold it: the legitimate client and whoever copied it. The
-        previous access token would otherwise stay valid until it expires. Called with the
-        provider lock held and the token store already loaded.
+        A late replay can indicate theft or a delayed retry. The response is the
+        same while the spent marker exists. The provider lock is held and the
+        token store is already loaded.
         """
         spent = records.get(_SPENT_PREFIX + sha256_hex(raw))
         if not isinstance(spent, dict) or spent.get("client_id") != client_id:
@@ -675,6 +673,8 @@ class FileOAuthProvider(OAuthAuthorizationServerProvider):  # type: ignore[type-
             return self._issue(client.client_id or "", effective, resource=resource)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        # Explicit revocation only removes this token. Refresh reuse detection
+        # above can revoke all of a client's tokens (docs/auth.md, sections 5 and 8).
         async with self._lock:
             tokens = self._tokens.load()
             raw = getattr(token, "token", "")

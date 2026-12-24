@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `relay-shell --version` and `python -m relay_shell --version` identify the
+  local package without loading settings or opening the audit log. Run
+  version and validation commands separately.
 - Release-trust evidence for v0.6.0: tag object, target commit and signer, the
   first release run under the SC-2 job order, PyPI digest checks, package and SBOM
   attestations, and a byte-identical local rebuild of both distributions
@@ -38,11 +41,49 @@ All notable changes to this project are documented here. The format follows
 - Development requires `cryptography>=51.0.1,<52` (was `>=50.0.0,<51`).
 - Refreshed tested pins: `mcp` 2.3.0 to 2.4.0, `asyncssh` 2.24.2 to 2.25.0, `starlette`
   1.10.0 to 1.11.1, `uvicorn` 0.55.0 to 0.58.0, `cryptography` 50.0.2 to 51.0.1, `ruff`
-  0.17.6 to 0.17.8, `mypy` 2.4.1 to 2.5.0 and `mkdocs-material` 9.8.2 to 9.8.3, with every
-  hashed lock regenerated.
+  0.17.6 to 0.17.8 and `mypy` 2.4.1 to 2.5.0, with every hashed lock regenerated.
+- Zensical now builds the documentation from the existing Markdown and
+  `mkdocs.yml`. This removes `ghp-import` and `mergedeep` from the build.
+  Pages use standard navigation to preserve bookmarks. The build also
+  checks the rendered navigation, downloads and section links (DOC-7).
+- The installation guide distinguishes root access through host grants from
+  the service account that starts the relay. The installer now points out
+  the transport setting to check before starting the HTTP service.
+- The SSH warning now calls for independent fingerprint verification. The
+  logrotate template clarifies the append-only gap during rotation. That
+  comment change alone will show as drift against the previous template.
+
+### Fixed
+
+- MCP discovery and legacy initialization now report the same package
+  version as `server_info`.
+- `session_send` reports the UTF-8 bytes sent, including any appended
+  newline. The audit field `data_len` still counts input characters.
+- `--verify-deploy` reports changed line endings and malformed Caddyfile
+  markers as drift. Only the exact installer marker line is optional.
+- The installer permission test now exercises its intended directory mode
+  even under a restrictive umask.
 
 ### Security
 
+- Patterns version 20 masks common positional passwords and inline cookies
+  in audit records and approval challenges (AU-6r). See the [limits](SECURITY.md).
+  Classification, default open access and host privileges are unchanged.
+- Patterns version 21 keeps curl destinations visible when a value looks
+  like a cookie flag and still masks a following inline cookie.
+- Opt-in signature approval refuses a plan before issuing a token if any
+  command, input or target exceeds the redaction scan window. A long masked
+  value could previously conceal an unscanned tail. Token-only confirmation
+  is unchanged ([ADR 0015](docs/adr/0015-signed-operator-approval.md)).
+- The documentation build now installs only hash-verified wheels from a separate
+  Python 3.12 lock. Renovate tracks the lock and the dependency audit checks it
+  independently of the runtime (SC-4).
+- The documentation site keeps its repository links without requesting
+  GitHub statistics on page load. The build checks for that request trigger,
+  copied theme templates and broken section links (DOC-7).
+- CycloneDX release inventories now use a relative wheel name. Both formats
+  retain the checked wheel digest. An unexpected local file URL or a failed
+  schema check stops the SBOM job before upload.
 - asyncssh 2.25.0 fixes eleven advisories. Those that touch the client side include
   mixed-case host names bypassing negated host patterns (GHSA-c7x7-m4m3-wvxj), invalid CIDR
   host patterns being ignored (GHSA-hf67-vj7r-xhvm) and repeated token expansion across

@@ -8,9 +8,13 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for **complet
 SSH operation**: local commands and scripts, interactive PTY sessions, fleet operation over
 SSH, SFTP transfers and port forwards. Current release: **[v0.6.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.6.0)** (2026-12-15).
 
-It is operator infrastructure for hosts you own and administer. It runs with the privileges
-of its service account, with no sandbox, and it is **open by default**: with the default
-settings no command is refused for what it does. What it adds is a record and a warning:
+**Full host administration is intentional.** The reference service runs under
+a dedicated account and uses host-authorized `sudo` for root operations.
+The installer grants no additional privileges. The default policy is `open`
+and there is no internal sandbox. Treat access to an administrator relay as
+root access. A narrower account, command restrictions and confirmation are
+operator choices. Start with the [deployment guide](deployment.md) and
+[verify effective access](deployment.md#3-systemd) from the client.
 
 - **Per-call audit:** one JSON line with the redacted arguments, the output's SHA-256
   and length (never its body), the exit code, the client and the assessed tier; an optional

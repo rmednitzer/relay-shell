@@ -20,7 +20,7 @@ name: sbom
 # attested SBOM as a workflow artifact and nothing else; an immutable release
 # cannot take late assets.
 #
-# The SBOM lists name, version and PURL per component. Transitive dependencies are
+# The SBOM lists names, versions and PURLs where available. Transitive dependencies are
 # installed from a complete runtime profile for new tags. Historical signed tags
 # without profile files retain their direct-constraint recovery path; the SBOM
 # records actual installed distributions in either case.
@@ -152,8 +152,11 @@ jobs:
         env:
           TAG_NAME: ${{ steps.tag.outputs.name }}
         run: |
-          OUT_JSON="relay-shell-${TAG_NAME}.cdx.json"
-          OUT_XML="relay-shell-${TAG_NAME}.cdx.xml"
+          set -euo pipefail
+          # Keep the raw documents outside the upload paths, even on failure.
+          staging=$(mktemp -d "$RUNNER_TEMP/sbom.XXXXXXXX")
+          OUT_JSON="$staging/relay-shell-${TAG_NAME}.cdx.json"
+          OUT_XML="$staging/relay-shell-${TAG_NAME}.cdx.xml"
           # `--of JSON` / `--of XML` select the format and `-o` the output file.
           # The spec version is pinned explicitly (`--sv 1.5`): the generator's
           # own default moved to 1.6 in 7.x, and 1.5 is held for SIEM
@@ -170,23 +173,103 @@ jobs:
             --output-reproducible \
             -o "$OUT_XML" \
             .sbom-venv/bin/python
-          # Sanity: the SBOM must contain the relay-shell component and
-          # the version that triggered the workflow.
-          .sbom-tool/bin/python - "$OUT_JSON" "$TAG_NAME" <<'PY'
-          import json, sys
+          # Keep this check with the workflow. A signed historical tag can
+          # predate both the runtime lock and today's repository helpers.
+          .sbom-tool/bin/python -I - "$OUT_JSON" "$OUT_XML" "$TAG_NAME" <<'PY'
+          import hashlib, json, re, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
           from packaging.version import Version
-          path, tag = sys.argv[1], sys.argv[2]
-          data = json.load(open(path))
-          if data.get("specVersion") != "1.5":
+
+          json_path, xml_path, tag = sys.argv[1:]
+          data = json.loads(Path(json_path).read_bytes())
+          xml = ET.parse(xml_path).getroot()
+          namespace = "http://cyclonedx.org/schema/bom/1.5"
+          if data.get("specVersion") != "1.5" or xml.tag != f"{{{namespace}}}bom":
               raise SystemExit("SBOM_SPEC_REFUSED")
-          comps = {c.get("name"): c.get("version") for c in data.get("components", [])}
+          components = data.get("components", [])
+          comps = {c["name"]: c["version"] for c in components}
           if "mcp" not in comps:
               raise SystemExit("SBOM_RUNTIME_REFUSED")
           rs = comps.get("relay-shell") or comps.get("relay_shell")
           if rs is None or Version(rs) != Version(tag.removeprefix("v")):
               raise SystemExit("SBOM_RELEASE_IDENTITY_REFUSED")
-          print(f"SBOM OK: relay-shell={rs}, components={len(comps)}")
+
+          # A local pip install records an absolute file URI (PEP 610).
+          # --output-reproducible does not remove it. Only the installed
+          # project may supply this reference, never a dependency.
+          xml_components = xml.findall("./{*}components/{*}component")
+          inventory = sorted((c["name"], c["version"]) for c in components)
+          if inventory != sorted(
+              (c.findtext("{*}name"), c.findtext("{*}version")) for c in xml_components
+          ):
+              raise SystemExit("SBOM_COMPONENTS_REFUSED")
+          projects = [c for c in components if c["name"] in ("relay-shell", "relay_shell")]
+          if len(projects) != 1:
+              raise SystemExit("SBOM_RELEASE_IDENTITY_REFUSED")
+          project = projects[0]
+          xml_project = next(c for c in xml_components if c.findtext("{*}name") == project["name"])
+          references = project.get("externalReferences", [])
+          xml_references = xml_project.find("{*}externalReferences")
+          locked = Path("requirements/runtime-py3.14.txt").is_file()
+          source = Path.cwd()
+          if locked:
+              wheels = list(Path(".sbom-dist").glob("*.whl"))
+              if len(wheels) != 1 or not wheels[0].is_file() or wheels[0].is_symlink():
+                  raise SystemExit("SBOM_WHEEL_REFUSED")
+              source = wheels[0].resolve()
+
+          uri = source.as_uri()
+          links = [r for r in references if r.get("type") == "distribution" and r.get("url") == uri]
+          xml_links = [
+              r for r in xml_project.findall("./{*}externalReferences/{*}reference")
+              if r.get("type") == "distribution" and r.findtext("{*}url") == uri
+          ]
+          if locked:
+              if len(links) != 1 or len(xml_links) != 1:
+                  raise SystemExit("SBOM_WHEEL_REFERENCE_REFUSED")
+              with source.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              hashes = [h["content"] for h in links[0].get("hashes", []) if h["alg"] == "SHA-256"]
+              xml_hashes = xml_links[0].findall("./{*}hashes/{*}hash[@alg='SHA-256']")
+              if hashes != [digest] or [h.text for h in xml_hashes] != [digest]:
+                  raise SystemExit("SBOM_WHEEL_DIGEST_REFUSED")
+              # Keep the relative wheel name and the generator's verified hash.
+              links[0]["url"] = source.name
+              xml_links[0].find("{*}url").text = source.name
+          else:
+              # pip install . on a legacy tag describes a local directory,
+              # not a wheel. Omit just that unshareable directory reference.
+              for ref in links:
+                  references.remove(ref)
+              for ref in xml_links:
+                  xml_references.remove(ref)
+
+          ET.register_namespace("", namespace)
+          outputs = {
+              json_path: json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+              xml_path: ET.tostring(xml, encoding="unicode", xml_declaration=True) + "\n",
+          }
+          for content in outputs.values():
+              if re.search(r"\bfile:/", content, re.I) or str(Path.cwd()) in content:
+                  raise SystemExit("SBOM_LOCAL_PATH_REFUSED")
+          for path, content in outputs.items():
+              Path(path).write_text(content, encoding="utf-8")
+          print(f"SBOM inventory: relay-shell={rs}, components={len(components)}")
           PY
+          # Check the final bytes with the schemas bundled in the locked tool.
+          .sbom-tool/bin/python -I - "$OUT_JSON" "$OUT_XML" <<'VALIDATE'
+          import sys
+          from pathlib import Path
+          from cyclonedx.schema import OutputFormat, SchemaVersion
+          from cyclonedx.validation import make_schemabased_validator
+
+          for fmt, path in zip((OutputFormat.JSON, OutputFormat.XML), sys.argv[1:], strict=True):
+              validator = make_schemabased_validator(fmt, SchemaVersion.V1_5)
+              if validator.validate_str(Path(path).read_text(encoding="utf-8")) is not None:
+                  raise SystemExit("SBOM_SCHEMA_REFUSED")
+          VALIDATE
+          mv -- "$OUT_JSON" "$OUT_XML" .
 
       - name: Upload SBOM as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7

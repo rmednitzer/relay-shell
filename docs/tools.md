@@ -1,8 +1,27 @@
 # Tool reference
 
-Every tool returns a single string and is audited. `timeout` and output are clamped to the
-configured limits. Each tool's default tier is shown; the effective decision also depends on
-`RELAY_SHELL_POLICY_MODE` and the deny/allow lists.
+Tool calls that reach the runner return a text result. The runner applies
+policy, timeout and output limits and attempts to record the call. A transport
+or protocol rejection before dispatch has no tool audit record. Loss of a
+reply cannot establish whether the operation ran.
+
+## MCP clients
+
+The server supports stdio and stateless Streamable HTTP at `/mcp`. Use the
+protocol flow your client supports.
+
+| Revision | Start | What to check |
+|---|---|---|
+| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle) | Each request has its own protocol version and client capabilities in `params._meta`. `server/discover` returns the supported versions, capabilities and instructions. | Match the [HTTP headers](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) to the body, including `Mcp-Method` and the tool's `Mcp-Name` on `tools/call`. A mismatch is HTTP 400, JSON-RPC `-32020`. |
+| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) | Send `initialize`, check the negotiated version, then send `notifications/initialized`. | Use the negotiated revision on subsequent requests. The HTTP transport is stateless. |
+
+Both flows expose `tools/list` and `tools/call`. Compare the implementation
+version in discovery metadata or `initialize` with the `server_info` tool.
+This identifies the package version. It cannot distinguish two builds of
+the same release. Check `isError` on the tool result even after HTTP 200.
+Never infer caller identity from client-supplied metadata.
+
+## Policy and tiers
 
 **Tier reference** (see [`adr/0003-tiered-authority.md`](adr/0003-tiered-authority.md)):
 
@@ -141,8 +160,8 @@ not what it returned.
 
 ## Choosing a tool
 
-The guidance the server hands the client at initialize (the `MCPServer` `instructions` string)
-and in each tool's description:
+The server supplies concise guidance in its discovery or initialization
+instructions and in each tool description.
 
 - A command that **runs and exits on its own** → `shell_exec` (local) or
   `ssh_exec` (remote). **Several statements** or a non-bash interpreter →
@@ -323,8 +342,9 @@ burst); `port` defaults to 22; `key_types` is a comma list from `{rsa, ecdsa, ed
 timeout (clamped to `[1, 60]`). Hosts must match `[A-Za-z0-9._\-\[\]:]+` (rejecting shell
 metacharacters at the boundary); every interpolated token is also `shlex.quote`d for defence
 in depth, and a `--` separator precedes the host list so a leading-dash hostname cannot
-become a getopt-style flag. Useful for pre-populating `~/.ssh/known_hosts` so a service
-account can run `strict` without a manual `accept-new` seeding pass. **Tier 1**
+become a getopt-style flag. These are candidate keys. Verify fingerprints
+against an independent trusted source before adding them to the service
+account's `~/.ssh/known_hosts`. The tool does not write that file. **Tier 1**
 (REVERSIBLE): it does not mutate the relay but it opens caller-chosen outbound TCP
 connections, which puts it outside the "observation-only" contract of `readonly` mode.
 Permitted in `open` and `guarded`; rejected in `readonly`.
@@ -342,7 +362,7 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 
 | tool | params | notes |
 |------|--------|-------|
-| `session_send` | `session_id`, `data`, `enter=true` | `enter` appends `\n`. The audit record omits `data` (keeping its length) when the session is at a secret prompt such as `sudo`'s; see `RELAY_SHELL_AUDIT_SESSION_INPUT` |
+| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter`. At a recognized secret prompt the audit record replaces input with a fixed marker and withholds its digest. See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
 | `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]` and bounds the returned text in UTF-8 bytes (an undecodable byte becomes a three-byte U+FFFD); only the bytes returned leave the buffer, the rest wait for the next call; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
 | `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
 | `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; closing a local PTY escalates SIGTERM, SIGHUP after 0.5 s, SIGKILL at 5 s (including whatever is left of its process group; ADR 0012); `signal_name` is a real signal name with or without the `SIG` prefix (`TERM`, `SIGKILL`, `usr1`); anything else returns `[ERROR: RelayError: unknown signal ...]` and touches nothing |
@@ -446,23 +466,28 @@ it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; .
 (`action=confirm_stale`). These records carry a `content` field with the binding
 ([ADR 0020](adr/0020-confirmation-content-binding.md)).
 
-With `RELAY_SHELL_CONFIRM_APPROVAL=signature` (ADR 0015) the token alone does not
-arm: the plan response adds a one-line challenge (`relay-shell-confirm v1 {...}`
-naming the tool, the redacted arguments, the operation hash, the expiry and, when the call
-refers to local files, their binding in a `files` field). The arguments that say what runs
-and where (`host`, `hosts`, `command`, `script`, `interpreter`, `stdin`, session `data`,
-`cwd`, `local`, `remote`, `spec`) come first and in full; every other argument (`env_json`,
-`timeout`, `user`, ...) follows in key order, each cut at 500 characters (the audit
-record's cap, marked `...(+N)`), and only these are cut when the line passes 4096
-characters (`...[truncated; bound by op]`). When what runs alone renders to more than 4096
-characters the call is refused: `[REFUSED tier 3 (IRREVERSIBLE): the command, script or
-target of this call renders to N characters, more than the 4096 a signed challenge shows,
-...]` with the `isError` flag, no token, nothing run, audited `action=confirm_too_large`;
-split the work, or run a local script file by path (its content is bound by hash, ADR
-0020). Redaction never removes a command, redirect or substitution from the arguments a
-shell runs, and a `redacted` field gives the number of secret spans replaced when there are
-any; the
-operator signs it on their own machine with
+With `RELAY_SHELL_CONFIRM_APPROVAL=signature` ([ADR 0015](adr/0015-signed-operator-approval.md))
+the operator signs the `relay-shell-confirm v1` line returned with the plan.
+It names the tool, redacted arguments, operation hash, expiry and any file
+bindings. The operation hash covers the original values even if two different
+plans display the same masked text. Treat that line as sensitive. If a hidden
+value affects the decision, withhold approval and re-plan.
+
+The arguments that say what runs and where (`host`, `hosts`, `command`,
+`script`, `interpreter`, `stdin`, session `data`, `cwd`, `local`, `remote`,
+`spec`) take priority. Each must fit the 20,480-character input scan, and the
+redacted group must fit 4,096 characters when rendered as JSON. Otherwise
+the response carries `isError`, the audit action is `confirm_too_large` and
+nothing runs. No token is issued. Split the work or use a reviewed local
+script whose content is bound by hash ([ADR 0020](adr/0020-confirmation-content-binding.md)).
+
+Other arguments follow in key order. They can be shortened at 500 characters
+per value (`...(+N)`) and at the overall rendering limit
+(`...[truncated; bound by op]`). When present, `redacted` counts the spans
+masked. Session input already withheld at a secret prompt or by hash-only
+logging stays withheld. This count covers replacements by the redactor,
+so a zero or absent count cannot establish that all input is visible.
+To approve, the operator signs the line on their own machine with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and the client passes the
 `.sig` contents as `signature`. Only a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` and
 only a signature over that token's own challenge arm it; the reply names the approving
@@ -509,9 +534,8 @@ Tests: `tests/test_resources.py`.
 
 ## Prompts
 
-A prompt is reusable, client-pullable guidance: the protocol-native home for *detailed* "when
-to use which tool" instructions (the concise version is the `MCPServer` `instructions` string
-handed to every client at initialize). One is registered:
+Clients can fetch the `operating_guide` prompt for more detail than the
+instructions included with discovery or initialization.
 
 | name              | audit `tool`              | meaning                                                              |
 |-------------------|---------------------------|----------------------------------------------------------------------|
@@ -550,17 +574,22 @@ Tests: `tests/test_seccomp.py`.
 
 ## Interactive pattern
 
-```text
-id  = shell_spawn(command="/bin/bash")              -> "session sh-... started"
-      session_send(id, "kubectl get pods", true)
-out = session_recv(id, timeout=3)                    -> table
-      session_send(id, "exit", true)
-      session_kill(id)                                -> "killed and closed"
-```
+1. Call `shell_spawn(command="/bin/sh")`. Read the ID from the successful
+   response, `session <id> started (...)`. Keep the ID of this session.
+2. Call `session_send(session_id=id, data="echo check-$((20+22))")`.
+   The default `enter=true` submits the line. The byte count acknowledges
+   input. Check the program's output separately.
+3. Call `session_recv(session_id=id, timeout=1)` until `check-42` appears
+   or your deadline expires. A PTY may echo the command, and output can
+   arrive in several chunks. An empty chunk alone says nothing about exit.
+4. In cleanup, close the session you opened with `session_kill(session_id=id)`.
+   If a reply was lost, check `session_list` before retrying. Leave other
+   sessions alone.
 
 ## Errors
 
-Failures are bounded strings, never exceptions:
+The runner reports failures in bounded text. A rejection before dispatch
+can instead produce a protocol or transport error.
 
 - `[DENIED tier N (NAME): reason]` - refused by policy; `[DENIED tier N (NAME): input is X
   characters, over RELAY_SHELL_MAX_INPUT (Y)]` - the policy text exceeds the input cap and was
@@ -602,9 +631,10 @@ failing hosts inside it. `session_recv` returns a program's output verbatim: out
 happens to start with `[ERROR: ` is data, so only a failed `session_recv` call (an unknown
 session, say) is flagged. `isError` means the call did not do what was asked, **not** that
 it had no effect: a timeout or a contained error can follow partial changes, so verify
-state before retrying a mutation. On `/metrics` the same split holds: a timed-out or failed
-call counts as `outcome="error"`, a refused one as `denied`, and a non-zero exit as `ok`
-([ADR 0021](adr/0021-readiness-and-call-latency.md)).
+state before retrying a mutation. On `/metrics`, a timeout or tool failure
+counts as `error`, a policy denial as `denied`, a full execution queue as
+`queue_full`, and a pending confirmation as `confirm_required`. A non-zero
+command exit counts as `ok` ([ADR 0021](adr/0021-readiness-and-call-latency.md)).
 
 Tests: `tests/test_tool_error_flag.py`, `tests/test_failure_output.py`, `tests/test_partial_output.py`,
 `tests/test_errors.py`.

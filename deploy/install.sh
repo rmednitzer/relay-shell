@@ -116,8 +116,9 @@ prepare_backup_dir() {
     if [ ! -e "$BACKUP_DIR" ]; then
         mkdir -m 0700 -- "$BACKUP_DIR" || die "cannot create pre-install backup directory"
     fi
-    [ ! -L "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] ||
+    if [ -L "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
         die "pre-install backup directory is not a directory: $BACKUP_DIR"
+    fi
     [ "$(stat -c %u -- "$BACKUP_DIR")" -eq "$(id -u)" ] ||
         die "pre-install backup directory is not owned by the installing user: $BACKUP_DIR"
     chmod 0700 -- "$BACKUP_DIR"
@@ -229,6 +230,7 @@ install -d -m 0750 -o root -g relay-shell /etc/relay-shell
 [ -e /etc/relay-shell/relay-shell.env ] || {
     install -m 0640 -o root -g relay-shell "$SRC_DIR/.env.example" /etc/relay-shell/relay-shell.env
     log "Wrote /etc/relay-shell/relay-shell.env from .env.example - EDIT IT before starting"
+    log "For the HTTP service set RELAY_SHELL_TRANSPORT=http there (the example selects stdio)"
 }
 
 log "Done. Review /etc/relay-shell/relay-shell.env and the unit, then:"

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from typing import Any
 
+import httpx
+import pytest
+
+from relay_shell import __version__
 from relay_shell.config import Settings
 from relay_shell.server import build_server
 
@@ -46,6 +52,98 @@ async def test_every_tool_has_description(settings: Settings) -> None:
     mcp = build_server(settings)
     for tool in await mcp.list_tools():
         assert tool.description and len(tool.description) > 10
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_http_discovery_and_tool_calls(settings: Settings, version: str) -> None:
+    """A raw client exercises both protocol generations independently of SDK negotiation."""
+    cfg = settings.model_copy(
+        update={"transport": "http", "auth_enabled": False, "policy_deny": "fixture-deny"}
+    )
+    app = build_server(cfg).streamable_http_app(stateless_http=True, json_response=True)
+    modern = version == "2026-07-28"
+    client_info = {"name": "fixture-client", "version": "1"}
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": client_info,
+    }
+
+    async def request(rid: int, method: str, **params: Any) -> dict[str, Any]:
+        headers = {}
+        if modern:
+            params["_meta"] = meta
+            headers["Mcp-Method"] = method
+            if "name" in params:
+                headers["Mcp-Name"] = params["name"]
+        response = await client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
+        )
+        assert response.status_code == 200 and "Mcp-Session-Id" not in response.headers
+        rpc = response.json()
+        assert rpc["id"] == rid and "error" not in rpc
+        result = rpc["result"]
+        if modern:
+            assert result["resultType"] == "complete"
+            assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == __version__
+        return result
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8080",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": version,
+            },
+        ) as client,
+    ):
+        if modern:
+            hello = await request(1, "server/discover")
+            assert version in hello["supportedVersions"]
+            identity = hello["_meta"]["io.modelcontextprotocol/serverInfo"]
+            # A stale routing header must fail before dispatch, without a tool record.
+            mismatch = await client.post(
+                "/mcp",
+                headers={"Mcp-Method": "tools/call", "Mcp-Name": "shell_exec"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "tools/call",
+                    "params": {"name": "server_info", "arguments": {}, "_meta": meta},
+                },
+            )
+            assert mismatch.status_code == 400
+            assert mismatch.json()["error"]["code"] == -32020  # HeaderMismatch
+        else:
+            hello = await request(
+                1, "initialize", protocolVersion=version, capabilities={}, clientInfo=client_info
+            )
+            assert hello["protocolVersion"] == version
+            identity = hello["serverInfo"]
+            ready = await client.post(
+                "/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+            )
+            assert ready.status_code == 202
+        assert identity["name"] == "relay-shell" and identity["version"] == __version__
+        assert "tools" in hello["capabilities"]
+        catalog = await request(2, "tools/list")
+        assert {tool["name"] for tool in catalog["tools"]} == _EXPECTED
+        assert cfg.audit_path not in json.dumps([hello, catalog])
+        info = await request(3, "tools/call", name="server_info", arguments={})
+        assert not info.get("isError", False)
+        assert json.loads(info["content"][0]["text"])["version"] == __version__
+        denied = await request(
+            4, "tools/call", name="shell_exec", arguments={"command": "printf fixture-deny"}
+        )
+        assert denied["isError"] and denied["content"][0]["text"].startswith("[DENIED")
+
+    records = [json.loads(line) for line in Path(cfg.audit_path).read_text().splitlines()]
+    assert [r["tool"] for r in records] == ["server_info", "shell_exec"]
+    assert records[-1]["denied"] and all(not r.get("client_id") for r in records)
 
 
 def _extract_tools_from_docs() -> set[str]:
@@ -134,7 +232,7 @@ def test_readme_capability_tables_match_registered_set() -> None:
 
 
 def test_server_instructions_mentions_every_tool() -> None:
-    """The FastMCP ``instructions`` string lists every registered tool.
+    """The MCPServer ``instructions`` string lists every registered tool.
 
     Closes the C-004 drift gap: when a new tool is added, the hint
     string at the bottom of ``server.py`` must mention it so the
@@ -184,7 +282,7 @@ def test_instructions_mark_returned_content_untrusted() -> None:
 async def test_mode_selection_tools_cross_reference(settings: Settings) -> None:
     """The exec/spawn tool descriptions disambiguate each other.
 
-    FastMCP surfaces the whole docstring as the tool ``description``, so the
+    MCPServer surfaces the whole docstring as the tool ``description``, so the
     "use this; for the other case use X" pointer rides on the tool itself. A
     model weighing a one-shot command against a persistent PTY should see the
     alternative named in either direction, locally and over SSH.

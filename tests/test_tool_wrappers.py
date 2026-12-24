@@ -151,22 +151,26 @@ async def test_shell_spawn_env_json_in_audit_args(tmp_path: Path) -> None:
 # --- session lifecycle (covers shell_spawn + session_*) ---------------
 
 
-async def test_session_lifecycle_covers_session_wrappers(settings: Settings) -> None:
+@pytest.mark.parametrize(("label", "enter"), [("hi", True), ("café", False)])
+async def test_session_lifecycle_covers_session_wrappers(
+    settings: Settings, label: str, enter: bool
+) -> None:
     mcp = build_server(settings)
 
     content = (await mcp.call_tool("shell_spawn", {"command": "/bin/sh"})).content
     spawn_out = _text(content)
-    # Body format: "[session <id> started] ..."
+    # Body format: "session <id> started (...) ..."
     assert "started" in spawn_out
     sid = spawn_out.split("session ", 1)[1].split()[0]
     try:
         content = (await mcp.call_tool("session_list", {})).content
         assert sid in _text(content)
 
-        content = (
-            await mcp.call_tool("session_send", {"session_id": sid, "data": "echo hi-$((20+22))\n"})
-        ).content
-        assert _text(content) == f"sent 20 bytes to {sid}"
+        data = f"echo {label}-$((20+22))\n"
+        args = {"session_id": sid, "data": data, **({} if enter else {"enter": False})}
+        content = (await mcp.call_tool("session_send", args)).content
+        expected = len(data.encode("utf-8")) + int(enter)
+        assert _text(content) == f"sent {expected} bytes to {sid}"
 
         # The shell computes 20+22.
         recv_out = ""
@@ -175,9 +179,9 @@ async def test_session_lifecycle_covers_session_wrappers(settings: Settings) -> 
                 await mcp.call_tool("session_recv", {"session_id": sid, "timeout": 0.5})
             ).content
             recv_out += _text(content)
-            if "hi-42" in recv_out:
+            if f"{label}-42" in recv_out:
                 break
-        assert "hi-42" in recv_out
+        assert f"{label}-42" in recv_out
 
         content = (
             await mcp.call_tool("session_resize", {"session_id": sid, "cols": 80, "rows": 24})

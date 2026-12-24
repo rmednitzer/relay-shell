@@ -1,4 +1,4 @@
-"""Drift guards for the release and SBOM workflows (A14-D7).
+"""Drift guards for the release, SBOM and documentation workflows (A14-D7, SC-4, DOC-7).
 
 The release path signs provenance and publishes, so the job that installs third-party
 packages must not hold the OIDC/write token, tooling must be hash-locked, and a
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 import shlex
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
 SBOM = yaml.safe_load((WORKFLOWS / "sbom.yml").read_text(encoding="utf-8"))
+DOCS = yaml.safe_load((WORKFLOWS / "docs.yml").read_text(encoding="utf-8"))
 PIP_INSTALL = re.compile(r"\bpip install\b")
 
 
@@ -57,11 +60,11 @@ def test_every_pip_install_is_hash_locked_or_constrained(workflow: dict[str, Any
     assert found, "expected pip installs in the release/SBOM workflows"
 
 
-@pytest.mark.parametrize("workflow", [RELEASE, SBOM], ids=["release", "sbom"])
+@pytest.mark.parametrize("workflow", [RELEASE, SBOM, DOCS], ids=["release", "sbom", "docs"])
 def test_jobs_with_oidc_or_write_tokens_install_nothing(workflow: dict[str, Any]) -> None:
     for name, job in workflow["jobs"].items():
-        perms = job.get("permissions", {})
-        privileged = perms.get("id-token") == "write" or perms.get("contents") == "write"
+        perms = job.get("permissions", workflow.get("permissions", {}))
+        privileged = "write" in perms.values()
         if not privileged:
             continue
         assert not _pip_lines(job), f"{name} holds OIDC/write but installs packages"
@@ -222,7 +225,10 @@ def test_profile_inputs_match_the_declared_dependency_scopes() -> None:
 def test_lock_headers_use_renovate_compatible_option_arguments() -> None:
     # Renovate's pip-compile parser rejects separated option/value tokens.
     locks = [
-        *(ROOT / f"requirements-{name}.txt" for name in ("build", "sbom", "audit", "bootstrap")),
+        *(
+            ROOT / f"requirements-{name}.txt"
+            for name in ("build", "sbom", "audit", "bootstrap", "docs")
+        ),
         *ROOT.glob("requirements/*.txt"),
     ]
     for lock in locks:
@@ -321,15 +327,141 @@ def test_release_rehearsal_sets_up_each_interpreter_once() -> None:
     assert sorted(versions) == ["3.12", "3.14"]
 
 
-def test_unhashed_docs_install_is_a_recorded_exception() -> None:
-    """SC-4: the published site's unhashed toolchain is either locked or an owned exception."""
-    docs = yaml.safe_load((WORKFLOWS / "docs.yml").read_text(encoding="utf-8"))
-    lines = _pip_lines(docs["jobs"]["build"])
-    assert lines
-    if all("--require-hashes" in line and "--only-binary=:all:" in line for line in lines):
-        return  # the follow-up landed; the exception may be closed
-    runbook = (ROOT / "docs/runbook.md").read_text(encoding="utf-8")
-    row = next(line for line in runbook.splitlines() if line.startswith("| L8 |"))
-    assert "Open exception (SC-4" in row
-    assert "Follow-up" in row and "requirements-docs.lock" in row
-    assert "SC-4" in (ROOT / "requirements-docs.txt").read_text(encoding="utf-8")
+def test_docs_build_uses_the_reviewed_lock() -> None:
+    """SC-4: a pin-only update or a fallback to an unlocked install must fail."""
+    lock = "requirements-docs.txt"
+    source = "requirements-docs.in"
+    pins = _lock(lock)
+    assert {"zensical", "zensical-ui", "pymdown-extensions", "pyyaml"} <= pins.keys()
+    assert {"ghp-import", "mergedeep"}.isdisjoint(pins)
+    inputs = (ROOT / source).read_text(encoding="utf-8").splitlines()
+    for requirement in inputs:
+        if requirement and not requirement.startswith("#"):
+            package, version = requirement.split("==")
+            assert pins[package] == version
+    bootstrap = "requirements-bootstrap.txt"
+    assert {source, bootstrap, lock} <= set(_on(DOCS)["push"]["paths"])
+
+    build = DOCS["jobs"]["build"]
+    assert build["name"] == "Build documentation"
+    assert build.get("permissions", DOCS["permissions"]) == {"contents": "read"}
+    (setup,) = (
+        s["with"] for s in _steps(build) if s.get("uses", "").startswith("actions/setup-python@")
+    )
+    assert {bootstrap, lock} <= set(setup["cache-dependency-path"].splitlines())
+    header = (ROOT / lock).read_text(encoding="utf-8").splitlines()[1]
+    assert f"uv pip compile {source} " in header
+    assert f"--python-version={setup['python-version']}" in header
+    assert f"--output-file={lock}" in header
+    assert "python -m venv .venv-docs" in _run_text(build)
+    for install, expected in zip(_pip_lines(build), (bootstrap, lock), strict=True):
+        args = shlex.split(install)
+        assert args[:4] == [".venv-docs/bin/python", "-m", "pip", "install"]
+        assert {"--only-binary=:all:", "--require-hashes"} <= set(args)
+        assert args[args.index("-r") + 1] == expected
+    assert ".venv-docs/bin/python -m pip check" in _run_text(build)
+    assert ".venv-docs/bin/zensical build --config-file mkdocs.yml --clean --strict" in _run_text(
+        build
+    )
+
+
+def test_docs_check_runs_before_upload() -> None:
+    config = yaml.safe_load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
+    assert config["validation"]["links"]["anchors"] == "warn"
+    assert config["validation"]["links"]["not_found"] == "warn"
+    # DOC-7: instant navigation could reset the scroll position after a deep link.
+    assert "navigation.instant" not in config["theme"]["features"]
+    script = "scripts/check_docs_site.py"
+    assert script in _on(DOCS)["push"]["paths"]
+    steps = _steps(DOCS["jobs"]["build"])
+    build = next(i for i, s in enumerate(steps) if "zensical build" in s.get("run", ""))
+    check = next(
+        i for i, s in enumerate(steps) if s.get("run") == f".venv-docs/bin/python -I {script}"
+    )
+    upload = next(i for i, s in enumerate(steps) if "upload-pages-artifact@" in s.get("uses", ""))
+    assert build < check < upload
+    assert "if" not in steps[build] and not steps[build].get("continue-on-error")
+    assert "if" not in steps[check] and not steps[check].get("continue-on-error")
+    assert steps[upload]["with"]["path"] == "site"
+
+
+@pytest.mark.parametrize(
+    ("path", "markup", "error"),
+    [
+        ("guide/index.html", '&lt;a data-md-component="source"&gt;', ""),
+        (
+            "index.html",
+            "<p>Missing canonical</p>",
+            "Missing or invalid canonical site URL in index.html",
+        ),
+        ("guide/index.html", '<a href="../?q=1#h%6Fme">Overview</a>', ""),
+        ("guide/index.html", '<a href="/project/guide/">Guide</a>', ""),
+        (
+            "guide/index.html",
+            '<nav><a href="../missing.md">Missing</a></nav>',
+            "Missing link target in site/guide/index.html: /project/missing.md",
+        ),
+        (
+            "guide/index.html",
+            '<a href="missing.zip">Download</a>',
+            "Missing link target in site/guide/index.html: /project/guide/missing.zip",
+        ),
+        (
+            "guide/index.html",
+            '<img src="/outside.png">',
+            "Link outside the site in site/guide/index.html: /outside.png",
+        ),
+        (
+            "guide/index.html",
+            '<a href="../#missing">Missing</a>',
+            "Missing section in site/guide/index.html: /project/#missing",
+        ),
+        (
+            "guide/index.html",
+            "<a data-md-component='source'></a>",
+            "Automatic repository statistics enabled: site/guide/index.html",
+        ),
+        (
+            ".overrides/partials/source.html",
+            "template",
+            "Theme template in site output: site/.overrides",
+        ),
+        (
+            "partials/source.html",
+            "template",
+            "Theme template in site output: site/partials/source.html",
+        ),
+        ("404.html", "", "Missing repository link: site/404.html"),
+    ],
+)
+def test_docs_check_rendered_html(tmp_path: Path, path: str, markup: str, error: str) -> None:
+    site = tmp_path / "site"
+    page = site / path
+    page.parent.mkdir(parents=True)
+    link = '<a href="https://example.org/" class="md-source">Repository</a>'
+    canonical = '<link rel="canonical" href="https://docs.example.org/project/">'
+    (site / "index.html").write_text(canonical + '<h1 id="home">Home</h1>' + link, encoding="utf-8")
+    page.write_text(link + markup if markup else "", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-I", ROOT / "scripts/check_docs_site.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if error:
+        assert result.returncode == 1
+        assert result.stderr.strip() == error
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+def test_pip_audit_checks_the_docs_lock() -> None:
+    audit = yaml.safe_load((WORKFLOWS / "pip-audit.yml").read_text(encoding="utf-8"))
+    assert any(
+        line.strip().startswith(".audit-tool/bin/pip-audit ")
+        and "--require-hashes" in line
+        and "--strict" in line
+        and "-r requirements-docs.txt" in line
+        for line in _run_text(audit["jobs"]["audit"]).splitlines()
+    )

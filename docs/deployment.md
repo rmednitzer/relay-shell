@@ -1,9 +1,12 @@
 # Deployment
 
-`relay-shell` grants real administrative power. The most important control is
-**where and as whom it runs**. This guide describes a production deployment: a
-dedicated service account under systemd, a TLS edge with a source allowlist, and an
-append-only audit log shipped off-host.
+The reference deployment is a **full host administrator**. A dedicated
+service account runs the daemon. Host-authorized `sudo` lets a command run as
+root, and the default `open` policy imposes no command restrictions. Keep
+the service on a trusted host and restrict access to its clients accordingly.
+For local stdio use, start with the
+[quickstart](https://github.com/rmednitzer/relay-shell#quickstart).
+HTTP, an external edge, SSH credentials and extra policy controls are separate choices.
 
 Qualified host profiles are Ubuntu 24.04 LTS / Python 3.12 and Ubuntu 26.04 LTS /
 Python 3.14. CI tests both OS/interpreter pairs and rehearses the actual installer
@@ -14,61 +17,40 @@ qualify other host profiles.
 
 ## 0. Pre-flight checklist
 
-Complete this list before §1 (service account creation). Each item is a
-precondition for the matching later section.
+Choose the deployment scope before installing. Verify the resulting files
+and privileges before enabling the service.
 
-- [ ] **Service account name decided.** The default is `relay-shell`
-      with home directory `/var/lib/relay-shell` (§1). Pick a different
-      name only if your host conventions require it; update the systemd
-      unit + logrotate config + `chown` lines below accordingly.
-- [ ] **Audit directory writable by the service account.**
-      `/var/log/relay-shell/` exists, is owned by the service account,
-      and the filesystem supports `chattr +a` (ext2/3/4, xfs).
-      Append-only on a `tmpfs` or fuse mount silently degrades to a
-      normal write; confirm with `lsattr` after `chattr +a`.
-- [ ] **DNS resolves for the edge domain** (HTTP transport only).
-      `dig +short ${RELAY_SHELL_EDGE_DOMAIN}` returns the host's public
-      IP. The HTTP-01 ACME challenge does not work without this.
-- [ ] **Ports 80 and 443 reachable from the internet** (HTTP transport
-      only). Port 80 is required for HTTP-01; closing it blocks both
-      issuance and renewal. If a host firewall is in front, open
-      it before running `install-edge.sh` (or set
-      `RELAY_SHELL_EDGE_OPEN_FIREWALL=1` to have the installer try).
-- [ ] **SSH service account keypair generated** (`ssh-keygen -t ed25519`
-      as the service account) and `known_hosts` strategy chosen
-      (`strict` for production, pre-populated with `ssh-keyscan`; see
-      §7).
-- [ ] **Off-host audit shipping target ready** (Vector / Fluent Bit /
-      journal-remote; see `docs/audit-shipper.md`). An on-host audit
-      file is evidence only until the host is compromised; the
-      shipper must be in place *before* the unit is enabled in
-      production.
-
-Fix any unchecked item before continuing. The install is idempotent, but
-recovering from a half-configured edge or a non-shipping audit log costs more
-than the precondition.
+- [ ] **Authority.** Identify who can invoke the relay and which local and
+      remote accounts their calls can use. Keep an independent recovery route.
+- [ ] **Audit storage.** Plan space and retention for `/var/log/relay-shell`.
+      Check filesystem support for append-only files. Arrange independent
+      off-host retention before accepting production calls (§6).
+- [ ] **HTTP only.** Decide how callers authenticate and which clients can
+      reach the listener. Prefer loopback behind the TLS edge (§4). Loopback
+      alone trusts every process that can connect locally.
+- [ ] **Public ACME HTTP-01 only.** Verify DNS and inbound TCP port 80 for
+      issuance and renewal. The HTTPS edge uses 443. Local stdio and private
+      loopback HTTP do not require a public domain or inbound ports.
+- [ ] **SSH only.** Identify the service account's credentials and obtain
+      trusted host fingerprints independently before enrolling keys (§7).
 
 ## 1. Service account
 
-Default recommendation: run as a dedicated unprivileged user, never a human's account.
+`deploy/install.sh` creates the `relay-shell` system account with home
+`/var/lib/relay-shell` and a non-login shell if it is absent. If the account
+already exists, verify its identity, group and home first. The installer,
+systemd unit and rotation policy use these names.
 
-```bash
-sudo useradd --system --create-home --home-dir /var/lib/relay-shell \
-     --shell /usr/sbin/nologin relay-shell
-```
+For the administrator deployment, host policy must already authorize, or the
+operator must separately provision, noninteractive sudo for arbitrary commands.
+A typical grant is `relay-shell ALL=(ALL:ALL) NOPASSWD: ALL`. Keep any such
+declaration root-owned, mode 0440, and validate it with `visudo -c`. The
+installer never grants sudo. Local elevation has no effect on a remote
+account's permissions.
 
-A full-root administrator deployment requires an explicitly provisioned,
-noninteractive sudo grant for arbitrary commands, normally
-`relay-shell ALL=(ALL:ALL) NOPASSWD: ALL`. Keep that declaration root-owned,
-mode 0440, and validate it with `visudo` and an effective sudo probe. The generic
-package installer does not silently grant new host privileges: deployment
-configuration owns the authorization, including grants on remote hosts.
-
-Run the daemon under its dedicated identity and elevate individual commands.
-Treat an administrator relay and its authenticated clients as a host-control
-plane, not as an application sandbox. Command-scoped deployments remain possible
-but must not be described or validated as full-root administrators. Separate
-job-specific SSH keys and application identities may retain their own boundaries.
+For a narrower deployment, omit that grant or scope it explicitly. Verify
+the expected operations in the service context. The relay's optional policy
+and confirmation features do not isolate an account from its host privileges.
 
 ## 2. Install
 
@@ -98,20 +80,34 @@ OAuth, SSH trust and audit state are outside that rollback. See
 [interruption recovery](#11d-recovery-after-an-interrupted-installer).
 Review the unit and effective configuration before activation.
 
-Validate the resolved configuration against the service account's
-environment before enabling the unit:
+### Validate the service configuration
+
+On a fresh install, edit `/etc/relay-shell/relay-shell.env` before starting.
+**Set `RELAY_SHELL_TRANSPORT=http` for the systemd HTTP service.** The
+installer copies `.env.example`, which selects `stdio`. systemd's
+[`EnvironmentFile=`](https://man7.org/linux/man-pages/man5/systemd.exec.5.html)
+overrides the unit's `Environment=` values. Review any `.env` in the working
+directory too. It supplies settings missing from the process environment.
+Never source an environment file as shell code.
+
+Check the standard layout in a transient unit with the same account,
+working directory and configuration file. Adapt the check if local drop-ins
+change that context. Keep diagnostics private.
 
 ```bash
-sudo -u relay-shell \
-  --preserve-env=RELAY_SHELL_AUDIT_PATH,RELAY_SHELL_TRANSPORT,RELAY_SHELL_POLICY_MODE \
+sudo systemd-run --wait --pipe --collect \
+  --property=User=relay-shell --property=Group=relay-shell \
+  --property=WorkingDirectory=/var/lib/relay-shell --property=UMask=0077 \
+  --setenv=RELAY_SHELL_TRANSPORT=http \
+  --property=EnvironmentFile=/etc/relay-shell/relay-shell.env \
   /var/lib/relay-shell/venv/bin/relay-shell --check-config
 ```
 
-`--check-config` loads the settings, builds the server (audit sink open,
-ssh_config + inventory parse, OAuth state dir creation if `auth_enabled=true`)
-without starting a transport, and exits 0 on success or 2 on any
-initialization failure, including a degraded audit sink (the most common
-production misconfiguration). Wire it into the image-bake step of your CI pipeline.
+`--check-config` loads the settings, builds the server and checks the audit
+sink without starting a transport. It can create audit and OAuth state.
+Expect exit 0, `transport=http`, the chosen policy and the intended audit path.
+An initialization failure or degraded sink returns 2. Resolve a mismatch
+before starting. This check does not exercise the listener, client or sudo.
 
 ## 3. systemd
 
@@ -128,13 +124,64 @@ mount namespace. They are disabled for the administrator execution contract.
 Authentication, auditing and tool admission policy remain unchanged. Optional
 systemd credentials are independent of these settings.
 
+The installer installs the unit and drop-in and reloads systemd. Review
+local overrides, SSH trust, audit retention and the network boundary before
+activation. When ready, enable and start the service.
+
 ```bash
-sudo cp deploy/systemd/relay-shell.service /etc/systemd/system/
-sudo mkdir -p /etc/systemd/system/relay-shell.service.d
-sudo cp deploy/systemd/relay-shell.service.d/hardening.conf /etc/systemd/system/relay-shell.service.d/
-sudo systemctl daemon-reload
 sudo systemctl enable --now relay-shell
+systemctl is-active relay-shell
+systemctl show relay-shell --property=MainPID,User,Group,FragmentPath,DropInPaths
 ```
+
+### Verify the running service
+
+1. Check both `/healthz` and `/readyz` (§9). Call `server_info` through the
+   intended client and check the version, policy, warnings and audit state.
+   Confirm that the call has a corresponding record at the intended sink.
+2. Match the service's current `MainPID` to its actual launch path. The
+   `/proc` executable link may resolve to the base interpreter. In the
+   standard layout, `/var/lib/relay-shell/venv/bin/relay-shell --version`
+   identifies the installed code without loading settings. Compare it
+   with `server_info`. A running process can still have an older version
+   loaded. Check the distribution metadata against the reviewed lock and
+   deployment receipt, then recheck the PID.
+   Do not copy command lines, environment dumps or raw tool responses to an issue.
+3. For the administrator deployment, run the following read-only check as
+   one `shell_exec` call through that client. This compares the elevated
+   process with PID 1 on the intended host. It prints only pass/fail fields.
+
+```bash
+sudo -n /usr/bin/python3 -I -B -c '
+import os, sys
+def status(pid):
+    with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+        return {k: v.strip() for k, v in (line.split(":", 1) for line in f)
+                if k in {"NoNewPrivs", "CapEff", "CapBnd"}}
+own = status("self")
+host = status(1)
+checks = {
+    "uid_gid": os.getresuid()[:2] == os.getresgid()[:2] == (0, 0),
+    "no_new_privs_clear": own["NoNewPrivs"] == "0",
+    "capabilities": own["CapEff"] == own["CapBnd"] == host["CapBnd"],
+    "namespaces": all(os.path.samefile(f"/proc/self/ns/{ns}", f"/proc/1/ns/{ns}")
+                      for ns in ("user", "mnt")),
+}
+print(checks)
+sys.exit(0 if all(checks.values()) else 1)
+'
+```
+
+Expect `[exit 0]` and four true values. Check the exit code even if MCP
+reports no tool error. A completed check can return `[exit 1]` with
+`isError` false ([ADR 0016](adr/0016-protocol-error-flag.md)).
+A failed comparison or inaccessible `/proc` leaves the full-root
+contract unverified. Confirm the target, then independently check the
+effective sudo policy, unit overrides and host namespaces. Do not broaden
+grants automatically. A local login test cannot establish what a client
+can do through the service. In a container, PID 1 may itself be isolated
+from the host. See
+[ADR 0002](adr/0002-no-sandbox-full-access.md).
 
 ### 3a. Host integrity + config-drift monitoring (recommended)
 
@@ -357,45 +404,60 @@ before resource binding existed are refused until re-authorized ([`auth.md`](aut
 The TTL settings (`RELAY_SHELL_AUTH_ACCESS_TTL` / `_REFRESH_TTL` / `_CODE_TTL`) are in the defaults
 table in [`auth.md`](auth.md#defaults-at-a-glance).
 
-**Approve your client.** A client that registers is *pending*; `/authorize`
-refuses it until you approve it on the host
-(`sudo -u relay-shell /var/lib/relay-shell/venv/bin/relay-shell --auth-list`, then the same
-binary with `--auth-approve <client_id>`; the commands read `RELAY_SHELL_AUTH_STATE_DIR` from
-their own environment, not from the unit's EnvironmentFile, so export it when it is not the
-default `/var/lib/relay-shell/oauth`). This
-closes the window in which the first party to reach `/register` could obtain a
-token; see [`auth.md`](auth.md#operator-approval). Existing installs are carried
-over as approved on upgrade.
+**Approve your client.** A new registration is pending. The operator must
+approve the expected client before it can authorize. Check the client ID and
+redirect URLs through a trusted channel. Run the administration commands
+against the service's actual state directory. They read their own environment.
+For the default layout, list registrations with the following command.
 
-The `[http]` extra is an empty alias (`mcp` 2 already depends on PyJWT and cryptography), so
-a plain install is enough. Tokens are file-backed under the state dir
-(`clients.json`, `approvals.json`, `codes.json`, `tokens.json`), access tokens are short-lived,
-refresh tokens rotate on use, secrets are stored hashed rather than raw, and expiry
-is enforced lazily on read. With single-client lockdown, dynamic registration is
-refused once one client exists. [`auth.md`](auth.md) has the full lifecycle: how a
-client registers, obtains tokens, and stays authenticated via refresh rotation.
+```bash
+sudo -u relay-shell env RELAY_SHELL_AUTH_STATE_DIR=/var/lib/relay-shell/oauth \
+  /var/lib/relay-shell/venv/bin/relay-shell --auth-list
+```
+
+After verification, replace `--auth-list` with `--auth-approve CLIENT_ID`,
+substituting the verified ID. List the registrations again to check the result.
+Single-client lockdown blocks additional registrations once one client exists.
+Registrations predating operator approval are carried over as approved.
+Review them after upgrading. See [operator approval](auth.md#operator-approval).
+
+A plain install includes the HTTP dependencies. The `[http]` extra remains
+an empty alias. The state directory contains `clients.json`, `approvals.json`,
+`codes.json` and `tokens.json`. The relay stores authorization codes and
+access and refresh tokens by hash. Refresh tokens rotate on use and expiry
+is checked on read.
+**A confidential client's secret can be present in clear text in `clients.json`.**
+Protect the entire directory and its backups. See the [OAuth lifecycle](auth.md).
 
 ## 6. Audit
 
-`RELAY_SHELL_AUDIT_PATH` (default `/var/log/relay-shell/audit.jsonl`). Make it append-only
-and rotate it without losing that attribute:
+The installer creates the default `/var/log/relay-shell/audit.jsonl` only
+when absent, attempts `chattr +a` and installs the logrotate policy. It warns
+if append-only could not be set. Verify the actual file before accepting calls.
 
 ```bash
-sudo mkdir -p /var/log/relay-shell && sudo chown relay-shell:relay-shell /var/log/relay-shell
-sudo install -o relay-shell -g relay-shell -m 0600 /dev/null /var/log/relay-shell/audit.jsonl
-sudo chattr +a /var/log/relay-shell/audit.jsonl
-sudo cp deploy/logrotate/relay-shell /etc/logrotate.d/relay-shell
+sudo stat -c '%U:%G %a %F' /var/log/relay-shell/audit.jsonl
+sudo lsattr /var/log/relay-shell/audit.jsonl
+sudo logrotate --debug /etc/logrotate.d/relay-shell
 ```
+
+Expect a regular file owned by `relay-shell:relay-shell`, mode 0600, with
+`a` in its attributes. Never initialize an existing log from `/dev/null`.
+If `RELAY_SHELL_AUDIT_PATH` differs, align the directory, rotation policy,
+shipper and verifier. Debug mode checks the rotation plan without rotating.
+Check a real rotation and the off-host copy separately.
 
 `RELAY_SHELL_AUDIT_FORMAT` controls serialization for downstream SIEM ingest:
 `jsonl` (default), `cef`, or `leef`.
 
-The bundled logrotate config rotates daily and keeps 90 dated archives
-(`audit.jsonl-YYYYMMDD`; the newest stays uncompressed, older ones are `.gz`). It drops the append-only bit
-from the active file and every archive for the rotation run only (`firstaction`), restores it
-on the new active file (`postrotate`) and then on every archive, and on the active file again
-in case the rotation aborted (`lastaction`), so archives stay append-only too. **Ship the log off-host** and alert on gaps; an
-on-host log is evidence only until the host is compromised.
+The bundled logrotate policy rotates daily and keeps 90 dated archives
+(`audit.jsonl-YYYYMMDD`). The newest stays uncompressed. Older ones use
+gzip. `firstaction` clears the append-only bit to allow compression and
+renaming. `postrotate` attempts to restore it on the new active file.
+`lastaction` covers the archives and active file, including after a failed
+rotation. The flag offers no protection while clear. Verify the attributes
+after rotation and investigate failures. **Ship the log off-host** and
+alert on gaps. Root on the relay can rewrite local evidence.
 [`docs/audit-shipper.md`](audit-shipper.md) has worked examples for
 Vector, Fluent Bit, and `journalctl` → `systemd-journal-remote`.
 
@@ -404,8 +466,9 @@ Vector, Fluent Bit, and `journalctl` → `systemd-journal-remote`.
 A call whose caller goes away mid-flight (client disconnect, MCP cancellation,
 transport timeout) is audited with `action=cancelled` (output hash of the fixed
 marker `[CANCELLED]`, `exit_code` null) and counted on `/metrics` as
-`outcome="cancelled"`. The local command's process group is killed and a remote
-command is sent a terminate, so a cancelled call does not keep running. A call cancelled
+`outcome="cancelled"`. The local command's process group is terminated and the relay requests remote
+termination. A remote command may continue. Reconcile its outcome before
+retrying a mutation. A call cancelled
 while it still waited for an execution slot never started: it is audited with
 `action=cancelled_queued` and no `intent` record, and counted as `outcome="cancelled_queued"`
 ([ADR 0017](adr/0017-bounded-execution-lane.md)).
@@ -420,17 +483,19 @@ records per call must treat an `intent` record as the call's start, not a call.
 
 ### 6a-ii. Input typed into sessions
 
-`session_send` is the one tool whose argument is often a secret with no keyword
-(a `sudo` password). Its audit record therefore omits `data` (keeping `data_len`)
-when the session is at a secret prompt: the last output line reads like one
+`session_send` often carries a secret without a keyword, such as a `sudo`
+password. For a recognized secret prompt the audit record replaces `data`
+with a fixed marker and withholds its digest. The relay checks the last line
 (`[sudo] password for bob:`, `Enter passphrase for key ...:`, `Verification
-code:`), or the local terminal has echo off. Anything else is recorded as before,
-after pattern redaction. Set `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` to record
-only `data_len` and `data_sha256` for every send (at a recognised secret prompt the
-digest is withheld too, leaving only `data_len`); the default is `redacted`.
-`server_info.audit.session_input` reports the live setting. A secret typed at a
-prompt the heuristic does not recognise is still recorded, so use `hash` where
-typed content must never reach the log.
+code:`) and, for local sessions, whether terminal echo is off. Other input
+uses pattern redaction by default. An unrecognized prompt can expose a secret.
+`RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records `data_len` and `data_sha256`
+for other input. Protect hashes too, especially for short or predictable values.
+`server_info.audit.session_input` reports the active setting.
+
+`data_len` counts characters in the supplied text, before `enter` adds a
+newline. The reply counts the UTF-8 bytes sent to the terminal, including
+the optional newline.
 
 ### 6a. Tamper-evident chain (optional)
 
@@ -586,8 +651,12 @@ It complements, and does not replace, the shipper recipes in `audit-shipper.md`.
 The realized credential surface is whatever keys the service account can use.
 Prefer one key per role/scope, revocable independently, over one all-powerful
 key. `RELAY_SHELL_SSH_KNOWN_HOSTS` defaults to `accept-new` (trust on first use);
-`strict` is recommended for production; pre-populate
-`~/.ssh/known_hosts` for the service account. Provide a JSON inventory via
+for `strict` verification, pre-populate `~/.ssh/known_hosts` for the service
+account. `ssh_keyscan` returns candidate public keys. Verify each fingerprint
+against a trusted console or independently maintained inventory before trusting
+it, including after a key rotation. See the
+[OpenSSH guidance](https://man.openbsd.org/ssh-keyscan#DESCRIPTION).
+Provide a JSON inventory via
 `RELAY_SHELL_INVENTORY` for hosts not in `ssh_config`.
 
 The SSH tools that take connection parameters (`ssh_exec`, `ssh_spawn`, `ssh_upload`,
@@ -739,10 +808,12 @@ arguments, what runs and where first and in full, and the expiry; other argument
 cut, marked), signs it with
 `ssh-keygen -Y sign -n relay-shell-confirm -f <key> <file>`, and hands the contents of
 `<file>.sig` back to the client, which passes them to
-`operation_confirm(token=..., signature=...)` and re-issues the call. A Tier-3 command or
-script too long to show in full in the line (over 4096 characters rendered) is refused
-instead (`action=confirm_too_large`): split it, or run it as a local script file by path,
-whose content the line binds by hash (ADR 0020). Keep the signing key
+`operation_confirm(token=..., signature=...)` and re-issues the call. Keep the
+line private. If a masked value affects the decision, decline and re-plan.
+A command or target outside the redaction scan, or a redacted operation too
+large to display, produces `action=confirm_too_large` without issuing a token.
+See the [challenge limits](tools.md#operation_confirm). Split the work or use a
+reviewed local script bound by hash (ADR 0020). Keep the signing key
 off the relay (a hardware `-sk` key adds touch). The file is read once at startup; any
 unparsable line, wildcard principal, `cert-authority` entry or group/other-writable file
 refuses startup (`relay-shell --check-config` reports it), and so does `signature` without
@@ -751,6 +822,9 @@ file itself, not with a certificate for it: a signature whose embedded key is no
 refused before any cryptography. A service account with root can
 still replace the file and restart the service, so cover the file with AIDE or the drift
 check and compare `server_info.confirm.signers` fingerprints after restarts.
+
+<!-- The two renderers handle the plus sign in the heading differently. -->
+<a id="windows-over-ssh"></a>
 
 ### 8b. Windows targets over OpenSSH + PowerShell 7
 
@@ -781,20 +855,19 @@ Administering **Windows hosts over OpenSSH with PowerShell 7 (`pwsh`) as the
   form (`Get-ChildItem -Recurse | Remove-Item`) hides the recursion from the
   `Remove-Item` token. Fully-abbreviated or aliased destructive forms can still
   under-classify, exactly as shell obfuscation evades the deny list (ADR 0003).
-  As on POSIX, the deny list (`RELAY_SHELL_POLICY_DENY`, e.g. `Remove-Item`,
-  `Format-Volume`) and `readonly`/`guarded` mode remain the hard controls; the
-  classifier is defence in depth.
+  Configured deny patterns take precedence in all modes. Both pattern
+  matching and the tier checks in `readonly` and `guarded` can miss an
+  equivalent command. The target account's privileges determine what it can do.
 - **Secret redaction.** Audited command *arguments* redact the PowerShell
   credential shapes (`-Credential` / `credential=`, and the
   `ConvertTo-SecureString 'plaintext' -AsPlainText` inline-secret idiom) as
-  well as the shared `-Password`/`-Token`/`-ApiKey` forms. As on POSIX this is
-  best-effort: a positional secret with no keyword (`net user bob NewP@ss`)
-  cannot be recognized and is not redacted, so prefer credential objects
-  (`Get-Credential`, a `PSCredential`) over inline plaintext.
-- **Output encoding.** `pwsh` 7 defaults to **UTF-8**, so audited output is
-  decoded correctly. The one edge: a legacy native `.exe` invoked *from* pwsh
-  (e.g. `diskpart.exe`) may emit OEM-codepage bytes, which decode with `�`
-  replacement; a display artifact, not a correctness or security issue.
+  well as the shared `-Password`/`-Token`/`-ApiKey` forms. A password in
+  `net user <name> <pass>` can still appear in the audit log. Use a protected
+  credential source on the target and keep plaintext out of command arguments.
+- **Output encoding.** `pwsh` 7 defaults to **UTF-8**. A legacy native `.exe`
+  can emit bytes in an OEM code page. If the returned text contains replacement
+  characters (`�`), verify the encoding before relying on it. The audit log
+  records output length and hash, never the output body.
 - **Interactive sessions (`ssh_spawn`).** Modern Windows OpenSSH + pwsh 7 handle
   the ConPTY-backed PTY and window resize. On older Windows OpenSSH builds the
   SSH `signal` request may be unimplemented, so `session_kill` degrades to a
@@ -882,12 +955,12 @@ Notes on the settings marked "below":
   and `operation_confirm` never wait, and spawns and forwards have their own caps
   ([ADR 0017](adr/0017-bounded-execution-lane.md)). `server_info.execution` and the §9a gauges
   and histograms show occupancy and waits.
-- **Input size:** `RELAY_SHELL_MAX_INPUT` caps, in characters, the command, stdin, script
-  body and env overlay of one call, together. The tier classifier and the deny
-  regex scan that text synchronously at about 0.5 s per MiB, so a call over the cap
-  is refused, audited as denied, rather than stalling every other session or being
-  scanned only in part (padding could then hide a command). Raise it only where
-  multi-MiB payloads are really piped through stdin or a script.
+- **Input size.** `RELAY_SHELL_MAX_INPUT` bounds the combined [policy
+  text](tools.md#policy-and-tiers) in characters. The runner denies oversized
+  requests before scanning the text for command patterns. A prefix alone
+  could miss a command at the end. Local script inspection and classification
+  of large inputs run in a worker. Raising the cap increases the work a
+  single request can require.
 - **Unauthenticated HTTP:** the server refuses to start with
   `RELAY_SHELL_TRANSPORT=http` on a non-loopback `RELAY_SHELL_HTTP_HOST` (anything
   other than `localhost` or a loopback address) unless `RELAY_SHELL_AUTH_ENABLED=true`
@@ -997,73 +1070,73 @@ It compares each shipped template against the file the installer placed:
 | logrotate         | `/etc/logrotate.d/relay-shell`                           |
 | caddyfile         | `/etc/caddy/Caddyfile` (marker line is stripped)         |
 
-Exit 0 means every entry matched byte-for-byte; exit 2 means at least one
-`DRIFT`, `MISSING`, or `ABSENT_TEMPLATE` row was reported. Pair with
-`--json` for machine-readable output (Nagios / Prometheus blackbox /
-Ansible drift-detection callouts). A cron line like:
+The comparison preserves line endings. Only the exact optional marker line
+written by `install-edge.sh` is ignored, including its single trailing LF.
+Extra blank lines and changes from LF to CRLF are drift.
 
-```cron
-17 4 * * * relay-shell /var/lib/relay-shell/venv/bin/relay-shell --verify-deploy --json > /var/log/relay-shell/drift.json
-```
-
-…lets a log shipper trip an alert when `ok: false` lands in the JSON.
+Exit 0 means every managed pair matched. Exit 2 reports at least one
+`DRIFT`, `MISSING` or `ABSENT_TEMPLATE`. With `--json`, inspect each row.
+An intentionally absent Caddy edge also reports `MISSING`. Compare that
+finding to the chosen deployment profile before taking action. The check
+covers file contents, not ownership, running versions, local overrides or
+effective privileges. Alert on unexpected rows and on missing reports.
 
 ## 11. Backup and restore
 
-The relay's persistent state is small and lives in three places; the relay is
-stateless beyond them. Back them up together:
+Preserve the running revision, configuration and host trust alongside the
+state below. Stop the service and coordinate other writers, including log
+rotation, before taking a consistent snapshot. Adapt paths to the effective
+configuration. Never publish archives, directory listings or state files.
 
-| What                                                            | Where                                                                                         | Why it matters                                                                              |
-|-----------------------------------------------------------------|-----------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------|
-| OAuth state                                                     | `${RELAY_SHELL_AUTH_STATE_DIR}/{clients.json, approvals.json, codes.json, tokens.json}` (default `/var/lib/relay-shell/oauth/`) | Losing it logs every client out and re-runs single-client lockdown from scratch (a new client can register, the old one cannot). |
-| systemd EnvironmentFile                                         | `/etc/relay-shell/relay-shell.env` (plus `/etc/relay-shell/relay-shell-edge.env` for the edge) | Source of truth for every `RELAY_SHELL_*` knob; recreating it from scratch is error-prone.  |
-| Audit log                                                       | `${RELAY_SHELL_AUDIT_PATH}` (default `/var/log/relay-shell/audit.jsonl`) plus the `audit.jsonl-YYYYMMDD[.gz]` archives | The on-host copy is the local fallback when the off-host shipper has fallen behind.        |
+| What to retain | Default location | Recovery consideration |
+|---|---|---|
+| OAuth registrations, approvals, codes and tokens, if enabled | `/var/lib/relay-shell/oauth/` | Restore the files together. Restoring old state can revive revoked access. |
+| Service and optional edge settings | `/etc/relay-shell/` | Preserve ownership and modes, including those of the EnvironmentFiles. |
+| Audit log, rotated segments and local evidence | `/var/log/relay-shell/` | Check continuity against independently retained off-host evidence. |
 
-A simple recipe (adapt to your backup tool):
+This example uses GNU tools and all three default directories. Omit an
+unused directory only after checking the deployment. Each run creates a
+new private file. A failed run can leave a partial archive. Keep it separate
+from verified backups.
 
 ```bash
-backup_dir=/root/relay-shell-backups
-sudo install -d -m 700 "$backup_dir"
-sudo install -m 600 /dev/null "$backup_dir/relay-shell-state-$(date +%F).tar.gz"
-sudo tar -czf "$backup_dir/relay-shell-state-$(date +%F).tar.gz" \
-  /etc/relay-shell \
-  /var/lib/relay-shell/oauth \
-  /var/log/relay-shell
+(
+  set -eu
+  backup_dir=/root/relay-shell-backups
+  sudo install -d -m 700 "$backup_dir"
+  archive=$(sudo mktemp --suffix=.tar.gz "$backup_dir/relay-shell-state.XXXXXXXX")
+  sudo tar -C / -czf "$archive" etc/relay-shell var/lib/relay-shell/oauth var/log/relay-shell
+  sudo tar -tzf "$archive" >/dev/null
+  printf 'Readable archive: %s\n' "$archive"
+)
 ```
 
-The `install` steps create a root-only destination (directory `0700`,
-archive `0600`) before `tar` writes sensitive OAuth state and environment material.
+Expect directory mode `0700` and archive mode `0600`. Listing checks that
+the archive can be read. Test restoration separately in isolation. Keep
+the service stopped, restore the original owners and modes (`0700` for
+the OAuth directory and `0600` for its JSON files), and recheck append-only
+flags before restarting. Inspect [template drift](#10-drift-detection)
+and follow the [upgrade recovery checks](#11a-upgrade-recovery-qualification).
 
-Restore the OAuth state with `chmod 0700 oauth/ && chmod 0600 oauth/*.json`
-preserved (the file modes are part of the trust boundary; the relay
-re-applies them on next write, but nothing should read 0644 files between restore
-and first write). The audit log is append-only
-on disk; restore it *before* the relay starts so `chattr +a` does not
-race with a write into the unmoved file. The drift-detection CLI
-(`relay-shell --verify-deploy`, §10) confirms the systemd unit + Caddyfile
-+ logrotate config match the templates after a restore.
+- Retain the complete stopped venv for rollback at the **same absolute path**.
+  To rebuild, retain the exact source revision, interpreter, locked build and
+  runtime profiles and matching artifacts. An unpinned install can differ.
+- If using Caddy, include its configuration and assess the need to recover
+  its protected data directory, including TLS keys and account state.
+- Retain the service account's SSH configuration, `known_hosts` and inventory.
+  Keep separately managed credentials in their protected store. Revalidate
+  host keys through a trusted channel before accepting changes.
 
-Additional recovery material and rebuild limits:
+### Emergency
 
-- A venv may be rebuilt for disaster recovery from a retained source revision,
-  qualified interpreter and matching hashed runtime/build profiles. An unpinned
-  `pip install relay-shell` does not reproduce the previous environment. For
-  upgrade rollback, retain the complete stopped venv and restore at the same
-  absolute path; venvs are not relocatable.
-- The Caddy data directory (`/var/lib/caddy/`): Caddy will re-issue
-  the certificate from ACME on first start. Backing it up is only
-  worth doing if you are rate-limited on the ACME directory.
-- SSH host trust is state: retain the service account's `~/.ssh/known_hosts`,
-  SSH configuration and external inventory with the recovery set. Revalidate
-  changed host keys through an independent trusted channel. `ssh_keyscan` alone
-  discovers keys; it does not authenticate them.
-
-## Emergency
-
-- Disable fast: `sudo systemctl stop relay-shell` (and revoke OAuth tokens by
-  clearing `tokens.json`, or rotate the proxy CIDR allowlist to none).
-- Revoke SSH reach: remove/disable the service account's keys on targets.
-- The audit log (off-host copy) is the post-incident record.
+- Contain access at the edge and stop the affected service. Check for other
+  relay processes, existing sessions and remote jobs independently.
+- Preserve evidence. For OAuth, use [`--auth-reject`](auth.md#operator-approval)
+  against the correct state directory to remove the affected registration,
+  approvals, codes and tokens. Removing the last client reopens registration.
+  Verify the result before reopening access.
+- Revoke affected SSH access on targets. Compare local audit history with
+  the off-host copy and investigate gaps before recovery.
 
 ### 11a. Upgrade recovery qualification
 

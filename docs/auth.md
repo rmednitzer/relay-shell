@@ -37,9 +37,10 @@ four JSON files under `RELAY_SHELL_AUTH_STATE_DIR` (`clients.json`,
 written `0o600`. The provider tightens an existing directory to `0o700` where it can and
 **refuses to start** if it is still group/other-accessible (SEC-8). No database.
 
-With the HTTP transport, `GET /readyz` reports the store as the `auth_state` check: false, and
-the answer 503, when the directory is missing, group/other-accessible or not readable,
-writable and searchable by the service account
+When HTTP and OAuth are enabled, `GET /readyz` includes the `auth_state` check.
+It returns HTTP 503 with `auth_state` false if the directory is missing,
+accessible to the group or others, or the service account cannot read,
+write and search it
 ([ADR 0021](adr/0021-readiness-and-call-latency.md); [`deployment.md` §9](deployment.md)).
 Readiness only reports; it refuses nothing.
 
@@ -47,9 +48,9 @@ Readiness only reports; it refuses nothing.
 
 ### 1. Register once → a persistent identity
 
-The client performs DCR and receives a `client_id`, stored in `clients.json`
-(`register_client`). The id is persistent: the client reuses it and never
-needs to re-register.
+The client registers once and reuses the `client_id` stored in `clients.json`.
+By default the registration stays pending until [operator approval](#operator-approval).
+If the operator removes it, the client must register again.
 
 ### 2. Authorize with PKCE → a short-lived, one-shot code
 
@@ -77,10 +78,10 @@ calls `load_access_token` to validate it. These guards matter there:
   call gets `None` → 401. There is no background sweeper, so expired records that
   are never presented are dropped whenever a new token or authorization code is
   written, which bounds the files;
-- secrets are **stored as hashes**: `tokens.json` and `codes.json` are keyed by
-  `sha256:<hex>` (refresh tokens as `refresh:sha256:<hex>`) and hold no raw token or
-  code, so a copy of the state directory yields nothing usable as a bearer
-  credential. A presented secret that is not plain URL-safe base64 (for instance a
+- the provider **hashes tokens and codes**. The keys in `tokens.json` and
+  `codes.json` are `sha256:<hex>` or `refresh:sha256:<hex>` for refresh tokens.
+  Protect the whole directory and its backups. `clients.json` can
+  contain raw client secrets. A token outside plain URL-safe base64 (for example a
   stored `sha256:...` key replayed as a token) is refused before any lookup. Files
   from before hashing are rewritten on the next start; a record that carries no
   matching `resource` binding (issued before resource binding, see below) is refused
@@ -119,17 +120,17 @@ register (once) ──> authorize+PKCE ──> code ──> exchange ──> acc
 
 #### Reuse of a rotated-out refresh token
 
-Rotation leaves a marker (`sha256:spent:<hash of the token>`, never the token, carrying the
-client id; it lives as long as the family a rotation can start, i.e. one refresh lifetime past
-the latest rotation, with at most 64 markers kept per client) in `tokens.json`. If the same refresh token is
-presented again, two parties hold it, the legitimate client and whoever copied it:
+Rotation leaves a marker in `tokens.json` keyed by `sha256:spent:<hash>`.
+The provider keeps up to 64 markers per client and extends their expiry
+on each rotation. While the marker is present, the provider handles a
+second presentation of the spent token as follows.
 
-- within 10 seconds of the rotation it is only refused (`invalid_grant`): two requests that
-  loaded the same token, or a retry that crossed the rotation, are a race, not theft;
-- later, **all access and refresh tokens of that client are revoked** and the event is logged
-  (`refresh token reuse for client ...`), so the previous access token no longer works for
-  its remaining lifetime and the client has to authorize again;
-- a replay by a different `client_id` is refused and revokes nothing.
+- Within 10 seconds it refuses the request (`invalid_grant`). Concurrent
+  requests and retries can cause reuse within this window.
+- After 10 seconds a replay by the same client ID **revokes all of that
+  client's access and refresh tokens**. The provider logs the event and
+  the client must authorize again. A delayed retry can trigger this too.
+- A different client ID gets a refusal without revocation.
 
 STPA trace (authority handover). Losses: L-1 a stolen refresh token keeps minting access
 tokens, L-2 a legitimate client is locked out by a false alarm. Hazards: H-1 a token that was
@@ -143,9 +144,8 @@ UCA-3 provided unsafely, a replay by client B revokes client A
 (`test_a_replay_by_another_client_id_does_not_revoke_the_owner`). Scenario CS-1: the thief
 refreshes first and the real client's next refresh is the replay, so the thief's family is
 revoked together with the client's (the client re-authorizes, which is the intended outcome).
-Limits: a thief who refreshes and whose copy is never replayed is invisible, and a theft
-within the 10 s grace window is not caught; both are inherent to rotation without
-sender-constraining. `client_secret` values are stored as the SDK compares them (raw) in
+Limits: reuse detection needs a retained marker and a replay outside the grace window.
+It cannot attribute a replay to a person. `client_secret` values are stored as the SDK compares them (raw) in
 `clients.json` (0600, state dir 0700).
 
 ### 6. Persistence across restarts
@@ -165,11 +165,18 @@ operator rejection removes that registration too, requiring onboarding again.
 
 ### 8. Revocation
 
-`revoke_token` removes the presented token. Revocation does **not** cascade
-between an access token and its paired refresh token (RFC 7009 leaves that
-unspecified and the provider opts out, in both directions; see the
-`test_revoke_*` cases). To fully cut a client off, revoke both, or let the
-short access TTL expire and revoke the refresh token.
+For an active token, `revoke_token` removes **only the presented token**.
+Revoking an access token leaves the refresh token able to mint a new pair.
+Revoking a refresh token leaves existing access tokens valid until they
+expire or are separately revoked. [RFC 7009 §2.1](https://www.rfc-editor.org/rfc/rfc7009#section-2.1)
+permits revoking a related refresh token and recommends invalidating access
+tokens from the same grant when revoking a refresh token. The provider
+does not implement that recommendation. See the `test_revoke_*` cases.
+
+To remove a registration and its grants, follow the
+[operator procedure](#operator-approval). During an incident,
+[contain access first](deployment.md#emergency). Revoking a token cannot
+stop a running command or close an existing terminal.
 
 ### 9. Resource binding (RFC 8707)
 
@@ -202,30 +209,38 @@ Registration alone therefore used to be enough to obtain a token, which is shell
 execution as the service user: the first party to register won, and a client store
 that read as empty (a missing or corrupt `clients.json`) reopened the race.
 
-With `RELAY_SHELL_AUTH_REQUIRE_APPROVAL=true` (**the default**) a newly registered
-client is **pending**: `/register` still succeeds, but `/authorize` answers
-`access_denied` until the operator approves the client **on the host** that owns
-the state directory:
+When OAuth is enabled, `RELAY_SHELL_AUTH_REQUIRE_APPROVAL=true` by default.
+New clients are **pending**. Registration succeeds, but `/authorize`
+returns `access_denied` until an operator approves the client.
+
+Run the CLI on the host that owns the state, with the service's actual
+`RELAY_SHELL_AUTH_STATE_DIR`. See [the systemd example](deployment.md#5-oauth-21-optional).
+Check the client ID and every redirect URI against the client you intended
+to register. A server log or a pending entry alone cannot establish identity.
 
 ```bash
-relay-shell --auth-list                    # client_id, approved|pending, redirect URIs
-relay-shell --auth-approve <client_id>     # takes effect on the next /authorize, no restart
-relay-shell --auth-reject  <client_id>     # remove it with its approval, codes and tokens
+relay-shell --auth-list
 ```
 
-Onboarding a connector is therefore: add it in the MCP client (this registers it),
-read its `client_id` and redirect URI from `--auth-list`, check that they are the
-client you just added, then approve it. A pending client you do not recognise is
-the attack this gate exists to stop: reject it. Under single-client lockdown,
-rejecting the only client also reopens registration, so the intended client can
-register. The server logs each refused authorization with the command to run.
+Choose one action. Replace `CLIENT_ID` with the verified identifier.
 
-- **Upgrading.** Clients already on disk when `approvals.json` does not yet exist
-  are carried over as approved (listed as "carried over"), so an upgrade does not
-  lock the existing client out. Only clients registered afterwards are pending.
-- **Fail closed.** A state file that exists but cannot be parsed is an error, not an
-  empty store: `/register` refuses (and leaves `clients.json` untouched) and
-  `--auth-list` reports it; an unreadable `approvals.json` approves nothing.
+| Decision | Command | Expected result |
+|---|---|---|
+| Admit the client | `relay-shell --auth-approve CLIENT_ID` | The next `/authorize` can proceed without a restart. |
+| Remove the client | `relay-shell --auth-reject CLIENT_ID` | Removes the registration, approval, codes and tokens. Removing the last client **reopens registration** under single-client lockdown. |
+
+Run `--auth-list` again to verify the registration status. The CLI and
+server can write concurrently and each state file is replaced separately.
+The list does not verify token removal. After an error or interrupted
+removal, keep access contained and reconcile all four files privately
+before retrying or reopening access.
+
+- **Upgrading and restoring.** If `approvals.json` is absent on provider
+  startup, existing registrations are carried over as approved. Restore
+  the state files together. Review entries marked "carried over".
+- **Unreadable state.** `--auth-list` reports an error for malformed
+  client or approval JSON. An unreadable client store blocks registration.
+  With approval required, an unreadable approval store grants no approvals.
 - **Opting out.** `RELAY_SHELL_AUTH_REQUIRE_APPROVAL=false` restores the previous
   behavior. Do that only where the edge itself authenticates the caller (a client
   certificate or an identity-aware proxy in front of `/register` and `/authorize`).

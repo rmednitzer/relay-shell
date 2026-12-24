@@ -1,0 +1,8 @@
+{# The theme's source component fetches repository statistics from the
+   visitor's browser. Keep this an ordinary link in both navigation menus. #}
+<a class="md-source" href="{{ config.repo_url }}" title="{{ lang.t('source') }}">
+  <span class="md-source__icon md-icon" aria-hidden="true">
+    {% include ".icons/" ~ config.theme.icon.repo ~ ".svg" %}
+  </span>
+  <span class="md-source__repository">{{ config.repo_name }}</span>
+</a>

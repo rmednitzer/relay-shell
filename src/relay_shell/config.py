@@ -70,10 +70,9 @@ class Settings(BaseSettings):
     max_output_hard: int = Field(default=1_048_576, ge=4096, le=134_217_728)
     # Ceiling, in characters, on the text a single call may put in front of the
     # policy layer (command, stdin, script body and env overlay together). The tier
-    # classifier and deny regex run synchronously on the event loop at about 0.5 s
-    # per MiB, so unbounded input would stall every session. A call over the ceiling
-    # is refused (audited as denied) rather than scanned partially, which would let
-    # padding hide a command. Raise it for deployments that pipe multi-MiB payloads.
+    # classifier runs off the event loop for local scripts and large inputs.
+    # Bound total work too. Refuse an oversized call before classification,
+    # since checking only a prefix could miss a command at the end.
     max_input: int = Field(default=2_097_152, ge=1024, le=134_217_728)
     default_timeout: int = Field(default=60, ge=1, le=86_400)
     max_timeout: int = Field(default=900, ge=1, le=86_400)

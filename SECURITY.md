@@ -30,14 +30,17 @@ Code review and CI do not prove deployed configuration or legal compliance.
 
 ## Model
 
-`relay-shell` is operator infrastructure. It deliberately runs **without an internal
-sandbox** and executes commands with the full privileges of its service
-account. That is the point of the tool; see
-`docs/adr/0002-no-sandbox-full-access.md`. It is also **open by default**
-(`docs/adr/0013-open-by-default-with-unsafe-notices.md`): with the default settings no command
-is refused for what it does; every call is classified and audited, and a risky one is answered
-with a notice. Every control that refuses or delays a call is opt-in. Security is achieved by
-**compensating controls** and by **deployment discipline**, not by constraining the executor.
+`relay-shell` is operator infrastructure **without an internal sandbox**.
+Full host administration is the intended default deployment. A dedicated
+daemon account can have root authority through host-provisioned `sudo`
+([ADR 0002](docs/adr/0002-no-sandbox-full-access.md)). Count every client
+that can call that relay as a host administrator. Installation alone grants
+no sudo rights.
+
+The default command policy is [open](docs/adr/0013-open-by-default-with-unsafe-notices.md).
+Classification, auditing and risk notices do not prevent an operation.
+Restrictions based on what a command does are opt-in. Input validation,
+resource limits, configured host verification and transport checks still apply.
 
 ### Trust boundary
 
@@ -73,15 +76,17 @@ server instructions and `operating_guide`, and the MCP tool annotations
   admits a call they refuse. With the default `RELAY_SHELL_CONFIRM_APPROVAL=client` the client
   that received the token can arm it, so the approval is only as strong as that client's own
   prompt to its user; with `signature` only an SSH signature over the plan's challenge by a
-  key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` arms it (ADR 0015), so the model cannot
-  approve its own irreversible call.
+  key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` arms it (ADR 0015). Keep signing
+  keys outside the relay's reach. A root-capable client can still change
+  the host, including the relay itself. Monitor the signer list independently.
 - **Append-only audit** (`audit.jsonl`). One JSON object per line:
   timestamp, tool, tier, denied flag, redacted/truncated args, SHA-256 of the output, output
   byte length, exit code, request id, client id, and for confirmation, cancellation and
   intent records an `action` (with the content binding in `content`). The output **body is
   never written**, only its hash and length. Make the file append-only on
-  disk (`chattr +a`) and ship it off-host; the bundled logrotate config
-  preserves the attribute across rotation. See
+  disk (`chattr +a`) and ship it off-host. Rotation temporarily clears
+  the attribute. Verify that it was restored on the active log and archives.
+  See
   [`docs/audit-shipper.md`](docs/audit-shipper.md) for worked Vector,
   Fluent Bit, and `systemd-journal-remote` recipes. Optionally set
   `RELAY_SHELL_AUDIT_CHAIN=true` for a per-record hash chain
@@ -121,81 +126,9 @@ server instructions and `operating_guide`, and the MCP tool annotations
   and privilege-relevant `prctl` syscalls are recorded as extra audit lines
   (`docs/adr/0006-seccomp-notify-audit-channel.md`). It observes and never blocks; it is not a
   sandbox.
-- **Secret redaction.** Audited arguments are scrubbed for bearer tokens,
-  API keys, private-key blocks, `Authorization` headers, long-name CLI
-  flags (both `--password` and single-dash `-token=` forms, including
-  PowerShell `-Credential VALUE` and the `ConvertTo-SecureString '...'
-  -AsPlainText` inline-secret idiom; WIN-1 / ADR 0011),
-  URL-embedded credentials, cloud-provider assignment forms (AWS
-  `*_SECRET_ACCESS_KEY=`, Azure connection-string `AccountKey=`/
-  `SharedAccessKey=` and SAS `sig=`), and a set of structurally-anchored
-  provider token shapes (Google `AIza`/`ya29.`, Stripe `sk_`/`rk_`, GitLab
-  `glpat-`, npm `npm_`, PyPI `pypi-`, GitHub `gh*_`, OpenAI `sk-`, Anthropic
-  `sk-ant-`, HuggingFace `hf_`, AWS `AKIA`, Slack `xox*` tokens and
-  incoming-webhook URLs, and JWTs) that are
-  collapsed even when they arrive bare in a JSON body or log line. Anchors track the canonical
-  secret-scanning rulesets; each is keyed on prefix + length, never on
-  the value's character class. Audited arguments that arrive as raw `bytes`
-  are decoded and scrubbed too, and redaction is applied to dict **keys** as
-  well as values. The compact short-form
-  `-p<value>` is intentionally redacted only for MySQL-family commands
-  (`mysql`, `mariadb-dump`, `mycli`, ...) because `-p` is overloaded
-  elsewhere (`ssh -p22`, `nmap -p1-1000`); operators putting passwords
-  inline should use `--password=...` or `~/.my.cnf` instead. Quoted
-  multi-word values (`PASSWORD="a b c"`, `{"password": "a b c"}`), hyphenated
-  secret flags (`--client-secret V`, `--access-token V`, `--passphrase V`),
-  `curl -u user:pass`, `sshpass -p`, `docker login -p`, `openssl -pass pass:`
-  and URL passwords containing `@` are covered. A password containing `/` in a
-  URL cannot be told from a path and is not redacted. Compound key variables
-  (`SECRET_KEY=`, `DJANGO_SECRET_KEY=`, `ENCRYPTION_KEY=`, `PRIVATE_KEY=`,
-  `ACCESS_KEY=`, `SIGNING_KEY=`, `*_KEY_BASE=`) and PGP private-key blocks are covered;
-  positional secrets with no keyword (`htpasswd -b f user PW`, `echo PW | sudo -S`,
-  `chpasswd`) are not. **Redaction never hides shell structure** (PATTERNS_VERSION 19): a
-  redacted value is one shell word and ends at an unquoted `;`, `&`, `|`, `<`, `>`, `(`,
-  `)`, backtick, `$(`, whitespace or newline, and the redactor lexes the command (quotes,
-  escapes, substitutions, comments, here-documents) and cuts any redacted span at the first
-  character that is live shell syntax there, including a `$(` or backtick inside double
-  quotes. So a command, redirect or substitution glued to a secret
-  (`curl -H Authorization:x http://h/;rm -rf /srv`, `token=x>/etc/passwd`,
-  `--password "$(rm -rf /srv)"`) stays visible in the record and in a signed challenge; a
-  quoted value with nothing before the substitution is shown as is. This lexing applies
-  only to the arguments a shell runs: `command` (`shell_exec`, `shell_spawn`, `ssh_exec`,
-  `ssh_spawn`, `ssh_fanout`), `script` (`shell_script` with `bash` or `sh`), `stdin` and
-  `session_send` `data`. `stdin` counts as shell text on purpose: the policy classifies it
-  as command text and a shell fed it runs it, so a command hidden in it matters more than
-  the tail of a secret with live shell syntax piped to another program. Every other
-  argument (`env_json`, a `python` script, paths, hosts) is literal data no shell parses:
-  a matched value in it is replaced whole, `$(` and backticks included
-  (`{"PASSWORD": "$(x)"}` records `{"PASSWORD": "[REDACTED]"}`), while a bare value still
-  ends where its rule ends it. An `env_json` value a later shell runs (`PROMPT_COMMAND`) is
-  data too: only a secret-shaped span in it is replaced. A private-key block is
-  recognised only when its body is PEM-shaped (header lines, base64, whitespace), and one
-  that spans unquoted lines (stdin, a here-document) is replaced line by line, keeping the
-  line breaks and any line that is not a single base64 word. The consequences: an unquoted
-  secret that itself contains one of those characters is cut at the first, and its tail is
-  recorded (quote the value, which the quote-aware rules consume whole); a bare
-  `Authorization:` header value is a word, or a scheme and a credential, plus `, word`
-  continuations (a quoted one is replaced up to its closing quote, at any length); and a single word made only of base64 characters on its own line inside a
-  key block is still replaced (the line break stays visible). Also covered: `:=` and `=>`
-  assignments, an unterminated PEM private-key block (header and base64 body lines; a
-  command on the next line stays visible), `https://TOKEN@host` user-info with no colon
-  (web schemes, 12 or more characters), `scheme://:PW@host` with an empty user,
-  `*_PASS=`/`pass=`/`"pass":`, `Cookie:`/`Set-Cookie:` headers, `?key=`/`&key=` query
-  parameters, AWS `Signature=`/`X-Amz-Signature=`, `.netrc` `password`, Vault `hvs.`/`hvb.`/
-  `hvr.` tokens, Discord webhook URLs, and the secret flags of `aws configure set`,
-  `redis-cli -a/--pass`, `unzip|zip -P`, `ldap* -w`, `smbclient -U user%PW` (a
-  backslash-escaped character is part of the password there and in `curl -u user:PW`),
-  `openssl -k|-K`, `ssh-keygen -N|-P`, `keytool -storepass|-keypass`, `az login -p` and
-  `nmcli ... password|psk`. `stdin` of `shell_exec` is recorded under the same rules: a
-  secret in it is redacted only when it has one of these shapes. **Input typed into a PTY
-  session** has no keyword for any of this to find, so `session_send` input is
-  withheld from the audit record when the session is at a secret prompt (the last
-  output line reads like one, or the terminal has echo off), and
-  `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records only its length and SHA-256 for
-  deployments that must never log typed content (at a recognised secret prompt the digest
-  is withheld too, since an unsalted hash of a password can be brute-forced). A secret typed at a prompt this
-  heuristic does not recognise is still recorded. See
-  `src/relay_shell/redaction.py` for the full pattern set.
+- **Secret redaction.** The audit and signed approval views mask recognized
+  credentials before shortening the display. They can still contain sensitive
+  data. See [What redaction covers](#what-redaction-covers).
 - **OAuth client approval.** Dynamic registration is open and the authorization
   endpoint has no login step, so without a gate any client that can register could obtain
   tokens. New clients are *pending* until the operator approves them on the host
@@ -219,28 +152,84 @@ server instructions and `operating_guide`, and the MCP tool annotations
   refused without running; session, listing and diagnostic tools never wait,
   ADR 0017), bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
-  session lifetime). Policy text over `RELAY_SHELL_MAX_INPUT` is refused before any pattern
-  runs over it. Failure paths return a structured error string, flagged
-  with the MCP `isError` field (ADR 0016); a tool never raises into the transport.
-  The flag means a call did not do what was asked, not that it had no effect. An SSH timeout,
+  session lifetime). The runner prepares a bounded audit view and refuses
+  policy text over `RELAY_SHELL_MAX_INPUT` before scanning it for command
+  patterns. Tool failures carry a structured error string and the MCP
+  `isError` flag (ADR 0016). A failed call can have partial effects. An SSH timeout,
   or a connection lost after the command was sent, is reported as `outcome unknown`
   (`OutcomeUnknownError`, ADR 0018): the remote command may have run, partly or fully, so
   reconcile the remote state before retrying a mutation.
 - **Optional OAuth 2.1 edge** (HTTP transport): dynamic
   client registration with single-client lockdown, PKCE, file-backed
-  access/refresh tokens (stored hashed, never raw) with rotation and expiry. **Opt-in, disabled by
+  access/refresh tokens (stored by hash) with rotation and expiry. Registered
+  client secrets can be present in clear text in `clients.json`. **Opt-in, disabled by
   default** (`RELAY_SHELL_AUTH_ENABLED=false`); enable it for any HTTP exposure
   beyond a trusted loopback + edge. See [`docs/auth.md`](docs/auth.md) for the
   authentication lifecycle.
+
+### What redaction covers
+
+Keep credentials out of commands, scripts, terminal input and public reports.
+Prefer a protected credential source on the target. An argument can be exposed
+by process listings, shell history or a client before the relay ever sees it.
+Treat logs, audit exports and approval files as sensitive. This follows the
+[OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude)
+and addresses part of [ASVS 5.0.0, chapter 16](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x25-V16-Security-Logging-and-Error-Handling.md),
+specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
+
+| Input | What the redactor recognizes |
+|---|---|
+| Credentials in text | Bearer tokens, authorization and cookie headers, URL user information, secret assignments, JSON keys, long CLI flags, private-key blocks and recognizable provider tokens. A slash in a URL password can look like a path boundary. |
+| Program-specific flags | Examples include MySQL's compact `-p`, `curl -u`, `sshpass -p`, `docker login -p`, `redis-cli -a`, `openssl -pass`, `ssh-keygen -N`, `ldapsearch -w`, `nmcli` credentials and PowerShell `-Credential` and `ConvertTo-SecureString -AsPlainText`. The same short flag can mean something else on another command. |
+| Positional passwords (patterns version 20) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
+| Password input (version 20) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. |
+| Curl cookies (versions 20 and 21) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
+
+Version 21 checks which options take an argument against
+[curl 8.14.1](https://github.com/curl/curl/blob/curl-8_14_1/src/tool_getparam.c).
+It recognizes groups of short flags and the `--expand-` prefix without
+evaluating variables. Different option sets can make an argument ambiguous.
+Withhold approval if the command or destination is unclear.
+
+**Limits.** Patterns are heuristics. They do not evaluate aliases, arbitrary
+wrappers, format programs or computed words. The audit view scans a bounded
+prefix of each string and normally shows up to 500 characters. The
+[signed view](docs/tools.md#operation_confirm) refuses a plan if it cannot
+scan and show the redacted operation in full. An operation hash covers the
+original values. Decline a plan when a hidden value affects the decision.
+
+For shell text (`command`, shell `script`, `stdin` and session `data`), the
+lexer preserves live operators, redirects and substitutions so a following
+command stays visible. Quoted and escaped characters can be data. Unquoted
+`;`, `&`, `|`, `<`, `>`, parentheses, tabs or newlines can end a match.
+`$(` and backticks can also end it inside double quotes. The remaining text
+can include part of a secret. This trade-off applies to stdin because a shell
+can execute it. A private-key block split over live lines is redacted line by
+line. In other fields, including `env_json` and non-shell scripts, the
+redactor treats matched values as data. It also checks nested dictionary
+keys and decodes byte strings. See the [rules](src/relay_shell/patterns.py)
+and [redactor](src/relay_shell/redaction.py) for exact matching and limits.
+
+**Interactive input.** At a recognized secret prompt or when terminal echo
+is off, `session_send` withholds input and its digest from the audit log.
+`RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records only the length and SHA-256
+of other input. The default redacted mode may record an unrecognized secret.
+See [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
+
+**If a credential was recorded**, restrict access to the log and its copies,
+arrange revocation or rotation, and follow the private reporting process.
+Upgrading cannot sanitize existing audit records, exports or signed files.
+Preserve the evidence and its chain.
 
 ### Deployment requirements (operator's responsibility)
 
 These are **required**, not optional, for any non-local deployment:
 
-1. Choose one explicit runtime posture:
-   - **Scoped** (recommended): dedicated unprivileged service account
-   - **Privileged** (maximum capability): root/system-level service on an isolated host
-   In either posture, document and review the decision.
+1. Document and verify the service's **effective authority**. For the default
+   administrator deployment use a dedicated account on a trusted host and
+   [verify root execution through the relay](docs/deployment.md#3-systemd).
+   For a scoped deployment limit the account's OS grants and SSH credentials
+   explicitly. A non-root daemon UID alone proves neither posture.
 2. Bind the HTTP transport to loopback and place a TLS reverse proxy in
    front with an IP allowlist (reference `deploy/Caddyfile`). Besides `/mcp`, the HTTP
    transport serves `/metrics`, `/healthz` and `/readyz` without authentication (they bypass

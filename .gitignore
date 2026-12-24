@@ -6,6 +6,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.venv-docs/
 venv/
 .mypy_cache/
 .ruff_cache/
@@ -14,8 +15,9 @@ venv/
 .coverage.*
 htmlcov/
 
-# MkDocs build output
+# Zensical build output and local cache
 site/
+/.cache/
 
 # Runtime state / secrets (NEVER commit)
 *.env

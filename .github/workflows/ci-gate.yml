@@ -30,7 +30,7 @@ jobs:
       # directly by the ruleset and left out here so this job's polling deadline
       # does not hinge on the slowest rehearsal. tests/test_ci_gate.py pins both.
       REQUIRED_CHECKS: |-
-        Build (MkDocs Material)
+        Build documentation
         check (py3.12)
         check (py3.14)
         gitleaks (secret scan)

@@ -3,13 +3,20 @@
 v0.6.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
 `mcp>=2,<3` · Apache-2.0
 
-`relay-shell` is a [Model Context Protocol](https://modelcontextprotocol.io) server for complete
-shell and SSH operation: local commands and scripts, interactive PTY sessions, fleet operation
-over SSH, SFTP transfers and port forwards.
+`relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
+client a shell on hosts you administer. It runs local commands and scripts, keeps
+interactive terminals open, and supports SSH, SFTP and port forwarding.
 
-It is operator infrastructure for hosts you own and administer. It runs with the privileges of
-its service account, with no sandbox, and it is **open by default**: with the default settings
-no command is refused for what it does. What it adds is a record and a warning:
+**Full host administration is intentional.** The default policy is `open`.
+Commands run without a sandbox and can use all the privileges of the account
+that starts the relay. The reference service uses a dedicated account with
+host-authorized, noninteractive `sudo` for root operations. The installer
+does not grant sudo or change remote SSH privileges. Treat access to such a
+relay as root access to the host. See the [deployment checks](docs/deployment.md#3-systemd).
+
+**Command restrictions are opt-in.** The default configuration records calls,
+warns about risk and enforces resource limits. No command is refused for what
+it does.
 
 - **Per-call audit:** one JSON line with the redacted arguments, the output's SHA-256 and
   length (never its body), the exit code, the client and the assessed tier. An optional hash
@@ -65,7 +72,7 @@ needs independently retained off-host evidence. See the
 | `ssh_forward_list` / `ssh_forward_close` | List or close active forwards. |
 | `ssh_check` | Probe connectivity across the inventory or a host list. |
 | `ssh_fanout` | Run one command on many hosts in parallel; per-host exit codes in one JSON. |
-| `ssh_keyscan` | Fetch host keys with `ssh-keyscan` to pre-populate `known_hosts`. |
+| `ssh_keyscan` | Fetch candidate host keys. Verify fingerprints independently before trusting them. |
 | `ssh_hosts` | Show the resolved inventory (`~/.ssh/config` plus the inventory file). |
 
 | Sessions (local and SSH PTY) | Purpose |
@@ -100,14 +107,17 @@ is CPython 3.12; other interpreter/OS combinations are not qualified.
 git clone https://github.com/rmednitzer/relay-shell.git && cd relay-shell
 python3.12 -m venv .venv
 . .venv/bin/activate
+python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
 python -m pip install --only-binary=:all: --require-hashes -r requirements/development-py3.12.txt
 python -m pip install --no-deps --no-build-isolation -e ".[dev]"
 python -m pip check
+relay-shell --version
 
-relay-shell                              # stdio transport
-RELAY_SHELL_TRANSPORT=http relay-shell   # streamable-http on 127.0.0.1:8080
-relay-shell --check-config               # validate config, print unsafe-setting notes
-relay-shell --verify-deploy              # compare installed templates with the shipped ones
+# Local use. Keep the audit log outside the checkout.
+umask 077
+export RELAY_SHELL_AUDIT_PATH="${XDG_STATE_HOME:-$HOME/.local/state}/relay-shell/audit.jsonl"
+mkdir -p "$(dirname "$RELAY_SHELL_AUDIT_PATH")"
+relay-shell --check-config
 ```
 
 The example uses Ubuntu 24.04 / CPython 3.12. On Ubuntu 26.04, use
@@ -115,14 +125,28 @@ The example uses Ubuntu 24.04 / CPython 3.12. On Ubuntu 26.04, use
 installation using the runtime-only lock and an isolated builder, follow the
 [deployment guide](docs/deployment.md#2-install).
 
-Register with an MCP client (stdio):
+`--version` prints the version of the selected executable without loading
+settings. Run `--check-config` separately to validate the configuration.
+For a running service, check `server_info` through the intended MCP client.
+
+For the default stdio transport, let the MCP client start the server. Launch
+the client from this environment or set the absolute executable and audit paths
+in its private configuration. This example assumes the client inherits the
+environment and can find `relay-shell` on its search path.
 
 ```json
 { "mcpServers": { "relay-shell": { "command": "relay-shell" } } }
 ```
 
-Configuration comes from `RELAY_SHELL_*` environment variables, optionally via a `.env` file;
-see [`.env.example`](.env.example) and [`docs/deployment.md`](docs/deployment.md).
+For a local HTTP client, run `RELAY_SHELL_TRANSPORT=http relay-shell` in
+the prepared shell and use `http://127.0.0.1:8080/mcp`. Any process that
+can reach this unauthenticated listener has the relay's authority. Use it
+only on a trusted host. See [HTTP deployment](docs/deployment.md#4-network-edge-http-transport)
+before exposing a service.
+
+`RELAY_SHELL_*` variables override a `.env` file in the process working directory.
+Choose a trusted working directory and keep real settings out of version control.
+See [`.env.example`](.env.example) and the [deployment guide](docs/deployment.md).
 
 ## Default behaviour
 
@@ -153,7 +177,7 @@ and startup checks include:
 
 | Bound | Setting (default) | Behaviour |
 |-------|-------------------|-----------|
-| Input size (command, stdin, script, env) | `RELAY_SHELL_MAX_INPUT` (2,097,152 characters) | refused, because the policy scan is synchronous |
+| Input size (command, stdin, script, env) | `RELAY_SHELL_MAX_INPUT` (2,097,152 characters) | refused before classification to bound the work per call |
 | One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | local process group terminated; remote termination is best effort; use `shell_spawn` / `ssh_spawn` for longer work |
 | Live sessions / forwards | `RELAY_SHELL_MAX_SESSIONS` (64), `RELAY_SHELL_MAX_FORWARDS` (64) | a new one is refused at the cap |
 | Run-to-completion calls at once (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) | `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32), `RELAY_SHELL_MAX_QUEUED_CALLS` (64) | further calls wait their turn; past 64 waiters a call is refused without running; every other tool (sessions, spawns, forwards, listings, diagnostics) never waits ([ADR 0017](docs/adr/0017-bounded-execution-lane.md)) |
@@ -192,10 +216,10 @@ See [`docs/deployment.md`](docs/deployment.md#8a-tier-3-confirmation-broker-opti
 
 ## Security
 
-The server grants real administrative power. Run it as a scoped service account, only on hosts
-you are authorized to administer, behind the network controls in
-[`docs/deployment.md`](docs/deployment.md). A privileged (root or sudo) deployment is supported
-for isolated administrative hosts with strict network controls and full audit shipping.
+Run the service on a trusted administrative host, restrict who can reach it
+and retain audit evidence independently. For a narrower deployment, limit the
+account's host grants and SSH credentials. See the
+[deployment guide](docs/deployment.md).
 [`SECURITY.md`](SECURITY.md) has the threat model and how to report a vulnerability.
 
 Besides the audit record, notices and bounds above:

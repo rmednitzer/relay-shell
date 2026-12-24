@@ -2,6 +2,7 @@
 
 Covers the process-level surface (`__main__.main`):
 
+* ``--version``: identify the selected executable without initializing a relay.
 * ``--check-config`` (B-013): validate config and build the server, no transport.
 * The print-and-return-2 path for invalid configuration
   (T-001 from `docs/runbook.md` section 5.3).
@@ -16,6 +17,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+from relay_shell import __version__
 
 
 def _run_main(
@@ -39,6 +42,32 @@ def _run_main(
         cwd=str(cwd) if cwd else None,
         timeout=30,
     )
+
+
+def test_version_does_not_initialize_the_relay(tmp_path: Path) -> None:
+    audit = tmp_path / "audit.jsonl"
+    proc = _run_main(
+        ["--version"],
+        cwd=tmp_path,
+        env_extra={"RELAY_SHELL_TRANSPORT": "invalid", "RELAY_SHELL_AUDIT_PATH": str(audit)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == f"relay-shell {__version__}\n"
+    assert proc.stderr == ""
+    assert not audit.exists()
+
+
+def test_version_cannot_report_success_for_an_unrun_check(tmp_path: Path) -> None:
+    audit = tmp_path / "audit.jsonl"
+    proc = _run_main(
+        ["--check-config", "--version"],
+        cwd=tmp_path,
+        env_extra={"RELAY_SHELL_AUDIT_PATH": str(audit)},
+    )
+    assert proc.returncode == 2
+    assert "--version must be used alone" in proc.stderr
+    assert proc.stdout == ""
+    assert not audit.exists()
 
 
 def test_check_config_succeeds_on_valid_env(tmp_path: Path) -> None:
@@ -78,6 +107,7 @@ def test_check_config_help_lists_the_flag() -> None:
     proc = _run_main(["--help"])
     assert proc.returncode == 0
     # argparse writes --help output to stdout.
+    assert "--version" in proc.stdout
     assert "--check-config" in proc.stdout
     assert "CI pipelines" in proc.stdout
 

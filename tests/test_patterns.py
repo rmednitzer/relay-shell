@@ -53,6 +53,14 @@ def test_tables_compile_and_expose_required_names() -> None:
         "URL_CREDS_PATTERN",
         "MYSQL_FAMILY_CLI_PATTERN",
         "MYSQL_COMPACT_PASSWORD_PATTERN",
+        "POSITIONAL_COMMAND",
+        "HTPASSWD_OPTION",
+        "CURL_COOKIE_OPTION",
+        "CURL_VALUE_OPTION",
+        "PASSWORD_PIPE",
+        "CHPASSWD_COMMAND",
+        "CHPASSWD_REDIRECT",
+        "CHPASSWD_RECORD",
         "TIER2_PATTERN",
         "TIER3_PATTERN",
         "PRIV_ESC_PATTERN",
@@ -93,6 +101,152 @@ def test_policy_consumes_the_published_tables() -> None:
 
 
 # --- Redaction: positive (catches the secret) + negative (does not over-scrub) ---
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("htpasswd -b users alice SAMPLE", "htpasswd -b users alice [REDACTED]"),
+        ("htpasswd -bnB alice SAMPLE", "htpasswd -bnB alice [REDACTED]"),
+        ("htpasswd -nb \\\n  alice SAMPLE", "htpasswd -nb \\\n  alice [REDACTED]"),
+        ("sudo -- htpasswd -nb alice SAMPLE", "sudo -- htpasswd -nb alice [REDACTED]"),
+        (
+            "htpasswd -b -r 5000 -- file alice SAMPLE",
+            "htpasswd -b -r 5000 -- file alice [REDACTED]",
+        ),
+        (
+            "htpasswd -cB -C 10 -b 'user file' alice 'SAMPLE x'",
+            "htpasswd -cB -C 10 -b 'user file' alice [REDACTED]",
+        ),
+        ("sudo /usr/bin/htpasswd -nb alice SAMPLE", "sudo /usr/bin/htpasswd -nb alice [REDACTED]"),
+        ('wpa_passphrase "guest wifi" "SAMPLE words"', 'wpa_passphrase "guest wifi" [REDACTED]'),
+        (r"wpa_passphrase guest\ wifi SAMPLE\ words", r"wpa_passphrase guest\ wifi [REDACTED]"),
+        ("curl -b sid=SAMPLE https://example.org", "curl -b [REDACTED] https://example.org"),
+        ("curl --expand-cookie sid=SAMPLE URL", "curl --expand-cookie [REDACTED] URL"),
+        ("curl --expand-cookie=sid=SAMPLE URL", "curl --expand-cookie=[REDACTED] URL"),
+        ("curl -bsid=SAMPLE -b 'a=1; b=SAMPLE'", "curl -b[REDACTED] -b [REDACTED]"),
+        ('curl --cookie="sid=SAMPLE" -o file', "curl --cookie=[REDACTED] -o file"),
+        ('curl -b sid="SAMPLE$(id)"; pwd', 'curl -b "[REDACTED]$(id)"; pwd'),
+        ("curl -b \\\n  sid=SAMPLE", "curl -b \\\n  [REDACTED]"),
+        ("echo SAMPLE | sudo -S id", "echo [REDACTED] | sudo -S id"),
+        ("echo SAMPLE words | sudo -SE id", "echo [REDACTED] [REDACTED] | sudo -SE id"),
+        ("echo -n 'SAMPLE text'|sudo -u account -S id", "echo -n [REDACTED]|sudo -u account -S id"),
+        (r"printf '%s\n' SAMPLE | sudo --stdin id", r"printf '%s\n' [REDACTED] | sudo --stdin id"),
+        ("printf %s SAMPLE SAMPLE | sudo -S id", "printf %s [REDACTED] [REDACTED] | sudo -S id"),
+        (
+            r"printf '%s\n' SAMPLE visible | sudo -S id",
+            r"printf '%s\n' [REDACTED] visible | sudo -S id",
+        ),
+        (
+            "printf %s alice:SAMPLE SAMPLE | sudo -n -- chpasswd",
+            "printf %s alice:[REDACTED] [REDACTED] | sudo -n -- chpasswd",
+        ),
+        ("echo alice:SAMPLE | chpasswd", "echo alice:[REDACTED] | chpasswd"),
+        ("echo alice:SAMPLE words | chpasswd", "echo alice:[REDACTED] [REDACTED] | chpasswd"),
+        ("echo 'alice:SAMPLE x' | sudo chpasswd", "echo 'alice:[REDACTED]' | sudo chpasswd"),
+        (r"printf '%s\n' alice:SAMPLE | chpasswd", r"printf '%s\n' alice:[REDACTED] | chpasswd"),
+        (
+            r"printf '%s:%s\n' alice SAMPLE bob SAMPLE | sudo chpasswd",
+            r"printf '%s:%s\n' alice [REDACTED] bob [REDACTED] | sudo chpasswd",
+        ),
+        (
+            r"printf 'alice:%s\n' SAMPLE | chpasswd",
+            r"printf 'alice:%s\n' [REDACTED] | chpasswd",
+        ),
+        ("chpasswd <<< 'alice:SAMPLE'", "chpasswd <<< 'alice:[REDACTED]'"),
+        ("chpasswd <<<alice:SAMPLE host:port", "chpasswd <<<alice:[REDACTED] host:port"),
+        (
+            "sudo chpasswd <<'EOF'\nalice:SAMPLE x\nbob:SAMPLE\nEOF\nhost:port",
+            "sudo chpasswd <<'EOF'\nalice:[REDACTED]\nbob:[REDACTED]\nEOF\nhost:port",
+        ),
+    ],
+)
+def test_positional_credentials(command: str, expected: str) -> None:
+    assert redaction.redact_counted(command) == (expected, expected.count("[REDACTED]"))
+    assert redaction.redact_counted(expected) == (expected, 0)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "htpasswd -B users alice",
+        "htpasswd -b users alice",
+        "htpasswd -n alice",
+        "htpasswd --nonsense-b file user sample",
+        "htpasswd -nb alice # usage comment",
+        "wpa_passphrase 'guest wifi' < input",
+        "echo wpa_passphrase guest docs",
+        "echo 'curl -b sid=example'",
+        r"echo text\; curl -b sid=example",
+        "curl -b cookies.txt --cookie=/tmp/jar --cookie-jar out",
+        "curl -b - https://example.org/?q=test",
+        "curl --cookie= https://example.org/?q=test",
+        "curl --expand-cookie= https://example.org/?q=test",
+        "curl --expand-cookie jar.txt https://example.org/?q=test",
+        "curl -H 'X-Test: -b sid=sample' https://example.org",
+        "curl -o -b https://example.org/?q=test",
+        "curl --header -b https://example.org/?q=test",
+        "curl --cookie -b https://example.org/?q=test",
+        "curl -- -b sid=example",
+        "git checkout -b branch=name",
+        "echo status | sudo -s",
+        "echo status | sudo -uS id",
+        "echo status | sudo cat -S",
+        "echo status | sudo -- cat -S",
+        "echo status || sudo -S id",
+        "echo status | chpasswd-helper",
+        "echo name:value | cut -d: -f1",
+        "chpasswd < accounts",
+        "cat <<EOF\nhost:port\nEOF",
+    ],
+)
+def test_positional_credentials_leave_other_arguments_visible(command: str) -> None:
+    assert redaction.redact_counted(command) == (command, 0)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-ascii",
+        "--data-urlencode",
+        "--expand-data",
+        "--expand-data-urlencode",
+        "--json",
+        "--url-query",
+        "--noproxy",
+        "--proxy-header",
+        "-Gd",
+    ],
+)
+def test_curl_values_do_not_change_cookie_positions(option: str) -> None:
+    target = "https://example.invalid/path?q=one"
+    prefix = f"curl {option} -b"
+    assert redaction.redact_counted(f"{prefix} {target}") == (f"{prefix} {target}", 0)
+    for flag in ("-b", "--cookie"):
+        command = f"{prefix} {flag} sid=SAMPLE {target}"
+        expected = f"{prefix} {flag} [REDACTED] {target}"
+        assert redaction.redact_counted(command) == (expected, 1)
+        assert redaction.redact_counted(expected) == (expected, 0)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "curl -b a=x;",
+        "htpasswd -nb a x;",
+        "echo x | sudo -u x ",
+        "wpa_passphrase 'a; x' b;",
+        r"\; curl -b file ",
+    ],
+)
+def test_positional_rules_are_bounded(unit: str) -> None:
+    text = unit * (200_000 // len(unit))
+    start = time.perf_counter()
+    redaction.redact(text)
+    assert time.perf_counter() - start < 3.0
 
 
 def test_authorization_header_positive_and_negative() -> None:

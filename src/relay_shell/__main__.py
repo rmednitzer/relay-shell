@@ -1,7 +1,8 @@
 """Entrypoint: ``relay-shell`` / ``python -m relay_shell``.
 
-Without flags it serves MCP on the configured transport. The flags run one
-operator task and exit: ``--check-config``, ``--verify-deploy``,
+Without flags it serves MCP on the configured transport. ``--version`` prints
+the package version before loading settings. Other operator tasks include
+``--check-config``, ``--verify-deploy``,
 ``--verify-audit`` and ``--auth-list`` / ``--auth-approve`` / ``--auth-reject``.
 
 Transport and all behaviour come from ``RELAY_SHELL_*`` environment variables (see
@@ -20,6 +21,7 @@ import signal
 import sys
 from pathlib import Path
 
+from . import __version__
 from .audit import verify_chain
 from .config import get_settings
 from .notices import config_warnings
@@ -63,6 +65,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "configured via RELAY_SHELL_* environment variables; see "
             ".env.example for the full surface."
         ),
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print the package version and exit without loading settings. Use alone.",
     )
     parser.add_argument(
         "--check-config",
@@ -419,7 +426,16 @@ def _install_sigterm_handler() -> None:
 def main(argv: list[str] | None = None) -> int:
     """Build and run the server. Returns a process exit code."""
     parser = _build_arg_parser()
-    args = parser.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(arguments)
+
+    if args.version:
+        # argparse's version action would exit successfully even if a requested
+        # deployment or audit check never ran.
+        if arguments != ["--version"]:
+            parser.error("--version must be used alone")
+        print(f"{parser.prog} {__version__}")
+        return 0
 
     _configure_logging()
     _install_sigterm_handler()

@@ -7,9 +7,9 @@ directory (``relay-shell --auth-list`` / ``--auth-approve`` / ``--auth-reject``)
 These helpers operate on the same files the running server uses, so an approval
 takes effect on the client's next ``/authorize`` without a restart.
 
-Concurrency: the CLI and the server are separate processes with no shared lock. A
-lost update is fail-safe in every case (a lost approval leaves the client pending,
-a lost registration makes the client re-register), so none is guarded further.
+The CLI and server share no lock. Each file replacement is atomic, but a
+read-modify-write can race and a rejection updates several files. Listing
+registrations cannot verify that all grants were removed.
 """
 
 from __future__ import annotations
@@ -79,8 +79,7 @@ def reject_client(state_dir: str, client_id: str) -> bool:
     """Remove a client together with its approval, codes and tokens.
 
     ``False`` if no such client is registered. With single-client lockdown on,
-    this also reopens registration (the store is empty again), so the operator
-    can let the intended client register.
+    removing the last registration allows another client to register.
     """
     clients, approvals, codes, tokens = _stores(state_dir)
     registered = clients.load(strict=True)

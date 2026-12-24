@@ -10,6 +10,8 @@
   runs first and in full (a plan whose command, script or target does not fit is refused),
   other arguments are cut first, redaction never removes shell syntax from text a shell
   runs, and the line gains a `redacted` count. See "Note 2026-12-15" below.
+- Amended 2026-12-23 (patterns version 20). Positional credentials and
+  incomplete scans are covered in the approval view below.
 
 ## Context
 
@@ -48,10 +50,9 @@ confirmation token can be armed only with an SSH signature (SSHSIG, as made by
   unchanged: the signature replaces only *who may arm*.
 - **What the operator signs is what runs.** The plan response carries one ASCII
   line: `relay-shell-confirm v1 {"args":…,"exp":…,"id":…,"op":…,"server":…,"tool":…}`.
-  `args` is the redacted arguments (no raw secret reaches the operator's
-  terminal or the signed file; since 2026-12-15 what runs comes first and whole, other
-  arguments are cut first, shell syntax is never redacted away and a `redacted` count is
-  added, see the note below); `op`
+  `args` shows the redacted arguments. Treat the line and saved file as sensitive
+  because redaction is heuristic. The command and target take priority over other
+  arguments, and `redacted` counts the spans withheld. See the notes below. `op`
   is the broker's `sha256(tool \0 op_key)` binding over the un-redacted command and
   every argument; `id` is the token
   fingerprint the audit record uses; `exp` is the wall-clock expiry. The broker
@@ -224,6 +225,45 @@ arguments a shell runs (`command`, `script` of a shell interpreter, `stdin`, ses
 part of a value, not syntax (patterns version 19). The line gains `"redacted": N` only when
 N is not zero and stays one deterministic ASCII line; the order of `args` changed from key
 order to effect-first. The audit record keeps its 500-character cap.
+
+## Positional credentials in the approval view (2026-12-23)
+
+AU-6r affects the same feedback path as CS-8. A password in a positional
+argument can reach an operator's terminal and the audit log. Conversely,
+masking every argument after a short option can hide a target or a command
+and lead the operator to authorize the wrong action (L-2, H-4).
+
+- **UCA-9 / CS-9** An approver sees an incomplete operation because a file
+  argument to `curl -b`, a username, a redirect or a substitution looked like
+  a credential. **SC-4b** Use command and argument position to select the
+  credential. Preserve live shell syntax and report each replacement. Keep
+  the operation binding on the original arguments. Verify both displays with
+  synthetic inputs in `tests/test_patterns.py`, `tests/test_redaction.py`
+  and `tests/test_confirm_signature.py`.
+- **CS-9 / SC-4b, curl option values (2026-12-24).** A literal argument
+  can look like a cookie flag. Treating it as a new option can hide a
+  destination or leave a later cookie visible. The operation hash still
+  binds the inputs, but it cannot tell the approver where the request goes.
+  Consume each option's argument once, including in short flag groups.
+  Check that two destinations remain distinguishable in the signed plan
+  and audit record, both with and without a subsequent inline cookie.
+  The static option table cannot anticipate every curl version. Decline
+  the plan if the destination is unclear.
+- **CS-10 / SC-4a** A long value can shrink to a single marker. The final
+  display can then fit the 4,096-character limit even though the redactor
+  never saw the end of the command (H-4). Check scan completeness before
+  issuing a signature challenge. If any effect field exceeds the scan window
+  (4,096 plus 16,384 characters per string), report `confirm_too_large` and
+  issue no token. A complete scan still needs to pass the rendered limit.
+  The operator can split the work, inspect the new plan and approve it
+  independently. Audit summaries, ancillary data and client-only confirmation
+  retain their existing bounds. The check is local to the planning step.
+  `tests/test_confirm_signature.py` covers the exact limit, an incomplete
+  scan, the audit outcome and recovery by submitting a shorter operation.
+- **Residual risk** A marker cannot tell an operator what value will run.
+  If a hidden value affects the decision, withhold approval and re-plan using
+  a trusted credential source. The mechanism grants no authority to read
+  secrets. Existing records and copies retain their original contents.
 
 ## Consequences
 
