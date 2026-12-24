@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Operator guide for an [opt-in SPIFFE gateway](docs/deployment.md#4b-opt-in-spiffe-gateway)
+  in front of OAuth-protected HTTP. Native SPIFFE support remains deferred.
 - Set `RELAY_SHELL_AUDIT_OFFLOAD=true` to move tool audit writes off the
   event loop (PERF-1). Each caller waits for its append attempt in order.
   The default is synchronous. See [audit settings](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).

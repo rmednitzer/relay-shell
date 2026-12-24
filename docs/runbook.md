@@ -1054,6 +1054,12 @@ Closed:
 
 Open:
 
+- <a id="spiffe-1"></a>**SPIFFE-1 (P3)** — Qualify [SPIFFE interoperability at an opt-in gateway](deployment.md#4b-opt-in-spiffe-gateway)
+  with a real workload issuer and proxy in a disposable environment. Record
+  their versions, exact identity checks, rotation, outage and rollback results.
+  Verify that no alternate route bypasses the gateway and that OAuth client
+  attribution survives. Native support is deferred until a concrete requirement
+  for workload identity inside the relay cannot be met at the edge.
 - **OPS-2 (L4, P3)**: layer KEV/EPSS exploit-prioritization signal on top of the
   existing `pip-audit` gate (advisory only; `pip-audit` already fails closed). Low
   value for the small pinned set; revisit if it grows.
