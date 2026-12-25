@@ -30,17 +30,13 @@ CI and dependencies, T tests, X documentation.
 Checked on 2026-12-24 against `36bc25e`
 ([`audit/2026-12-24-engagement.md`](audit/2026-12-24-engagement.md)).
 
-**Suggested order.** Publish a patch release first (A24-D1): `main` already pins the fixed
-dependency versions, and [runbook §6.6](docs/runbook.md#66-cut-a-release-pypi-via-oidc-trusted-publishing)
-has the steps. The release also carries the fixes for the other high findings of the 2026-12-24
-pass, which v0.6.0 does not contain ([closed rows](#2026-12-24-audit-pass)). Then take the medium
-rows, one pull request each, with a regression test that fails on the old code.
+**Suggested order.** v0.7.0 carries the fixes for the high findings of the 2026-12-24 pass
+([closed rows](#2026-12-24-audit-pass)). Take the medium rows next, one pull request each, with a
+regression test that fails on the old code.
 
 ### High
 
-| ID | Area | Finding | Next step | Effort | Owner |
-|----|------|---------|-----------|--------|-------|
-| A24-D1 | Release | The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | Publish v0.7.0 from `main`, which pins fixed versions. Until then, install from a reviewed `main` checkout to get them. | S | repo owner |
+None since v0.7.0 was published on 2026-12-25.
 
 ### Medium
 
@@ -139,7 +135,7 @@ documentation, instruction files and tests of the documentation. The high findin
 and the edge installer were then fixed, together with A24-S8, A24-S11 to A24-S21 and A24-C10. No
 workflow or repository setting changed. The open findings of the pass are the `A24-*` rows above.
 
-Closed in the pass (#340, and #342 for A24-S21):
+Closed in the pass (#340, #342 for A24-S21, and #341 with the release of v0.7.0 for A24-D1):
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|
@@ -149,6 +145,7 @@ Closed in the pass (#340, and #342 for A24-S21):
 | A24-S3 | SSH | HIGH. Closing an SSH session or cancelling an SSH command left the channel open when the remote program ignored SIGTERM. After ten of them OpenSSH refused every later call to that host `[V]` | Every way out of a session, command or transfer closes its channel. OpenSSH counts a session until its program ends, so a connection that such programs have filled is replaced as well ([ADR 0012](docs/adr/0012-cancel-safe-session-teardown.md#ssh-channels-added-2026-12-24)). Tests: `tests/test_ssh_channels.py`. Checked with the servers of OpenSSH 9.6p1 and 10.2p1. |
 | A24-C1 | Confirmation | HIGH. Content binding and script reading could miss a local file, depending on how the command was written, and the plan did not say so. Its content could then change after the approval `[V]` | The scan reads the text with the lexical rules of the shell, or as words where no shell reads it, and says when it did not read all of it ([ADR 0020](docs/adr/0020-confirmation-content-binding.md#reading-the-command-as-the-shell-does-2026-12-24), with what it can still miss). The tier patterns use the same reader ([ADR 0022](docs/adr/0022-classifier-modern-surface.md#2026-12-24-patterns-version-22)). Tests: `tests/test_binding_syntax.py`. Quoted command strings: A24-C7. |
 | A24-C10 | Classification | MEDIUM. `bash` 5.3, which Ubuntu 26.04 ships, runs `${ command; }` as it runs `$(command)`. The tier patterns and the plan did not see the command, and the redactor could mask it inside quotes `[V]` | A command begins there for the patterns and the redactor, and the plan says that it did not read that part. It lists the files of `source -p` and the library that `enable -f` loads ([ADR 0022](docs/adr/0022-classifier-modern-surface.md#2026-12-24-patterns-version-22), [ADR 0015](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24)). Tests: `tests/test_classifier_v19.py`, `tests/test_binding_syntax.py`, `tests/test_redaction_structure.py`. |
+| A24-D1 | Release | HIGH. The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | v0.7.0 was published on 2026-12-25 with fixed versions of all three ([evidence](docs/release-trust.md#verification-update-2026-12-25-v070)). |
 | A24-D2 | Edge | HIGH. On a first installation `install-edge.sh` could leave the access log owned by root, and Caddy then did not start `[V]` | The installer validates the Caddyfile as the `caddy` account and gives a log that root owns back to it. Tests: `tests/test_install_edge_validation.py`. |
 | A24-S8 | SSH | MEDIUM. `accept-new` accepted a key that `known_hosts` only revokes, and did not record a new host whose key was already in the file `[V]` | Fixed with A24-S2 ([ADR 0024](docs/adr/0024-first-contact-host-identity.md)). A revocation without a port now holds for every port. |
 | A24-S13 | Confirmation | MEDIUM. For a line typed into a session in several calls, the plan to be signed showed only the text of the last one `[V]` | The plan also shows what earlier calls sent since the last Enter, as it was sent ([ADR 0015](docs/adr/0015-signed-operator-approval.md)). Tests: `tests/test_session_secret_audit.py`. |
