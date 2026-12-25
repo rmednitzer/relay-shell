@@ -2,14 +2,23 @@
 
 @AGENTS.md
 
-## Use of this file
+## Notes for Claude Code
 
-The imported AGENTS.md is the canonical repository workflow and secure development
-contract. Read SECURITY.md before security-sensitive changes and applicable
-source, tests and ADRs before implementation. Read nested CLAUDE.md/AGENTS.md files
-for touched subtrees; do not infer that an import or prompt enforces a runtime
-security control. Keep durable rules in AGENTS.md rather than duplicating them here.
+AGENTS.md, imported above, is the canonical repository workflow and secure
+development contract. Keep durable rules there instead of repeating them here. An
+import or a prompt does not enforce a runtime security control.
 
-Preserve task scope, existing work and required checks. Use deterministic local
-tests by default; verify operation identity and postconditions before retrying a
-timed-out mutation. Report skipped checks and uncertainty explicitly.
+- Read SECURITY.md before a security-sensitive change, and the source, tests and ADRs
+  that cover the code before you edit it. If a directory you touch has its own
+  CLAUDE.md or AGENTS.md, read that too.
+- `.claude/settings.json` denies reading `.env*`. The pattern also matches the tracked
+  template `.env.example`, which must list every setting with its default
+  (`tests/test_config_template.py`). When you add, rename or remove a setting, tell the
+  user which template lines have to change. Do not read or edit the file another way.
+- `.claude/settings.json`, workflows, rulesets and environments change only when the
+  task asks for it.
+- A cloud checkout can be shallow. Take pull request numbers and merge dates from
+  GitHub, not from `git log`.
+- Use deterministic local tests by default. After a timed-out mutation, check which
+  operation ran and what it changed before you retry. Report skipped checks and
+  uncertainty explicitly.

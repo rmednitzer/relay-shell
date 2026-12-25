@@ -30,9 +30,9 @@ weaken the deny list, or introduce an internal sandbox (see
 [`docs/adr/0002-no-sandbox-full-access.md`](docs/adr/0002-no-sandbox-full-access.md)).
 
 Before opening a non-trivial PR, check whether the change is already in
-the backlog at [`docs/runbook.md`](docs/runbook.md) §7. If it is, the
-PR description should reference the backlog item (e.g. "Closes F-6").
-If not, consider opening an issue first. The repository ships a
+[`BACKLOG.md`](BACKLOG.md) (findings) or [runbook §7](docs/runbook.md#7-backlog)
+(planned capabilities). If it is, name the item in the PR description
+(e.g. "Closes A24-S3"). If not, consider opening an issue first. The repository ships a
 feature-request issue template (under `.github/ISSUE_TEMPLATE/`) that
 lists the questions a feature proposal should answer.
 
@@ -43,6 +43,22 @@ lists the questions a feature proposal should answer.
 - Use a short, descriptive slug: `claude/contributing-md`,
   `fix/audit-append-only`, `feat/ssh-keyscan`.
 - One backlog item per branch unless two items are inseparable.
+
+## Commits and merging
+
+The rules on `main` are enforced by GitHub:
+
+- **Sign every commit** before you push. `main` accepts only verified signatures, and
+  one unsigned commit on a branch can block the merge. To sign with an SSH key, set
+  `git config gpg.format ssh`, `git config user.signingkey <path to your public key>` and
+  `git config commit.gpgsign true`, and load the private key into `ssh-agent`. Add the
+  public key to your GitHub account as a signing key.
+- **Linear history.** The branch must be up to date with `main`. Force pushes to `main`
+  and its deletion are blocked.
+- **All required checks pass** on the current head, including the documentation build and
+  the release rehearsal, and every review thread is resolved.
+
+Without write access, work on a fork and open the pull request from it.
 
 ## Local loop
 
@@ -73,9 +89,10 @@ execution test locally. GitHub Actions requires the test to run.
 
 ### Pre-commit
 
-The repository ships a `.pre-commit-config.yaml` that mirrors the
-local loop above (the ban on `requests` / `urllib3`, which would block the event loop,
-is enforced by ruff's `TID` `banned-api` rule).
+The repository ships a `.pre-commit-config.yaml` that runs the ruff and mypy
+steps of the local loop above plus file hygiene checks. It does not run the
+tests, so run `pytest -q` yourself. The ban on `requests` / `urllib3`, which
+would block the event loop, is enforced by ruff's `TID` `banned-api` rule.
 Install it once after the venv setup:
 
 ```bash
@@ -101,8 +118,14 @@ python3.12 -m venv .venv-docs
 ```
 
 Zensical reads the existing `mkdocs.yml` and writes the site to `site/`.
-Keep an `id` for the previous bookmark when renaming a heading. Run both
-checks. The strict build validates Markdown links. The site check resolves
+Keep an `id` for the previous bookmark when renaming a heading.
+Indent everything that belongs to a list item by four spaces: nested items,
+paragraphs and code blocks. GitHub also nests with less, the site does not.
+Leave a blank line before a list that follows a paragraph, and between a
+paragraph in an item and the next item.
+`tests/test_release_documentation.py` checks both.
+
+Run both checks. The strict build validates Markdown links. The site check resolves
 local links, navigation, downloads and fragments against the rendered files.
 It also checks the repository link, the theme's automatic statistics hook
 and copied templates. The same command compares generated JavaScript with
@@ -110,13 +133,16 @@ the installed UI wheel's file list and SHA-256 digests, checks the bundle
 and search worker URLs on every page and resolves each search result.
 Run it in the same environment as the build. It does not execute JavaScript.
 
-After a theme or generator change, run
+After a theme, stylesheet or generator change, run
 `.venv-docs/bin/zensical serve --config-file mkdocs.yml`. Open a
 fresh browser profile with the network panel recording. Reload the overview,
 search for `operation_confirm` and follow the result to the tool reference.
 Check the mobile menu and the repository and edit link destinations.
 Reopen a few old bookmarks several times from other pages. After the page
 finishes loading, the heading should remain visible below the header.
+Press Tab and Shift+Tab through a guide at desktop and phone width: the focus stays
+visible and the header never covers it. In both colour schemes, normal text needs a
+contrast of 4.5:1. The target is WCAG 2.2 AA. Do not claim conformance.
 Before following an external link, all page and search requests should stay
 on the preview origin. Stop publication on any unexpected request or broken link.
 
@@ -141,16 +167,18 @@ short version:
 | If you change                | Also update                                                                            |
 |------------------------------|----------------------------------------------------------------------------------------|
 | Add or remove a tool         | `docs/tools.md`, `tests/test_server.py::_EXPECTED`, README capability tables, `_INSTRUCTIONS` and `_TOOL_HINTS` in `server.py`, `lanes.EXECUTION_LANE_TOOLS` and `tests/test_execution_lane.py` for a run-to-completion tool (runbook §6.1) |
-| Add or remove an env var     | `.env.example`, `Settings`, `docs/deployment.md` (and `notices.config_warnings` if it widens access) |
+| Add or remove an env var     | `.env.example`, `Settings`, `docs/deployment.md` §8c (and `notices.config_warnings` if it widens access; `docs/auth.md` and `SECURITY.md` for `auth_*`) |
 | Add or change a module       | `docs/architecture.md` module table                                                    |
 | Add or change a metric       | `docs/deployment.md` §9a, the README observability paragraph, `tests/test_metrics.py`  |
 | Add a runtime dependency     | `pyproject.toml` bound, `requirements.txt` pin, `requirements/runtime.in`, all affected runtime/development hashed profiles, and a justification in the PR body |
 | Change dependency/build/audit tooling | Matching `.in` inputs and all affected hashed outputs using their recorded commands (runbook §6.6), `tests/test_release_workflows.py` |
 | Change audit-record fields   | `docs/architecture.md` request lifecycle, `tests/test_audit.py`, runbook §2.3          |
+| Move the `mcp` or `asyncssh` pin | ADR 0001 (one dated line), README, `docs/architecture.md` (runbook §8)     |
+| Merge a feature before its release | A "Not in vX.Y.Z" marker where a guide describes it (runbook §8)                |
 | Change a redaction/tier pattern | `src/relay_shell/patterns.py` (bump `PATTERNS_VERSION`), paired over-scrub/under-scrub (redaction) or positive/near-miss (policy) tests in `tests/test_patterns.py`, runbook §6.4 (policy heuristics) / §6.5 (redaction rules) |
 
 If the PR adds a new `.md` file under `docs/`, add it to `mkdocs.yml` `nav:` and
-`docs/index.md` (runbook §8).
+`docs/index.md` (runbook §8). A new ADR also goes into `docs/adr/README.md`.
 
 ## Tests
 
@@ -166,14 +194,18 @@ worth calling out explicitly:
   than shell semantics and do not provide containment. Classification heuristics
   drive notices and audit tiers in `open` mode.
 
+After a change to the classifier or the redactor, also run `pytest -m fuzz -v`. Plain
+`pytest` leaves these tests out.
+
 `pytest-asyncio` mode is `auto`; coroutines do not need a marker.
 
 ## Security-sensitive PRs
 
 A PR is security-sensitive if it touches any of: `patterns.py`, `audit.py`,
 `redaction.py`, `policy.py`, the `Relay.run()` body or a resource handler in
-`server.py`, `auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `binding.py`,
-`approval.py`, `sshpool.py`, `verifier.py`, `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the
+`server.py`, `auth/oauth.py`, `auth/admin.py`, `auth/resource.py`, `metrics.py`,
+`seccomp.py`, `broker.py`, `binding.py`, `approval.py`, `sshpool.py`, `verifier.py`,
+`deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the
 release/SBOM workflows and their tooling locks (the canonical list, with per-file
 rationale, is runbook §3.3). The PR-template checklist (under
 `.github/`) has a section for these; tick it and walk the runbook §3.3
@@ -192,8 +224,8 @@ scope and response targets are in [`SECURITY.md`](SECURITY.md).
 
 ## Architecturally significant changes
 
-Adding a new transport, a new auth provider, or any change to the
-audit format requires an ADR under `docs/adr/` before code lands.
+Adding a new transport, a new auth provider or a new policy category, or any
+change to the audit format, requires an ADR under `docs/adr/` before code lands.
 The runbook §6.2-6.5 recipes describe what each new category needs.
 A change to the no-sandbox posture is out of scope; open an issue for
 discussion before writing the ADR.
@@ -203,7 +235,8 @@ discussion before writing the ADR.
 Before requesting review, read the diff as if it were someone else's:
 
 - Does every new branch in `policy.py` / `redaction.py` have a test?
-- Does the PR description say *why*, not just *what*?
+- Does the PR description say *why*, not just *what*, and name skipped checks,
+  remaining risks and the rollback?
 - Is anything in `[Unreleased]` in `CHANGELOG.md`?
 - If you added a tool, does `tests/test_server.py::_EXPECTED` reflect
   it and does the `len()` assertion still pass?
@@ -229,21 +262,13 @@ These recur in the runbook §3.4 "common review failures" list.
   result `isError` (ADR 0016); a new refusal path in the runner calls
   `outcome.mark_failed()`.
 
-## License
-
-By contributing you agree your contribution is licensed under
-Apache-2.0, matching the rest of the project. See
-[`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
-
-
 ## Dependency automation
 
 Renovate policy is owned by this repository in `renovate.json5`. It does not
-inherit another project’s policy. Keep update grouping, release-age delays,
+inherit another project's policy. Keep update grouping, release-age delays,
 major-version review and lock-maintenance behavior explicit here. Built-in
 Renovate presets supply standard defaults; repository-specific decisions remain
 local. Review policy changes and actual dependency extraction before merging.
-
 
 ## CI run ownership
 
@@ -259,3 +284,9 @@ workflows have distinct file prefixes to avoid cancelling a caller or sibling.
 Cancelling an obsolete PR run is not a successful check; the current head still
 needs all required results. Revision identity and signing gates remain separate.
 Publication workflows keep their own serialization and cache isolation.
+
+## License
+
+By contributing you agree your contribution is licensed under
+Apache-2.0, matching the rest of the project. See
+[`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

@@ -1,3 +1,7 @@
+---
+description: "Audit, review, validation and release procedures, and the backlog."
+---
+
 # Maintenance Runbook
 
 The procedure for auditing, reviewing, enhancing, validating, and extending
@@ -23,9 +27,10 @@ Each major section is a phase that runs end-to-end on its own:
 | Enhance  | Designated cleanup window                            | 1-3 hours   |
 | Extend   | New tool / new transport / new posture               | 2-8 hours   |
 
-The backlog (§7) is the queue of ongoing work; `BACKLOG.md` is the register of
-audit-pass deferrals. §8 lists the documentation conventions that keep the
-`.md` files consistent with the code.
+[`BACKLOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md) starts
+with the open findings of all audit passes. §7 holds the longer-term queue and the ledger of
+closed work. §8 lists the documentation conventions that keep the `.md` files consistent
+with the code.
 
 ---
 
@@ -116,6 +121,9 @@ only for a known rotation segment that starts after genesis.
 relay-shell --verify-audit --audit-path "${AUDIT:?set AUDIT to the file to verify}" --json
 ```
 
+On an installed host, run it as the service account as shown in
+[Deployment §6a](deployment.md#6a-tamper-evident-chain-optional).
+
 Exit 0 means the chain passed the requested check. Exit 2 includes missing,
 empty, malformed and inconsistent evidence. Check `server_info.audit` for
 `chain=true`, `format=jsonl` and `chain_lock=true`.
@@ -198,9 +206,11 @@ inventory privately. Fetch candidate keys only for authorized targets and
 
 For production: `ssh_known_hosts` should be `strict` and
 `ssh_allow_weaker_known_hosts` `false`, so a caller cannot pass `known_hosts=ignore` per
-call. `accept-new` is trust-on-first-use (a known host is verified, a changed key is refused)
-and is fine for dev. `ignore` outside tests is a finding. An inventory entry may still set its
-own `known_hosts` (it is operator-written); the audit record shows the mode actually used.
+call. `accept-new` is trust-on-first-use and is fine for dev. It refuses a changed key only when
+the relay finds an entry for the name and port that it resolved itself
+([Deployment §7](deployment.md#7-ssh-credential-scoping)). `ignore` outside tests is a finding.
+An inventory entry may still set its own `known_hosts` (it is operator-written); the audit
+record shows the mode actually used.
 
 ### 2.8 Edge / OAuth (HTTP transport only)
 
@@ -254,6 +264,13 @@ Alert on `server_info.audit.degraded`, the `relay_shell_audit_degraded` gauge
 or HTTP 503 from `/readyz` (ADR 0021). Calls can continue while evidence is
 missing.
 
+### Audit descriptor validation (v0.5.2)
+
+Audit-tail reads (plain and gzip) and chain-verification opens use the same
+regular-descriptor validation. This also prevents a regular-to-FIFO replacement
+from blocking between a path check and the actual read. Invalid paths and an
+unavailable home directory degrade initialization through the existing fallback.
+
 ---
 
 ## 3. Review pass
@@ -262,8 +279,8 @@ Use for every PR, your own or external.
 
 ### 3.1 Pre-review checklist
 
-- [ ] CI is green on the PR head commit (lint, type-check, tests, CodeQL,
-      dependency-review, pip-audit, gitleaks).
+- [ ] CI is green on the PR head commit (lint, type-check, tests, documentation
+      build, release rehearsal, CodeQL, dependency-review, pip-audit, gitleaks).
 - [ ] No new file is undocumented in `docs/architecture.md` module table.
 - [ ] No new tool is missing from `docs/tools.md`,
       `tests/test_server.py::_EXPECTED`, `_TOOL_HINTS` and `_INSTRUCTIONS` in `server.py`,
@@ -316,7 +333,9 @@ Trigger an extra review pass if the diff touches:
 
 - `patterns.py`, `audit.py`, `redaction.py`, `policy.py`
 - The `Relay.run()` body in `server.py` or any resource handler
-- `auth/oauth.py` (any TTL, store, or token-shape change)
+- `auth/oauth.py` (any TTL, store, or token-shape change), `auth/admin.py` (approval and
+  removal of a client, its codes and its tokens) and `auth/resource.py` (resource binding,
+  request limits and the checks before the SDK's token handler)
 - `metrics.py` (label-cardinality and label-value-escaping invariants are part of the trust boundary - a model that controls a label could otherwise smuggle data into the exposition)
 - `seccomp.py` (the BPF filter, the notified-syscall set, the `CAP_SYS_ADMIN` gate, or the never-`no_new_privs` / always-CONTINUE invariants - a change here can alter the audit shape or the no-sandbox posture)
 - `broker.py` (ADR 0009 Tier-3 confirmation broker: the plan->execute token identity/binding, its TTL, and the always-*after*-the-deny/mode-check layering - a change here can weaken the friction on irreversible operations or, if it ran before the deny/mode check, turn a safeguard into a bypass)
@@ -379,13 +398,13 @@ Check these explicitly:
    settings, run `caddy validate --config deploy/Caddyfile --adapter caddyfile`
    separately. Stop on a validation error.
 
-   As a regular user with the development environment active, export
-   `CADDY_BINARY` pointing to the version pinned in `ci.yml`. Run
-   `python -m pytest -rs tests/test_edge_routing.py` from the repository
-   root and check for skips. The loopback fixture tests both sides of the
-   allowlist, bodies of 64,000 and 64,001 bytes and redirect log filtering.
-   It uses plain HTTP and a synthetic upstream. Live TLS and site-specific
-   rate limits need separate checks.
+    As a regular user with the development environment active, export
+    `CADDY_BINARY` pointing to the version pinned in `ci.yml`. Run
+    `python -m pytest -rs tests/test_edge_routing.py` from the repository
+    root and check for skips. The loopback fixture tests both sides of the
+    allowlist, bodies of 64,000 and 64,001 bytes and redirect log filtering.
+    It uses plain HTTP and a synthetic upstream. Live TLS and site-specific
+    rate limits need separate checks.
 
 ---
 
@@ -617,6 +636,13 @@ Before tagging a release:
 - [ ] `pyproject.toml` `version` bumped and matches `__init__.__version__`.
 - [ ] Update the README version and website overview release version/link/date
       in the same PR. `tests/test_release_documentation.py` checks version alignment.
+- [ ] Remove the "Not in vX.Y.Z" labels for everything the release contains, in the guides
+      and in `SECURITY.md` (`grep -rn "ot in v" docs/ SECURITY.md`). The same test fails while
+      a label, Get started, the overview or the dependency note in deployment §2 names another
+      version. Remove a note on the old dependency locks that no longer holds.
+- [ ] Read the projects' security advisories for every package version in
+      `requirements/runtime-py3.*.txt`, transitive packages included. `pip-audit` reads
+      PyPI's feed, which can lag behind the projects (`A24-D16` in `BACKLOG.md`).
 - [ ] Full local loop green on a clean checkout.
 - [ ] Reproduce the current-tag build path in §6.6: locked development profile
       constrained by the workflow-revision build lock, no-dependency editable
@@ -672,10 +698,10 @@ transport when the registry refuses).
 
 ### 5.3 Tests to add (gap analysis)
 
-None open. The coverage gaps the 2026-10-14 pass found (auth expiry / `client_id`
-mismatch branches, `verify_chain` `prev` mismatch, `session_kill` signal parsing,
-`ssh_spawn` / transfer success wrappers) were closed by `tests/test_a14_t1_gaps.py`
-(A14-T1 in `BACKLOG.md`).
+Open gaps are the `A24-T*` rows in `BACKLOG.md`. The coverage gaps the 2026-10-14 pass
+found (auth expiry / `client_id` mismatch branches, `verify_chain` `prev` mismatch,
+`session_kill` signal parsing, `ssh_spawn` / transfer success wrappers) were closed by
+`tests/test_a14_t1_gaps.py` (A14-T1 in `BACKLOG.md`).
 
 ---
 
@@ -690,33 +716,33 @@ audit-record shape, needs an ADR under `docs/adr/` before code lands; the
 1. Decide the tier. If it can mutate local or remote state, it is at least
    Tier 1. If the failure mode is hard to roll back, Tier 3.
 2. Pick the right module:
-   - Local one-shot -> add a helper in `shelltools.py`.
-   - SSH-bound -> extend `sshpool.py`.
-   - PTY-bound -> extend `sessions.py` (rarely needed; the session API is
-     transport-agnostic).
+    - Local one-shot -> add a helper in `shelltools.py`.
+    - SSH-bound -> extend `sshpool.py`.
+    - PTY-bound -> extend `sessions.py` (rarely needed; the session API is
+      transport-agnostic).
 3. Register the tool in `server.py` as `@mcp.tool(annotations=_tool_annotations("<name>"))`,
    with a row in `_TOOL_HINTS` (a missing row fails `build_server`). The wrapper must:
-   - clamp its timeout/output budget via `app.clamp_timeout` / `app.clamp_output`;
-   - call `app.run(...)` with `policy_text` covering **every** byte the
-     executor will see (command + stdin + env_json + script body; for an SSH tool
-     also the destination host and any jump host);
-   - return only through `app.run`, never raise; report a failure as a documented
-     `[ERROR: ...]` or `[TIMEOUT after Ns]` string so the call gets `isError` (ADR 0016).
+    - clamp its timeout/output budget via `app.clamp_timeout` / `app.clamp_output`;
+    - call `app.run(...)` with `policy_text` covering **every** byte the
+      executor will see (command + stdin + env_json + script body; for an SSH tool
+      also the destination host and any jump host);
+    - return only through `app.run`, never raise; report a failure as a documented
+      `[ERROR: ...]` or `[TIMEOUT after Ns]` string so the call gets `isError` (ADR 0016).
 4. Update, in the same PR:
-   - `tests/test_server.py::_EXPECTED` (and the `len()` assertion).
-   - `policy._READ_ONLY_TOOLS` (Tier 0) or `policy._MUTATING_TOOLS` (Tier 2) when the
-     default tier is not Tier 1.
-   - `lanes.EXECUTION_LANE_TOOLS` and `tests/test_execution_lane.py` if the tool runs a
-     command or a transfer to completion; a tool that inspects or stops work stays out
-     (ADR 0017).
-   - `docs/tools.md` table with the default tier and parameters.
-   - README capability tables.
-   - `_INSTRUCTIONS` string near the end of `server.py`.
+    - `tests/test_server.py::_EXPECTED` (and the `len()` assertion).
+    - `policy._READ_ONLY_TOOLS` (Tier 0) or `policy._MUTATING_TOOLS` (Tier 2) when the
+      default tier is not Tier 1.
+    - `lanes.EXECUTION_LANE_TOOLS` and `tests/test_execution_lane.py` if the tool runs a
+      command or a transfer to completion; a tool that inspects or stops work stays out
+      (ADR 0017).
+    - `docs/tools.md` table with the default tier and parameters.
+    - README capability tables.
+    - `_INSTRUCTIONS` string near the end of `server.py`.
 5. Add tests:
-   - Unit test of the underlying helper (in `tests/test_shell.py`,
-     `tests/test_ssh_integration.py`, or a new module).
-   - A wiring test that calls the tool through the `MCPServer` instance and
-     asserts the audit record is correct.
+    - Unit test of the underlying helper (in `tests/test_shell.py`,
+      `tests/test_ssh_integration.py`, or a new module).
+    - A wiring test that calls the tool through the `MCPServer` instance and
+      asserts the audit record is correct.
 
 ### 6.2 Add a new transport
 
@@ -774,6 +800,60 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
    `PRIV_ESC_READER_SEGMENT`). A new command-name rule belongs in command position (`_CMD`)
    so that `man <command>` does not trigger it; add the near-miss to
    `tests/test_classifier_v16.py`.
+
+#### Classifier scan gates (patterns version 17)
+
+Tier-3 matching partitions common rules from delete rules requiring whitespace
+followed by a dash/slash, and format rules requiring a colon. Necessary-syntax
+gates skip only families that cannot match; the complete regex is assembled from
+the same sources and retained as a differential-test reference. Privilege-context
+parsing runs only when the original text contains a privilege keyword. Reader
+replacement removes whole command segments and cannot introduce such a keyword.
+No command text is truncated, no flags are normalized and no policy mode, denial,
+confirmation or audit behavior changes. Keep the existing absolute timing limits
+and run the complete test suite plus fuzz tests when modifying these gates.
+
+ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
+and Tier-2 scans. Inputs containing any non-ASCII character retain the original
+Unicode regexes; replacing a published table disables its optimized variant.
+Differential tests cover both paths.
+
+#### Control planes, HTTP APIs and hidden code (patterns version 18)
+
+ADR 0022 added Tier-3 and Tier-2 rules for cloud and platform CLIs (by verb), `kubectl
+delete` of namespaces, volumes, CRDs and nodes, and HTTP methods, and an opaque floor
+(`RELAY_SHELL_POLICY_OPAQUE_TIER`, default 2) for commands whose effect the text does not
+show. `patterns.OPAQUE_PATTERNS` names those forms; each has a literal gate in
+`patterns.opaque_matches` so that an input without the gate token skips its
+command-position scan. Scripts and local programs come from `binding.code_references`
+(the ADR 0020 parser, limited to the first 64 KiB of the command); `binding.read_scripts`
+reads the local ones for the classifier.
+
+When adding a form:
+
+- Put the new reason in `OPAQUE_PATTERNS` with a gate in `_OPAQUE_GATES`.
+- Add a positive and a near-miss case to `tests/test_classifier_v18.py`
+  (`test_hidden_code_is_named`, `test_visible_commands_have_no_opaque_reason`).
+- Add a repeated unit to `test_new_patterns_stay_linear`.
+
+A new control-plane CLI goes in `_CONTROL_PLANE_CLIS`. Check that its read verbs stay
+Tier 1 (`test_reading_commands_stay_tier1`).
+
+#### Command position and read stops (patterns version 19)
+
+`patterns._CMD` defines where a command runs; every command-position rule, the new
+privilege names and the opaque patterns share it. An assignment word before a command
+(`patterns._ASSIGN`) is taken possessively and may hold at most four separator characters:
+an unbounded value made every separator in a long word rescan it (quadratic). Keep any new
+start or wrapper alternative bounded the same way, and add a repeated unit to
+`tests/test_classifier_v19.py::test_new_rules_stay_linear`. The HTTP and `rm` rules
+match anywhere on purpose (an HTTP client runs under more wrappers than `_CMD` lists);
+do not anchor them. A classifier change must not lower a tier version 18 gave, except
+for a read listed in `_LOWERED_ON_PURPOSE` in
+`test_no_tier_is_lower_than_v18_except_the_listed_reads`.
+For control-plane CLIs, `_CP_READ` lists the read subcommands that end the verb search and
+`_CP_NAMED` the options whose value is a name; a word that is also a service or group name
+(`logs`, `search`) must not be a read stop.
 
 ### 6.5 Add a new redaction rule
 
@@ -936,7 +1016,16 @@ Per-release procedure:
 # 1. Bump the version in pyproject.toml and src/relay_shell/__init__.py
 #    (e.g. 0.4.0 -> 0.4.1).
 # 2. Update CHANGELOG.md: rename `[Unreleased]` to `[0.4.1] - YYYY-MM-DD`
-#    and start a fresh empty `[Unreleased]` block above it.
+#    and start a fresh empty `[Unreleased]` block above it. Update the
+#    README.md version line and the docs/index.md release version, link and
+#    date (the same date as in CHANGELOG.md), and remove the "Not in vX.Y.Z"
+#    labels in docs/ and SECURITY.md for what the release contains. Then update
+#    the other statements that name the last release:
+#    - docs/getting-started.md: change the tag in the `git checkout` sentence.
+#      Update or remove the note on the dependency lock.
+#    - docs/deployment.md section 2: update or remove the same note.
+#    - docs/index.md, "Released and unreleased": change the version in the label
+#      example. Update or remove the clause on dependency fixes.
 # 3. Commit + open PR + land it via the normal review path.
 # 4. After the bump is on main, sign-tag from main with the SSH key listed in
 #    deploy/release-signing.pub (git config gpg.format ssh; user.signingkey <that key>):
@@ -947,12 +1036,19 @@ git push origin v0.4.1
 #    + sdist appear at https://pypi.org/project/relay-shell/, and then
 #    github-release creates the GitHub release with the SBOM assets.
 #    Refusing the approval (or any failed job) leaves no GitHub release.
+# 6. Move the BACKLOG.md rows that the release closes, such as A24-D1, to the
+#    table of their audit pass. Never delete a row.
 ```
 
-If the workflow fails mid-flight (e.g. PyPI is briefly down), re-run it from
-the Actions UI via `workflow_dispatch` from `main` with the same tag (the current
-release only; see above for historical tags). The verify + build
-jobs are idempotent; the publish step passes `skip-existing: true` to
+If the workflow fails mid-flight (e.g. PyPI is briefly down), first use
+**Re-run failed jobs** on the original tag run. GitHub allows this for 30 days.
+It keeps the same tag and commit, and reuses the built `dist` artifact if the
+build job had succeeded. Use `workflow_dispatch` from `main` with the same tag
+only if a re-run cannot work, for example when the fix needs a workflow change
+(the current release only; see above for historical tags). A dispatch rebuilds
+the files. Its attestations name `main` and its commit, not the tag, and the
+rebuilt digests can differ. Compare them with PyPI and record the result in
+[`release-trust.md`](release-trust.md). The publish step passes `skip-existing: true` to
 `pypa/gh-action-pypi-publish`, so a file that already landed on PyPI is skipped
 instead of failing with "file already exists" (PyPI enforces version
 immutability). The same re-run creates the GitHub release if it is still missing;
@@ -960,317 +1056,6 @@ an existing release is left untouched.
 
 Yank a release from the PyPI project page; there is no yank automation because
 yanks are rare and the manual click is the appropriate friction.
-
----
-
-## 7. Backlog
-
-The queue of ongoing work. Priorities: P0 blocks the next release; P1 should land in
-the next milestone; P2 is good-to-have; P3 is a nice idea with no commitment. Each
-subsection lists its **open** items in full, then a ledger of **closed** items. A
-closed entry keeps its ID, closing PR or ADR and residual caveats; the full write-up
-lives where the ledger points: [`BACKLOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)
-(audit-pass register), the ADR, [`CHANGELOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md),
-or the dated `audit/` pack.
-
-### 7.1 Capability
-
-Open:
-
-- **BRK-2 (P3)**: rollback/verify pairing for the confirmation broker
-  (`rollback_command` / `verify_command` / `auto_rollback`), the part of the common
-  confirmation-broker pattern deferred from ADR 0009. [ADR 0010](adr/0010-rollback-verify-broker.md)
-  (**Proposed**) specifies the design and the seven invariants a build must satisfy
-  (chiefly: rollback/verify are themselves fully deny-list/tier-gated, never a policy
-  bypass; bound into the confirmation identity; three distinct audit records;
-  bounded, non-recursive loop) and **defers** it until a concrete trigger: an
-  autonomous or unattended deployment, or an operator ask for operation-bound
-  remediation that survives the issuing turn. In the attended case a model can
-  already sequence verify/rollback itself. Move ADR 0010 to Accepted with the
-  implementing PR when a trigger is real.
-
-Closed:
-
-| ID | What | Record |
-|----|------|--------|
-| F-6 (P2) | `ssh_upload` / `ssh_download` take `timeout=` (clamped to the server max; `0`, the default, disables the per-call cap) | CHANGELOG; `audit/2026-05-27-engagement.md` §8.2 |
-| L1 confirmation broker (P1) | Opt-in, default-off Tier-3 confirmation (`RELAY_SHELL_CONFIRM_TIER3`, `operation_confirm`); single-use, TTL-bounded token bound to `sha256(tool \0 op_key)` (the policy text plus the full audited arguments) and to the planning client, layered after the deny/mode check, never a bypass; tool contract 21 → 22 | [ADR 0009](adr/0009-tier3-confirmation-broker.md) |
-| WIN-1 | Windows targets over OpenSSH with PowerShell 7. The classifier and redactor cover common commands and credential flags. A positional password in `net user` can still appear in the audit log. See [§8b](deployment.md#windows-over-ssh) for encoding and PTY limits. | [ADR 0011](adr/0011-windows-openssh-powershell.md) |
-
-### 7.1a 2026-10-04 audit pass (register)
-
-Evidence: the PR descriptions of #189-#197 (no `audit/` pack was archived for this
-pass; H = high, M = medium, L = low). Every finding was reproduced by running code
-before it was fixed; each fix landed with paired tests that fail against the old
-code. The 2026-10-14 pass is recorded in `BACKLOG.md` and `audit/2026-10-14-engagement.md`;
-the 2026-12-15 pre-release pass for 0.6.0 in `BACKLOG.md` and `audit/2026-12-15-engagement.md`.
-
-| ID | Finding | Status |
-|----|---------|--------|
-| H1 | Cancelled / disconnected calls were not audited and the command kept running | **Closed** (#190): `action=cancelled` record, process group killed, remote terminated; opt-in `RELAY_SHELL_AUDIT_INTENT` write-ahead record covers a relay crash |
-| H2 | `accept-new` disabled host-key verification on every connect | **Closed** (#189): known hosts verified, a changed key refused, canonical `[host]:port` persistence, fail closed on a corrupt entry |
-| H3 | SSH connection-cache key ignored `known_hosts` / `key_path` / `jump` | **Closed** (#189) |
-| H4 | OAuth: no authentication step, first registrant won, corrupt `clients.json` reopened registration | **Closed** (#192): operator approval (`--auth-list` / `--auth-approve` / `--auth-reject`), fail closed on an unreadable store |
-| H5 | `session_send` input audited verbatim (typed sudo passwords) | **Closed** (#191): withheld at a secret prompt; `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` |
-| M1 | Redaction missed quoted multi-word values, hyphenated secret flags, `curl -u`, `sshpass -p`, `docker login -p`, `openssl -pass`, URL passwords with `@` | **Closed** (#191, `PATTERNS_VERSION` 12). A URL password containing `/` is not distinguishable from a path and stays unredacted |
-| M2 | Tier classifier false positives (read-only commands at Tier 3) and false negatives | **Closed** (#194, version bump to 13 in #197) |
-| M3 | A command split across `session_send` calls bypassed classification | **Closed** (#194): the line being typed is classified |
-| M4 | Admission scans unbounded input synchronously | **Closed** (#195): `RELAY_SHELL_MAX_INPUT` |
-| M5 | Unauthenticated HTTP accepted on a non-loopback address | **Closed** (#195): refused unless `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true` |
-| M6 | Transfer / forward / spawn audit records omitted the connection identity | **Closed** (#191) |
-| M7 | `ssh_check` was Tier 0 for any host | **Closed** (#195): Tier 1 for hosts outside the inventory |
-| M8 | OAuth tokens stored raw, files unbounded, per-request read on the event loop | **Closed** (#193): hashed at rest, purged on write, read off the loop. No in-memory cache (it would need cross-process invalidation) |
-| L1, L2, L3, L5, L6, L7, L9 | Unretrieved future, lingering channel reported as timeout, raw traceback on a bad deny regex, audit docstring, UTF-8 split in `session_recv`, `.env` from the working directory, `ProxyJump none` | **Closed** (#196) |
-| L4 | Seccomp launch, syscall coverage and async cleanup | **Closed in current source**: fresh-process launcher, filter v3 creat/openat2 coverage and off-loop cleanup; ADR 0014 records tests and residual listener availability limits |
-| L8 | Missing transitive locks and external Renovate preset | Release and SBOM tooling were locked in 0.4.0 (A14-D7/D8). Both qualified runtime/development profiles, bootstrap and audit tools have separate locks. Renovate policy lives in this repository. SC-4 (2026-12-15) is addressed in source by the Python 3.12 docs lock, binary-only install and strict audit (§6.6). Historical signed tags retain their documented recovery path. |
-
-Classification and redaction remain heuristic (ADR 0003). An unrecognised
-prompt can leave sensitive input in the log unless `hash` mode is on.
-The OAuth CLI and server share no lock. [Check registration changes](auth.md#operator-approval)
-and verify revocation before restoring access.
-
-### 7.2 Quality + automation
-
-Closed:
-
-| ID | What | Record |
-|----|------|--------|
-| A14-X1 | Public environment template covers every server setting/default; SSH override, timeout and audit-verification guidance reconciled; parsed-template CI drift check | Current source |
-| A14-D12 | Underlying CI dependencies are required directly by the main ruleset, independently of the PR-owned aggregate; Actions app binding and strict freshness retained | 2026-10-20 settings verification |
-| A14-D14 / L8 | Complete runtime/development locks and repository-owned Renovate policy; no external project preset remains | PR #238 |
-| B-022 | sshpool fault-injection tests; coverage floor 90% (baseline ~92%) | CHANGELOG |
-| QUAL-1 | Observable asserts on the five seccomp termination tests (PR #89) | `BACKLOG.md` (2026-06-12) |
-| REL-1 | `/metrics` tests moved from `starlette.testclient` to httpx `ASGITransport`; default suite at zero warnings (PR #92) | `BACKLOG.md` (2026-06-12) |
-| QUAL-2 (P3) | `ssh_forward` raises a bounded error on a malformed spec | `BACKLOG.md` (2026-06-21) |
-| FMT-1 (P3) | LEEF formatter emits the mandatory LEEF 2.0 delimiter field | `BACKLOG.md` (2026-06-21) |
-| FMT-2 (info) | CEF header-field escaping (`_cef_header_escape`, PR #111); structural insurance, output bytes unchanged | `BACKLOG.md` (2026-06-21) |
-| CONN-1 (P2) | `RELAY_SHELL_MAX_CONNS` (default 256) bounds the `SshPool._conns` cache with LRU eviction of unpinned entries | `BACKLOG.md` (2026-08-04); `audit/2026-08-04-engagement.md` |
-| CONN-2 (P2) | `SshPool.run()` output cap is one budget shared by stdout and stderr | as CONN-1 |
-| EDGE-3 (P2) | The edge Caddyfile proxies `/revoke` before the CIDR gate, so a remote OAuth client can self-revoke (RFC 7009) | as CONN-1 |
-| EVID-1 (P2) | Evidence verifier orders segments by first-record `ts` and tolerates one torn trailing record (`torn_tails`), removing false failures that suppressed the off-host sync | `BACKLOG.md`; `audit/2026-08-04-backlog-followup.md` |
-| PERF-4 (P2) | Single-host exec paths bound buffered output to `max_output_hard`; a later pass also capped `ssh_keyscan` and `ssh_check` (`_SSH_CHECK_PER_HOST_OUTPUT_CAP`, 4 KiB), which a remote sshd could otherwise flood even in `readonly` mode | as EVID-1 |
-
-### 7.3 Operations + observability
-
-Open:
-
-- <a id="spiffe-1"></a>**SPIFFE-1 (P3)** — Qualify [SPIFFE interoperability at an opt-in gateway](deployment.md#4b-opt-in-spiffe-gateway)
-  with a real workload issuer and proxy in a disposable environment. Record
-  their versions, exact identity checks, rotation, outage and rollback results.
-  Verify that no alternate route bypasses the gateway and that OAuth client
-  attribution survives. Native support is deferred until a concrete requirement
-  for workload identity inside the relay cannot be met at the edge.
-- **OPS-2 (L4, P3)**: layer KEV/EPSS exploit-prioritization signal on top of the
-  existing `pip-audit` gate (advisory only; `pip-audit` already fails closed). Low
-  value for the small pinned set; revisit if it grows.
-
-Closed:
-
-| ID | What | Record |
-|----|------|--------|
-| B-014 | `RELAY_SHELL_AUDIT_FORMAT` with `jsonl` / `cef` / `leef` formatters (PR #47) | `audit/2026-05-27-engagement.md` |
-| PERF-1 | Optional ordered tool audit writes. Hold an append, cancel both the writer and a waiting caller, then check order, terminal outcomes and chain continuity. Check content binding after intent in both modes. | [Deployment §6a-i](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record), `tests/test_cancellation_audit.py`, `tests/test_confirm_content_binding.py`, [original review](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md) |
-| PERF-2 | A repeated SSH lookup checks its own connection without polling every peer. Test both sides of the next sweep deadline. A closed or idle-expired target must never be reused. An active holder must prevent idle eviction. | [Deployment §7](deployment.md#7-ssh-credential-scoping), `tests/test_sshpool_unit.py` |
-| PERF-3 | Sessions discard overflow before appending and decode the retained slice directly. Check that a partial drain followed by a read larger than the cap preserves the newest bytes, counts only lost output and keeps the prompt visible to the registry after a drain. | `tests/test_sessions.py::test_session_overflow_keeps_the_unread_suffix_and_prompt` |
-| AUD-1 (L2, P2) | Split disposition: **shipped** read-only `audit_tail` filters (`tool`/`tier`/`denied`); **declined** in-band chain verify (stays `--verify-audit`; the audited model must not drive verification of its own trail, ADR 0007); correlate-by-input-hash **N/A** (only output is hashed) | `BACKLOG.md` |
-
-### 7.4 Docs and contribution
-
-**DOC-7 · Generator migration.** Zensical reads the existing
-[`mkdocs.yml` configuration](https://zensical.org/docs/compatibility/mkdocs/migration/).
-The previous build required `ghp-import` and `mergedeep`, which both fell
-below the OpenSSF Scorecard warning threshold on 2026-12-23. MkDocs NG
-still pulled in both packages. Zensical removes both. The generator and
-UI had no published scores at review time. An absent score provides no
-assurance about project practices.
-
-For a generator or UI update, verify the PyPI attestations against the
-[generator](https://github.com/zensical/zensical/releases) and
-[UI](https://github.com/zensical/ui/releases) release commits. Check the
-native wheel's CycloneDX inventory and `Cargo.lock` against Rust advisories.
-Review the UI release's `package-lock.json` for dependencies bundled into
-the site and for upstream build tools. The Python audit covers neither set.
-The [Disco client and worker](https://github.com/zensical/ui/tree/v0.0.46/src/assets/javascripts/components/search/client)
-in UI 0.0.46 are already minified. Rebuilding the outer bundles cannot
-identify their internal dependencies. Follow [zensical/ui#359](https://github.com/zensical/ui/issues/359)
-for source and build records. Verify both inputs against the shipped files
-before treating their dependency inventory as complete.
-
-The site check compares the generated JavaScript files with the SHA-256
-digests in the installed UI wheel's `RECORD`. It checks the bundle and
-worker URLs on every page, including the project prefix on the 404 page.
-It also checks the [search index format](https://github.com/zensical/ui/blob/v0.0.46/src/assets/javascripts/components/search/schema/index.ts),
-requires an entry for each guide and resolves section results to a single
-rendered ID. These checks detect missing or changed output. They cannot
-establish what went into the prebuilt Disco components.
-
-Run the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
-with a fresh lock and an offline wheel cache. Compare rendered paths,
-navigation and heading IDs with the published site. Keep standard page
-loads enabled. With instant navigation, the browser sometimes returned
-to the top after following a bookmarked section. If a check fails, keep
-the current site and restore the last reviewed build configuration,
-lock input and lock together.
-
-Closed:
-
-| ID | What | Record |
-|----|------|--------|
-| DOC-7 | Switch to Zensical, preserve old bookmarks and validate local targets in the generated site. | PR #326, `scripts/check_docs_site.py` and `tests/test_release_workflows.py` |
-| SC-4 | Python 3.12 builds the site from a separate hash-locked set of wheels. Renovate tracks the input and lock, and pip-audit checks the lock. | L8, §6.6 and `tests/test_release_workflows.py` |
-| DOC-6 (L3, P2) | `docs/deployment.md` §3a documents host file-integrity and config-drift monitoring (etckeeper / AIDE / fail2ban / lynis) as detection compensating for the intentionally partial systemd confinement (ADR 0002) | `BACKLOG.md` |
-| ENV-1 (P3) | `RELAY_SHELL_CONFIRM_TIER3` / `RELAY_SHELL_CONFIRM_TTL` added to `.env.example` (PR #129) | `BACKLOG.md` |
-
-### 7.5 Security hardening (incremental, no posture change)
-
-Open:
-
-- **A14-A11b (residual)**: `client_secret` is stored as the SDK compares it (raw); hashing
-  it needs SDK support.
-
-Closed:
-
-| ID | What | Record |
-|----|------|--------|
-| AU-6r | Mask positional passwords and inline cookies in simple shell commands. Preserve curl destinations when an option value looks like a flag. Signature planning refuses incomplete effect scans. | Patterns versions 20 and 21, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
-| A14-D10 | Optional per-route OAuth request limits, off by default. The operator sets the rate. Test the four SDK routes, body limits and redirect log filtering after SDK or edge changes. Per-client and cross-process limits belong at the edge. | [ADR 0023](adr/0023-oauth-request-limits.md), [deployment checks](deployment.md#public-oauth-request-limits) |
-| B-025 (P3) | Native little-endian AArch64 syscall notifications in filter version 4. Verified on a live Linux arm64 guest with emulated hardware. Review an existing opt-in before upgrading. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md), [deployment](deployment.md#6b-syscall-level-audit-channel-optional) |
-| B-021 (P3) | Opt-in syscall auditing defaults to off. Requires `CAP_SYS_ADMIN`, never sets `no_new_privs` and depends on a live listener. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
-| B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |
-| B-026 (P3) | Local PTY sessions adopt the per-call monitor (lifetime follows the session; the cap bounds events per session). Correction 2026-10-14 (A14-RS): asyncssh honours `ProxyCommand` and `Match exec` from the operator's `ssh_config`, which start a local process this channel does not observe; the caller-supplied host, user and jump values that reach those tokens are validated (§3.2, `sshpool.py`) | ADR 0006; CHANGELOG |
-| B-023 (P2) | Opt-in tamper-evident audit hash chain (`RELAY_SHELL_AUDIT_CHAIN`) with `relay-shell --verify-audit`; closes the in-record integrity gap G-1 | [ADR 0007](adr/0007-audit-hash-chain.md) |
-| SEC-1 (P3) | `ssh_keyscan` targets reach `RELAY_SHELL_POLICY_DENY` (PR #89), closing the one gap in the R-002 policy-text contract. Accepted tradeoff: the same text feeds the classifier, so a host name with a destructive word can over-classify (bites only `guarded`; `RELAY_SHELL_POLICY_ALLOW` is the escape hatch) | `BACKLOG.md` (2026-06-12) |
-| TOOL-1 + TOOL-3 (P3) | gitleaks scan (`.gitleaks.toml` allowlists five rules, each scoped to the synthetic fixtures in `tests/*.py`, A14-D12; `.github/workflows/gitleaks.yml` on push, PR and daily), PRs #89/#90; also closes the P1-2 gate from `audit/2026-06-01-engagement.md` §7.2 | `BACKLOG.md` (2026-06-12) |
-| SEC-2 (P3) | `dependency-review` runs with no checkout and no persisted token (PR #91) | `BACKLOG.md` (2026-06-12) |
-| F-G2 | Branch protection on `main` resolved 2026-06-12 via the `main-protection` ruleset, including `required_signatures` (closing P2-3) and the four checks required at that time. *Historical row*: the current required-check set (ci-success plus the checks it names) is the 2026-10-20 ruleset observation in [Release CodeQL disposition and merge enforcement](#release-codeql-disposition-and-merge-enforcement); re-verify it with `GET /repos/rmednitzer/relay-shell/rules/branches/main` | `BACKLOG.md` |
-| 2026-06-21 full pass | SEC-3, TOOL-4, SEC-4, SEC-6, SEC-7, SEC-8, CI-1, CI-2 closed. **SEC-5** (`/metrics` auth) accepted as designed by operator decision (default `127.0.0.1` plus the Caddy firewall). Info-only CI-3 / DOC-5 remain | `BACKLOG.md` (2026-06-21); `audit/2026-06-21-engagement.md` |
-| 2026-06-21 adversarial pass | RED-1 and AUTH-1 (HIGH), POL-1 and RED-2 (MED), DOC-1, DOC-2 closed in the engagement PR (`PATTERNS_VERSION` 5 → 6); the MEDIUM/LOW deferrals (AUTH-2, SSH-1/2/3, SSRF-1, RED-3/4/5, CFG-1, OBS-1, DEP-1/2, EDGE-1/2) closed in follow-ups. No P0/critical, no remote unauthenticated RCE, no auth bypass without a secret | `BACKLOG.md` (2026-06-21 adversarial); `audit/2026-06-21-adversarial-engagement.md` |
-
----
-
-## 8. Documentation conventions
-
-The per-file cross-checks that keep the Markdown consistent with the code. Label
-numbers (8.9, 8.12a, 8.18, 8.20, 8.21, 8.23) are kept because ADRs and the changelog
-cite them.
-
-- **Capability tables.** The tool set in `README.md`, `docs/tools.md`, the server
-  `_INSTRUCTIONS` and `tests/test_server.py::_EXPECTED` must agree (pinned by tests).
-  Each tool's default-tier note must match `policy.py`; each "Tests:" line must name a
-  file under `tests/`. The README status line must name the real version, qualified
-  Python minors, transports and MCP SDK range. Dated validation evidence belongs
-  in ADR 0005 and the frozen engagement reports, not an undated status claim.
-- **Settings.** An added or removed `RELAY_SHELL_*` setting changes `Settings`,
-  `.env.example` and `docs/deployment.md` together; `auth_*` settings also change
-  `docs/auth.md` and `SECURITY.md`. The OAuth state files are `clients.json`,
-  `approvals.json`, `codes.json`, `tokens.json`; list all four wherever state is described.
-- **`SECURITY.md`.** Refresh the supported-versions table each release.
-- **`CHANGELOG.md`.** Keep-a-Changelog; one block per category per release; cut
-  `[Unreleased]` at release time.
-- **8.9 ADR 0001 pin movement.** When `mcp` or `asyncssh` is bumped, add a one-line
-  Consequences entry to ADR 0001 and sync the README compatibility matrix and
-  `docs/architecture.md`.
-- **8.12a ADR 0005 validation record.** Append a dated outcome paragraph and findings
-  table per validation pass (file + line of each drift, the resolving PR); never overwrite
-  an earlier date; refresh the ADR index subject.
-- **8.18 ADR index.** `docs/adr/README.md` lists every ADR (number, title, status, date,
-  one-line subject) and the next free number; a superseded ADR carries a `Superseded by`
-  line.
-- **8.20 Engagement packs.** `audit/<date>-engagement.md` is a frozen point-in-time
-  record: never retro-edit a landed pack; add a new one per engagement; every fixed
-  finding names its closing PR; findings left open reappear in the next pack. The one
-  exception is a privacy redaction (names or details of private systems), marked in
-  the pack with its date; findings, dispositions and evidence stay as they were.
-- **8.21 `BACKLOG.md`.** The register of audit-pass deferrals. Add a row per deferred
-  finding; close rows by naming the PR, never delete them. Ongoing queue items live in
-  §7 here.
-- **8.23 Docs site.** Add each guide to `nav` in `mkdocs.yml` and to
-  `docs/index.md`. Keep previous section IDs when headings change. The
-  [repository partial](https://github.com/rmednitzer/relay-shell/blob/main/docs/.overrides/partials/source.html)
-  keeps the link without fetching GitHub statistics on page load.
-  Strict mode can miss broken navigation entries and download links.
-  `scripts/check_docs_site.py` checks the generated HTML, JavaScript and
-  [search index](#74-docs-and-contribution) before `docs.yml` can upload to Pages. Repeat the
-  [browser checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
-  after theme changes because scripts can initiate requests even when every
-  asset in the HTML is local.
-- **Mirrored checklists.** If §3.1 or §3.3 of this runbook changes, mirror it in
-  `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`. The local loop in
-  `CONTRIBUTING.md` must match §4.1.
-
----
-
-## 9. Appendix - useful one-liners
-
-```bash
-# Local loop after the locked installation in §4.1.
-ruff check . && ruff format --check . && mypy && pytest -ra
-
-# Inspect field names without printing arguments from an authorized JSONL copy.
-jq -nc 'first(inputs | keys)' "${AUDIT:?set AUDIT to the file to inspect}"
-
-# Check the documented example edge values without installing or starting Caddy.
-RELAY_SHELL_EDGE_DOMAIN=relay.example.org RELAY_SHELL_EDGE_ACME_EMAIL=admin@example.org \
-  RELAY_SHELL_EDGE_VALIDATE_ONLY=1 bash deploy/install-edge.sh
-```
-
-Use §2.2 for the catalog and §2.6 for runtime settings. Do not print entire
-environments, paths, request arguments or response bodies into shared logs.
-
-## 10. OAuth resource binding migration
-
-Bearer/resource validation is enabled explicitly. New authorization codes, access tokens and refresh tokens preserve the configured resource; code/refresh exchange uses the stored grant, never caller-supplied scopes or audience. The token endpoint also rejects explicit foreign or duplicate resource parameters, because the SDK token handler does not pass that field to the provider. Missing request parameters select this server's sole configured resource; missing stored bindings fail closed.
-
-`RELAY_SHELL_AUTH_RESOURCE_URL` can name a separate public MCP resource. Empty preserves the existing issuer-based resource identifier so discovery identifiers do not silently change during upgrade. New deployments should set the exact public MCP endpoint. There is no automatic grandfathering or timed fail-open mode.
-
-Existing local opaque grants are reauthorized: a grant without a stored resource binding fails closed, and a client signs in again. The offline rebind script (`scripts/bind-legacy-oauth.py`) was removed on 2026-10-14 (A14-A5): it could not bind records once the current version had started, because tokens are hashed and the `token` field is dropped, and the migration window it served is over. The last version that shipped it is in the git history. Never upload token stores or backups to source control.
-
-Deploy from an independently supervised transaction with the previous complete runtime retained and an automatic rollback deadline. Synthetic registration/PKCE/refresh/wrong-resource tests precede cutover; verify an actual existing connector afterwards before cancelling rollback. A rollback selects the prior runtime but must not restore token-store snapshots over newer grants or audit records. Additive resource fields are ignored by the previous runtime. Do not change issuer/resource identifiers at the same time as this migration.
-
-
-## Locked installation and recovery (2026-10-20)
-
-The installer selects the existing venv interpreter, or system Python for a new
-installation, probes a service-owned interpreter only as the service account,
-and requires its qualified runtime lock before account/environment
-changes. It builds the wheel as the service account in a disposable venv using
-hash-locked build tools. Only the matching runtime closure and built wheel enter
-the service venv; no pip upgrade, dependency resolution or source-build fallback
-is implicit. The owned temporary builder is removed on exit. The service is not
-started by installation. Interpreter/profile mismatch or absent wheels fail.
-
-The installation remains an in-place operator procedure, not an atomic deployment.
-The later failure/interruption recovery decisions in
-[ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md) supersede manual-only
-recovery: with the service stopped, the installer snapshots managed targets and
-restores them on ordinary failure or handled termination. An unresolved pending
-transaction blocks new installation; use the validated `deploy/install.sh --recover`
-procedure in [Deployment §11d](deployment.md#11d-recovery-after-an-interrupted-installer).
-Do not bypass the pending record. Preserve the complete runtime and state recovery
-set before an upgrade; OAuth/SSH/audit state is outside installer rollback, and
-live-host recovery remains separately qualified. These procedures do not authorize
-a service deployment.
-Existing package compatibility ranges remain available to library consumers;
-this installer claims only the explicitly qualified locked profiles.
-
-Current release builds use the tagged complete development profile, constrained
-against the independently selected workflow build-tool lock. Disagreement fails
-rather than silently replacing hashed build tools. SBOM creation builds in a
-separate locked builder and inventories only the complete runtime environment.
-Historical signed tags predating profiles retain their documented direct-constraint
-fallback; their old evidence is not relabeled as fully locked. A future backfill
-with incompatible historical/current tooling requires explicit review.
-
-Losses at this boundary include executing unreviewed dependency bytes and losing
-a usable runtime during replacement. Unsafe actions are selecting the wrong
-interpreter closure, bypassing hash/wheel checks, mixing build tools into runtime,
-or restarting after partial installation. Constraints are explicit profile
-selection before mutations, hashed binary-only dependency installation, separate
-builder/tool environments and operator-controlled recovery before activation.
-The scope remains package preparation; transport authority, audit and no-sandbox
-runtime posture are unchanged. CI covers profile installation, packaging and
-preflight refusal; operational restore acceptance remains deployment-specific.
-
 
 ### Release preparation and recovery rehearsal
 
@@ -1287,8 +1072,8 @@ The release workflow keeps Hypothesis storage under the runner temporary directo
 so its pre-build test run cannot add generated caches to the source distribution.
 The normal two-profile Ubuntu/Python CI matrix runs the full test suite; the rehearsal does
 not run it again. Package and actual installer/recovery rehearsals run on both
-Ubuntu 24.04 and 26.04, using each host's native Python for the installed runtime. Its receipt binds source, interpreter, distribution/SBOM hashes
-and the restoration results. Workflow artifacts retain the receipt and outputs.
+Ubuntu 24.04 and 26.04, using each host's native Python for the installed runtime. The
+receipt binds source, interpreter, distribution/SBOM hashes and the restoration results. Workflow artifacts retain the receipt and outputs.
 
 To repeat without publishing, from a committed checkout with the hashed development
 profile installed, run:
@@ -1301,9 +1086,11 @@ Choose a new output directory. The rehearsal snapshots the complete runtime venv
 removes MCP to model partial dependency replacement, requires dependency failure,
 and restores the snapshot at the original absolute path. It checks every saved
 file and symlink before verifying dependencies and importing the server. Venvs
-are not generally relocatable. This establishes disposable package-environment
+are not generally relocatable. This script establishes disposable package-environment
 recovery only: no service account, systemd activation, configuration, audit state,
-live requests, cross-host restore or atomic installer rollback is qualified.
+live requests, cross-host restore or atomic installer rollback is qualified. The workflow
+also runs `scripts/rehearse_install.py` and `scripts/rehearse_upgrade.py`; see
+[Deployment §11a](deployment.md#11a-upgrade-recovery-qualification).
 An operator must still preserve and restore deployment-specific state before
 activation; failed installation must not be treated as permission to restart.
 
@@ -1377,7 +1164,12 @@ owner, not on self-validation of arbitrary collaborator-created tags. Main-only
 dispatch instead executes the protected-main workflow and admits the selected
 release commit through its verifier. These are separate trust arguments. The tag
 rules do not themselves enforce main ancestry or a signature, and the fixture
-tests do not establish server-side tag-rule rejection. Owner error/compromise or
+tests do not establish server-side tag-rule rejection. The main-only `if:` in
+`release.yml` and `sbom.yml` is read from the dispatched ref. An edited branch
+can remove it, so it guards against mistakes and does not restrain a writer.
+For publishing, the outer control is the `pypi` environment. Check that its
+deployment policy allows only `main` and `v*` tags, and check the run's ref
+before approving. Owner error/compromise or
 changes to the outer rules can invalidate the tag-push argument. The owner must
 verify the target and canonical workflow before creating a release tag.
 
@@ -1391,76 +1183,343 @@ can still be harmful. Workflow tests cannot enforce external repository rules.
 The main ruleset directly requires the two qualified Python checks, gitleaks, pip-audit,
 dependency review, both CodeQL jobs and release-rehearsal alongside ci-success. Checks are bound to
 the GitHub Actions app with strict freshness; no bypass actor is configured.
+The CodeQL jobs pass when analysis completes. No code scanning rule is configured
+and the separate `CodeQL` results check is not required, so a new alert does not
+by itself block a merge. Read the alerts before merging.
 The aggregate remains a convenience, not the authority for which dependencies are
 required. Its `REQUIRED_CHECKS` list in `.github/workflows/ci-gate.yml` differs from
 the ruleset's direct list in two deliberate ways (pinned by `tests/test_ci_gate.py`):
 it also names `Build documentation`, which the ruleset requires only through
 ci-success, and it omits `release-rehearsal`, which the ruleset requires directly,
 so the aggregate's 25-minute polling deadline does not depend on the slowest
-installer rehearsal. Change either list only together with this paragraph. This prevents an aggregate-only edit from removing required coverage;
-it does not make PR-edited workflows immutable or establish independent human
-review. Zero required approvals and CODEOWNERS enforcement remain separate policy
+installer rehearsal. Change either list only together with this paragraph. This prevents
+an aggregate-only edit from removing required coverage; it does not make PR-edited
+workflows immutable or establish independent human review. Zero required approvals and CODEOWNERS enforcement remain separate policy
 choices. Restore settings only from a reviewed prior ruleset, preserving required
 check identity; removing an aggregate is not an equivalent rollback.
 
+### Locked installation and recovery (2026-10-20)
 
-### Classifier scan gates (patterns version 17)
+The installer selects the existing venv interpreter, or system Python for a new
+installation, probes a service-owned interpreter only as the service account,
+and requires its qualified runtime lock before account/environment
+changes. It builds the wheel as the service account in a disposable venv using
+hash-locked build tools. It installs the pip version pinned in the hash-locked
+`requirements-bootstrap.txt` in both environments. The service venv then receives the
+matching runtime closure and the built wheel, and other distributions (except pip) are
+removed. There is no unpinned upgrade, dependency resolution or source-build fallback. The
+owned temporary builder is removed on exit. The service is not
+started by installation. Interpreter/profile mismatch or absent wheels fail.
 
-Tier-3 matching partitions common rules from delete rules requiring whitespace
-followed by a dash/slash, and format rules requiring a colon. Necessary-syntax
-gates skip only families that cannot match; the complete regex is assembled from
-the same sources and retained as a differential-test reference. Privilege-context
-parsing runs only when the original text contains a privilege keyword. Reader
-replacement removes whole command segments and cannot introduce such a keyword.
-No command text is truncated, no flags are normalized and no policy mode, denial,
-confirmation or audit behavior changes. Keep the existing absolute timing limits
-and run the complete test suite plus fuzz tests when modifying these gates.
+The installation remains an in-place operator procedure, not an atomic deployment.
+The later failure/interruption recovery decisions in
+[ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md) supersede manual-only
+recovery: with the service stopped, the installer snapshots managed targets and
+restores them on ordinary failure or handled termination. An unresolved pending
+transaction blocks new installation; use the validated `deploy/install.sh --recover`
+procedure in [Deployment §11d](deployment.md#11d-recovery-after-an-interrupted-installer).
+Do not bypass the pending record. Preserve the complete runtime and state recovery
+set before an upgrade; OAuth/SSH/audit state is outside installer rollback, and
+live-host recovery remains separately qualified. These procedures do not authorize
+a service deployment.
+Existing package compatibility ranges remain available to library consumers;
+this installer claims only the explicitly qualified locked profiles.
 
-ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
-and Tier-2 scans. Inputs containing any non-ASCII character retain the original
-Unicode regexes; replacing a published table disables its optimized variant.
-Differential tests cover both paths.
+Current release builds use the tagged complete development profile, constrained
+against the independently selected workflow build-tool lock. Disagreement fails
+rather than silently replacing hashed build tools. SBOM creation builds in a
+separate locked builder and inventories only the complete runtime environment.
+Historical signed tags predating profiles retain their documented direct-constraint
+fallback; their old evidence is not relabeled as fully locked. A future backfill
+with incompatible historical/current tooling requires explicit review.
 
-### Control planes, HTTP APIs and hidden code (patterns version 18)
+Losses at this boundary include executing unreviewed dependency bytes and losing
+a usable runtime during replacement. Unsafe actions are selecting the wrong
+interpreter closure, bypassing hash/wheel checks, mixing build tools into runtime,
+or restarting after partial installation. Constraints are explicit profile
+selection before mutations, hashed binary-only dependency installation, separate
+builder/tool environments and operator-controlled recovery before activation.
+The scope remains package preparation; transport authority, audit and no-sandbox
+runtime posture are unchanged. CI covers profile installation, packaging and
+preflight refusal; operational restore acceptance remains deployment-specific.
 
-ADR 0022 added Tier-3 and Tier-2 rules for cloud and platform CLIs (by verb), `kubectl
-delete` of namespaces, volumes, CRDs and nodes, and HTTP methods, and an opaque floor
-(`RELAY_SHELL_POLICY_OPAQUE_TIER`, default 2) for commands whose effect the text does not
-show. `patterns.OPAQUE_PATTERNS` names those forms; each has a literal gate in
-`patterns.opaque_matches` so that an input without the gate token skips its
-command-position scan. Scripts and local programs come from `binding.code_references`
-(the ADR 0020 parser, limited to the first 64 KiB of the command); `binding.read_scripts`
-reads the local ones for the classifier.
+---
 
-When adding a form:
+## 7. Backlog
 
-- Put the new reason in `OPAQUE_PATTERNS` with a gate in `_OPAQUE_GATES`.
-- Add a positive and a near-miss case to `tests/test_classifier_v18.py`
-  (`test_hidden_code_is_named`, `test_visible_commands_have_no_opaque_reason`).
-- Add a repeated unit to `test_new_patterns_stay_linear`.
+**Start with the open table in
+[`BACKLOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md).** It holds
+the findings of every audit pass that are not fixed, by severity. This section keeps the
+longer-term queue. Priorities: P0 blocks the next release; P1 should land in
+the next milestone; P2 is good-to-have; P3 is a nice idea with no commitment. Each
+subsection lists its **open** items in full, then a ledger of **closed** items. A
+closed entry keeps its ID, closing PR or ADR and residual caveats; the full write-up
+lives where the ledger points: [`BACKLOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)
+(audit-pass register), the ADR, [`CHANGELOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md),
+or the dated `audit/` pack.
 
-A new control-plane CLI goes in `_CONTROL_PLANE_CLIS`. Check that its read verbs stay
-Tier 1 (`test_reading_commands_stay_tier1`).
+### 7.1 Capability
 
-### Command position and read stops (patterns version 19)
+Open:
 
-`patterns._CMD` defines where a command runs; every command-position rule, the new
-privilege names and the opaque patterns share it. An assignment word before a command
-(`patterns._ASSIGN`) is taken possessively and may hold at most four separator characters:
-an unbounded value made every separator in a long word rescan it (quadratic). Keep any new
-start or wrapper alternative bounded the same way, and add a repeated unit to
-`tests/test_classifier_v19.py::test_new_rules_stay_linear`. The HTTP and `rm` rules
-match anywhere on purpose (an HTTP client runs under more wrappers than `_CMD` lists);
-do not anchor them. A classifier change must not lower a tier version 18 gave, except
-for a read listed in `_LOWERED_ON_PURPOSE` in
-`test_no_tier_is_lower_than_v18_except_the_listed_reads`.
-For control-plane CLIs, `_CP_READ` lists the read subcommands that end the verb search and
-`_CP_NAMED` the options whose value is a name; a word that is also a service or group name
-(`logs`, `search`) must not be a read stop.
+- **BRK-2 (P3)**: rollback/verify pairing for the confirmation broker
+  (`rollback_command` / `verify_command` / `auto_rollback`), the part of the common
+  confirmation-broker pattern deferred from ADR 0009. [ADR 0010](adr/0010-rollback-verify-broker.md)
+  (**Proposed**) specifies the design and the seven invariants a build must satisfy
+  (chiefly: rollback/verify are themselves fully deny-list/tier-gated, never a policy
+  bypass; bound into the confirmation identity; three distinct audit records;
+  bounded, non-recursive loop) and **defers** it until a concrete trigger: an
+  autonomous or unattended deployment, or an operator ask for operation-bound
+  remediation that survives the issuing turn. In the attended case a model can
+  already sequence verify/rollback itself. Move ADR 0010 to Accepted with the
+  implementing PR when a trigger is real.
 
-### Audit descriptor validation (v0.5.2)
+Closed:
 
-Audit-tail reads (plain and gzip) and chain-verification opens use the same
-regular-descriptor validation. This also prevents a regular-to-FIFO replacement
-from blocking between a path check and the actual read. Invalid paths and an
-unavailable home directory degrade initialization through the existing fallback.
+| ID | What | Record |
+|----|------|--------|
+| F-6 (P2) | `ssh_upload` / `ssh_download` take `timeout=` (clamped to the server max; `0`, the default, disables the per-call cap) | CHANGELOG; `audit/2026-05-27-engagement.md` §8.2 |
+| L1 confirmation broker (P1) | Opt-in, default-off Tier-3 confirmation (`RELAY_SHELL_CONFIRM_TIER3`, `operation_confirm`); single-use, TTL-bounded token bound to `sha256(tool \0 op_key)` (the policy text plus the full audited arguments) and to the planning client, layered after the deny/mode check, never a bypass; tool contract 21 → 22 | [ADR 0009](adr/0009-tier3-confirmation-broker.md) |
+| WIN-1 | Windows targets over OpenSSH with PowerShell 7. The classifier and redactor cover common commands and credential flags. A positional password in `net user` can still appear in the audit log. See [§8b](deployment.md#windows-over-ssh) for encoding and PTY limits. | [ADR 0011](adr/0011-windows-openssh-powershell.md) |
+
+### 7.1a 2026-10-04 audit pass (register)
+
+Evidence: the PR descriptions of #189-#197 (no `audit/` pack was archived for this
+pass; H = high, M = medium, L = low). Every finding was reproduced by running code
+before it was fixed; each fix landed with paired tests that fail against the old
+code. The 2026-10-14 pass is recorded in `BACKLOG.md` and `audit/2026-10-14-engagement.md`;
+the 2026-12-15 pre-release pass for 0.6.0 in `BACKLOG.md` and `audit/2026-12-15-engagement.md`;
+the 2026-12-24 pass in `BACKLOG.md` and `audit/2026-12-24-engagement.md`.
+
+| ID | Finding | Status |
+|----|---------|--------|
+| H1 | Cancelled / disconnected calls were not audited and the command kept running | **Closed** (#190): `action=cancelled` record, process group killed, remote terminated; opt-in `RELAY_SHELL_AUDIT_INTENT` write-ahead record covers a relay crash |
+| H2 | `accept-new` disabled host-key verification on every connect | **Closed** (#189): known hosts verified, a changed key refused, canonical `[host]:port` persistence, fail closed on a corrupt entry |
+| H3 | SSH connection-cache key ignored `known_hosts` / `key_path` / `jump` | **Closed** (#189) |
+| H4 | OAuth: no authentication step, first registrant won, corrupt `clients.json` reopened registration | **Closed** (#192): operator approval (`--auth-list` / `--auth-approve` / `--auth-reject`), fail closed on an unreadable store |
+| H5 | `session_send` input audited verbatim (typed sudo passwords) | **Closed** (#191): withheld at a secret prompt; `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` |
+| M1 | Redaction missed quoted multi-word values, hyphenated secret flags, `curl -u`, `sshpass -p`, `docker login -p`, `openssl -pass`, URL passwords with `@` | **Closed** (#191, `PATTERNS_VERSION` 12). A URL password containing `/` is not distinguishable from a path and stays unredacted |
+| M2 | Tier classifier false positives (read-only commands at Tier 3) and false negatives | **Closed** (#194, version bump to 13 in #197) |
+| M3 | A command split across `session_send` calls bypassed classification | **Closed** (#194): the line being typed is classified |
+| M4 | Admission scans unbounded input synchronously | **Closed** (#195): `RELAY_SHELL_MAX_INPUT` |
+| M5 | Unauthenticated HTTP accepted on a non-loopback address | **Closed** (#195): refused unless `RELAY_SHELL_ALLOW_UNAUTH_NETWORK=true` |
+| M6 | Transfer / forward / spawn audit records omitted the connection identity | **Closed** (#191) |
+| M7 | `ssh_check` was Tier 0 for any host | **Closed** (#195): Tier 1 for hosts outside the inventory |
+| M8 | OAuth tokens stored raw, files unbounded, per-request read on the event loop | **Closed** (#193): hashed at rest, purged on write, read off the loop. No in-memory cache (it would need cross-process invalidation) |
+| L1, L2, L3, L5, L6, L7, L9 | Unretrieved future, lingering channel reported as timeout, raw traceback on a bad deny regex, audit docstring, UTF-8 split in `session_recv`, `.env` from the working directory, `ProxyJump none` | **Closed** (#196) |
+| L4 | Seccomp launch, syscall coverage and async cleanup | **Closed in current source**: fresh-process launcher, filter v3 creat/openat2 coverage and off-loop cleanup; ADR 0014 records tests and residual listener availability limits |
+| L8 | Missing transitive locks and external Renovate preset | Release and SBOM tooling were locked in 0.4.0 (A14-D7/D8). Both qualified runtime/development profiles, bootstrap and audit tools have separate locks. Renovate policy lives in this repository. SC-4 (2026-12-15) is addressed in source by the Python 3.12 docs lock, binary-only install and strict audit (§6.6). Historical signed tags retain their documented recovery path. |
+
+**Re-examined on 2026-12-24.** Three fixes hold only in part, and `BACKLOG.md` tracks the rest:
+H1 (over HTTP a client cannot cancel a call, `A24-R1`), H2 (some ways of naming a host and some
+`known_hosts` entries, `A24-S2` and `A24-S8`) and H5 (input typed at an interactive `bash` is
+withheld as well, `A24-S1`).
+
+Classification and redaction remain heuristic (ADR 0003). An unrecognised
+prompt can leave sensitive input in the log unless `hash` mode is on.
+The OAuth CLI and server share no lock. [Check registration changes](auth.md#operator-approval)
+and verify revocation before restoring access.
+
+### 7.2 Quality + automation
+
+Closed:
+
+| ID | What | Record |
+|----|------|--------|
+| A14-X1 | Public environment template covers every server setting/default; SSH override, timeout and audit-verification guidance reconciled; parsed-template CI drift check | Current source |
+| A14-D12 | Underlying CI dependencies are required directly by the main ruleset, independently of the PR-owned aggregate; Actions app binding and strict freshness retained | 2026-10-20 settings verification |
+| A14-D14 / L8 | Complete runtime/development locks and repository-owned Renovate policy; no external project preset remains | PR #238 |
+| B-022 | sshpool fault-injection tests; coverage floor 90% (baseline ~92%) | CHANGELOG |
+| QUAL-1 | Observable asserts on the five seccomp termination tests (PR #89) | `BACKLOG.md` (2026-06-12) |
+| REL-1 | `/metrics` tests moved from `starlette.testclient` to httpx `ASGITransport`; default suite at zero warnings (PR #92) | `BACKLOG.md` (2026-06-12) |
+| QUAL-2 (P3) | `ssh_forward` raises a bounded error on a malformed spec | `BACKLOG.md` (2026-06-21) |
+| FMT-1 (P3) | LEEF formatter emits the mandatory LEEF 2.0 delimiter field | `BACKLOG.md` (2026-06-21) |
+| FMT-2 (info) | CEF header-field escaping (`_cef_header_escape`, PR #111); structural insurance, output bytes unchanged | `BACKLOG.md` (2026-06-21) |
+| CONN-1 (P2) | `RELAY_SHELL_MAX_CONNS` (default 256) bounds the `SshPool._conns` cache with LRU eviction of unpinned entries | `BACKLOG.md` (2026-08-04); `audit/2026-08-04-engagement.md` |
+| CONN-2 (P2) | `SshPool.run()` output cap is one budget shared by stdout and stderr | as CONN-1 |
+| EDGE-3 (P2) | The edge Caddyfile proxies `/revoke` before the CIDR gate, so a remote OAuth client can self-revoke (RFC 7009) | as CONN-1 |
+| EVID-1 (P2) | Evidence verifier orders segments by first-record `ts` and tolerates one torn trailing record (`torn_tails`), removing false failures that suppressed the off-host sync | `BACKLOG.md`; `audit/2026-08-04-backlog-followup.md` |
+| PERF-4 (P2) | Single-host exec paths bound buffered output to `max_output_hard`; a later pass also capped `ssh_keyscan` and `ssh_check` (`_SSH_CHECK_PER_HOST_OUTPUT_CAP`, 4 KiB), which a remote sshd could otherwise flood even in `readonly` mode | as EVID-1 |
+
+### 7.3 Operations + observability
+
+Open:
+
+- <a id="spiffe-1"></a>**SPIFFE-1 (P3)** — Qualify [SPIFFE interoperability at an opt-in gateway](deployment.md#4b-opt-in-spiffe-gateway)
+  with a real workload issuer and proxy in a disposable environment. Record
+  their versions, exact identity checks, rotation, outage and rollback results.
+  Verify that no alternate route bypasses the gateway and that OAuth client
+  attribution survives. Native support is deferred until a concrete requirement
+  for workload identity inside the relay cannot be met at the edge.
+- **OPS-2 (L4, P3)**: layer KEV/EPSS exploit-prioritization signal on top of the
+  existing `pip-audit` gate (advisory only; `pip-audit` already fails on every advisory
+  that its feed lists, see `A24-D16`). Low value for the small pinned set; revisit if it grows.
+
+Closed:
+
+| ID | What | Record |
+|----|------|--------|
+| B-014 | `RELAY_SHELL_AUDIT_FORMAT` with `jsonl` / `cef` / `leef` formatters (PR #47) | `audit/2026-05-27-engagement.md` |
+| PERF-1 | Optional ordered tool audit writes. Hold an append, cancel both the writer and a waiting caller, then check order, terminal outcomes and chain continuity. Check content binding after intent in both modes. | [Deployment §6a-i](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record), `tests/test_cancellation_audit.py`, `tests/test_confirm_content_binding.py`, [original review](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md) |
+| PERF-2 | A repeated SSH lookup checks its own connection without polling every peer. Test both sides of the next sweep deadline. A closed or idle-expired target must never be reused. An active holder must prevent idle eviction. | [Deployment §7](deployment.md#7-ssh-credential-scoping), `tests/test_sshpool_unit.py` |
+| PERF-3 | Sessions discard overflow before appending and decode the retained slice directly. Check that a partial drain followed by a read larger than the cap preserves the newest bytes, counts only lost output and keeps the prompt visible to the registry after a drain. | `tests/test_sessions.py::test_session_overflow_keeps_the_unread_suffix_and_prompt` |
+| AUD-1 (L2, P2) | Split disposition: **shipped** read-only `audit_tail` filters (`tool`/`tier`/`denied`); **declined** in-band chain verify (stays `--verify-audit`; the audited model must not drive verification of its own trail, ADR 0007); correlate-by-input-hash **N/A** (only output is hashed) | `BACKLOG.md` |
+
+### 7.4 Docs and contribution
+
+**DOC-7 · Generator migration.** Zensical reads the existing
+[`mkdocs.yml` configuration](https://zensical.org/docs/compatibility/mkdocs/migration/).
+The previous build required `ghp-import` and `mergedeep`, which both fell
+below the OpenSSF Scorecard warning threshold on 2026-12-23. MkDocs NG
+still pulled in both packages. Zensical removes both. The generator and
+UI had no published scores at review time. An absent score provides no
+assurance about project practices.
+
+For a generator or UI update, verify the PyPI attestations against the
+[generator](https://github.com/zensical/zensical/releases) and
+[UI](https://github.com/zensical/ui/releases) release commits. Check the
+native wheel's CycloneDX inventory and `Cargo.lock` against Rust advisories.
+Review the UI release's `package-lock.json` for dependencies bundled into
+the site and for upstream build tools. The Python audit covers neither set.
+The [Disco client and worker](https://github.com/zensical/ui/tree/v0.0.46/src/assets/javascripts/components/search/client)
+in UI 0.0.46 are already minified. Rebuilding the outer bundles cannot
+identify their internal dependencies. Follow [zensical/ui#359](https://github.com/zensical/ui/issues/359)
+for source and build records. Verify both inputs against the shipped files
+before treating their dependency inventory as complete.
+
+The site check compares the generated JavaScript files with the SHA-256
+digests in the installed UI wheel's `RECORD`. It checks the bundle and
+worker URLs on every page, including the project prefix on the 404 page.
+It also checks the [search index format](https://github.com/zensical/ui/blob/v0.0.46/src/assets/javascripts/components/search/schema/index.ts),
+requires an entry for each guide and resolves section results to a single
+rendered ID. These checks detect missing or changed output. They cannot
+establish what went into the prebuilt Disco components.
+
+Run the [site checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
+with a fresh lock and an offline wheel cache. Compare rendered paths,
+navigation and heading IDs with the published site. Keep standard page
+loads enabled. With instant navigation, the browser sometimes returned
+to the top after following a bookmarked section. If a check fails, keep
+the current site and restore the last reviewed build configuration,
+lock input and lock together.
+
+Closed:
+
+| ID | What | Record |
+|----|------|--------|
+| DOC-7 | Switch to Zensical, preserve old bookmarks and validate local targets in the generated site. | PR #326, `scripts/check_docs_site.py` and `tests/test_release_workflows.py` |
+| SC-4 | Python 3.12 builds the site from a separate hash-locked set of wheels. Renovate tracks the input and lock, and pip-audit checks the lock. | L8, §6.6 and `tests/test_release_workflows.py` |
+| DOC-6 (L3, P2) | `docs/deployment.md` §3a documents host file-integrity and config-drift monitoring (etckeeper / AIDE / fail2ban / lynis) as detection compensating for the intentionally partial systemd confinement (ADR 0002) | `BACKLOG.md` |
+| ENV-1 (P3) | `RELAY_SHELL_CONFIRM_TIER3` / `RELAY_SHELL_CONFIRM_TTL` added to `.env.example` (PR #129) | `BACKLOG.md` |
+
+### 7.5 Security hardening (incremental, no posture change)
+
+Accepted:
+
+- **A14-A11b (residual)**: `client_secret` is stored as the SDK compares it (raw). Hashing
+  it needs SDK support (none in `mcp` 2.4.0, checked 2026-12-24).
+
+Closed:
+
+| ID | What | Record |
+|----|------|--------|
+| AU-6r | Mask positional passwords and inline cookies in simple shell commands. Preserve curl destinations when an option value looks like a flag. Signature planning refuses incomplete effect scans. | Patterns versions 20 and 21, [ADR 0015](adr/0015-signed-operator-approval.md), §2.5 |
+| A14-D10 | Optional per-route OAuth request limits, off by default. The operator sets the rate. Test the four SDK routes, body limits and redirect log filtering after SDK or edge changes. Per-client and cross-process limits belong at the edge. | [ADR 0023](adr/0023-oauth-request-limits.md), [deployment checks](deployment.md#public-oauth-request-limits) |
+| B-025 (P3) | Native little-endian AArch64 syscall notifications in filter version 4. Verified on a live Linux arm64 guest with emulated hardware. Review an existing opt-in before upgrading. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md), [deployment](deployment.md#6b-syscall-level-audit-channel-optional) |
+| B-021 (P3) | Opt-in syscall auditing defaults to off. Requires `CAP_SYS_ADMIN`, never sets `no_new_privs` and depends on a live listener. | [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) |
+| B-024 (P3) | `prctl` notified for privilege-relevant options only (`PRCTL_NOTIFIED_OPTIONS`); `SECCOMP_FILTER_VERSION` 2 | ADR 0006 |
+| B-026 (P3) | Local PTY sessions adopt the per-call monitor (lifetime follows the session; the cap bounds events per session). Correction 2026-10-14 (A14-RS): asyncssh honours `ProxyCommand` and `Match exec` from the operator's `ssh_config`, which start a local process this channel does not observe; the caller-supplied host, user and jump values that reach those tokens are validated (§3.2, `sshpool.py`) | ADR 0006; CHANGELOG |
+| B-023 (P2) | Opt-in tamper-evident audit hash chain (`RELAY_SHELL_AUDIT_CHAIN`) with `relay-shell --verify-audit`; closes the in-record integrity gap G-1 | [ADR 0007](adr/0007-audit-hash-chain.md) |
+| SEC-1 (P3) | `ssh_keyscan` targets reach `RELAY_SHELL_POLICY_DENY` (PR #89), closing the one gap in the R-002 policy-text contract. Accepted tradeoff: the same text feeds the classifier, so a host name with a destructive word can over-classify (bites only `guarded`; `RELAY_SHELL_POLICY_ALLOW` is the escape hatch) | `BACKLOG.md` (2026-06-12) |
+| TOOL-1 + TOOL-3 (P3) | gitleaks scan (`.gitleaks.toml` allowlists five rules, each scoped to the synthetic fixtures in `tests/*.py`, A14-D12; `.github/workflows/gitleaks.yml` on push, PR and daily), PRs #89/#90; also closes the P1-2 gate from `audit/2026-06-01-engagement.md` §7.2 | `BACKLOG.md` (2026-06-12) |
+| SEC-2 (P3) | `dependency-review` runs with no checkout and no persisted token (PR #91) | `BACKLOG.md` (2026-06-12) |
+| F-G2 | Branch protection on `main` resolved 2026-06-12 via the `main-protection` ruleset, including `required_signatures` (closing P2-3) and the four checks required at that time. *Historical row*: the current required-check set (ci-success plus the checks it names) is the 2026-10-20 ruleset observation in [Release CodeQL disposition and merge enforcement](#release-codeql-disposition-and-merge-enforcement); re-verify it with `GET /repos/rmednitzer/relay-shell/rules/branches/main` | `BACKLOG.md` |
+| 2026-06-21 full pass | SEC-3, TOOL-4, SEC-4, SEC-6, SEC-7, SEC-8, CI-1, CI-2 closed. **SEC-5** (`/metrics` auth) accepted as designed by operator decision (default `127.0.0.1` plus the Caddy firewall). Info-only CI-3 / DOC-5 were closed later (#113, #116) | `BACKLOG.md` (2026-06-21); `audit/2026-06-21-engagement.md` |
+| 2026-06-21 adversarial pass | RED-1 and AUTH-1 (HIGH), POL-1 and RED-2 (MED), DOC-1, DOC-2 closed in the engagement PR (`PATTERNS_VERSION` 5 → 6); the MEDIUM/LOW deferrals (AUTH-2, SSH-1/2/3, SSRF-1, RED-3/4/5, CFG-1, OBS-1, DEP-1/2, EDGE-1/2) closed in follow-ups. No P0/critical, no remote unauthenticated RCE, no auth bypass without a secret | `BACKLOG.md` (2026-06-21 adversarial); `audit/2026-06-21-adversarial-engagement.md` |
+
+---
+
+## 8. Documentation conventions
+
+The per-file cross-checks that keep the Markdown consistent with the code. Label
+numbers (8.9, 8.12a, 8.18, 8.20, 8.21, 8.23) are kept because ADRs and the changelog
+cite them.
+
+- **Capability tables.** The tool set in `README.md`, `docs/tools.md`, the server
+  `_INSTRUCTIONS` and `tests/test_server.py::_EXPECTED` must agree (pinned by tests).
+  Each tool's default-tier note must match `policy.py`; each "Tests:" line must name a
+  file under `tests/`. The README status line must name the real version, qualified
+  Python minors, transports and MCP SDK range. Dated validation evidence belongs
+  in ADR 0005 and the frozen engagement reports, not an undated status claim.
+- **Settings.** An added or removed `RELAY_SHELL_*` setting changes `Settings`,
+  `.env.example` and `docs/deployment.md` together; `auth_*` settings also change
+  `docs/auth.md` and `SECURITY.md`. The OAuth state files are `clients.json`,
+  `approvals.json`, `codes.json`, `tokens.json`; list all four wherever state is described.
+- **`SECURITY.md`.** Check the supported-versions statement each release.
+- **Unreleased features.** The site is built from `main`. Where a guide describes something no
+  release contains yet, add `<span class="rs-unreleased">Not in vX.Y.Z</span>` with the version
+  in `pyproject.toml`. In `SECURITY.md` write "not in vX.Y.Z". Remove the label in the release
+  that ships it (§4.7).
+- **`CHANGELOG.md`.** Keep-a-Changelog; one block per category per release; cut
+  `[Unreleased]` at release time.
+- **8.9 ADR 0001 pin movement.** When `mcp` or `asyncssh` is bumped, add a one-line
+  Consequences entry to ADR 0001 and sync the README compatibility matrix and
+  `docs/architecture.md`.
+- **8.12a ADR 0005 validation record.** Append a dated outcome paragraph and findings
+  table per validation pass (file + line of each drift, the resolving PR); never overwrite
+  an earlier date; refresh the ADR index subject.
+- **8.18 ADR index.** `docs/adr/README.md` lists every ADR (number, title, status, date,
+  one-line subject) and the next free number; a superseded ADR carries a `Superseded by`
+  line.
+- **8.20 Engagement packs.** `audit/<date>-engagement.md` is a frozen point-in-time
+  record: never retro-edit a landed pack; add a new one per engagement; every fixed
+  finding names its closing PR; findings left open reappear in the next pack. The one
+  exception is a privacy redaction (names or details of private systems), marked in
+  the pack with its date; findings, dispositions and evidence stay as they were.
+- **8.21 `BACKLOG.md`.** The register of audit-pass deferrals. Add a row per deferred
+  finding; close rows by naming the PR, never delete them. A row in the open table moves to
+  the closed table of its pass when it is closed. Longer-term queue items live in §7 here.
+- **8.23 Docs site.** Add each guide to `nav` in `mkdocs.yml` and to
+  `docs/index.md`, with a one-line `description` in its front matter. Keep previous
+  section IDs when headings change. Styles live in `docs/stylesheets/site.css`; the site
+  check refuses any script besides the theme's bundle. The
+  [repository partial](https://github.com/rmednitzer/relay-shell/blob/main/docs/.overrides/partials/source.html)
+  keeps the link without fetching GitHub statistics on page load.
+  Strict mode can miss broken navigation entries and download links.
+  `scripts/check_docs_site.py` checks the generated HTML, JavaScript and
+  [search index](#74-docs-and-contribution) before `docs.yml` can upload to Pages. Repeat the
+  [browser checks](https://github.com/rmednitzer/relay-shell/blob/main/CONTRIBUTING.md#documentation-build)
+  after theme changes because scripts can initiate requests even when every
+  asset in the HTML is local.
+- **Mirrored checklists.** If §3.1 or §3.3 of this runbook changes, mirror it in
+  `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`. The local loop in
+  `CONTRIBUTING.md` must match §4.1.
+
+---
+
+## 9. Appendix - useful one-liners
+
+```bash
+# Local loop after the locked installation in §4.1.
+ruff check . && ruff format --check . && mypy && pytest -ra
+
+# Inspect field names without printing arguments from an authorized JSONL copy.
+jq -nc 'first(inputs | keys)' "${AUDIT:?set AUDIT to the file to inspect}"
+
+# Check the documented example edge values without installing or starting Caddy.
+RELAY_SHELL_EDGE_DOMAIN=relay.example.org RELAY_SHELL_EDGE_ACME_EMAIL=admin@example.org \
+  RELAY_SHELL_EDGE_VALIDATE_ONLY=1 bash deploy/install-edge.sh
+```
+
+Use §2.2 for the catalog and §2.6 for runtime settings. Do not print entire
+environments, paths, request arguments or response bodies into shared logs.
+
+## 10. OAuth resource binding migration
+
+Bearer/resource validation is enabled explicitly. New authorization codes, access tokens and refresh tokens preserve the configured resource; code/refresh exchange uses the stored grant, never caller-supplied scopes or audience. The token endpoint also rejects explicit foreign or duplicate resource parameters, because the SDK token handler does not pass that field to the provider. Missing request parameters select this server's sole configured resource; missing stored bindings fail closed.
+
+`RELAY_SHELL_AUTH_RESOURCE_URL` can name a separate public MCP resource. Empty preserves the existing issuer-based resource identifier so discovery identifiers do not silently change during upgrade. New deployments should set the exact public MCP endpoint. There is no automatic grandfathering or timed fail-open mode.
+
+Existing local opaque grants are reauthorized: a grant without a stored resource binding fails closed, and a client signs in again. The offline rebind script (`scripts/bind-legacy-oauth.py`) was removed on 2026-10-14 (A14-A5): it could not bind records once the current version had started, because tokens are hashed and the `token` field is dropped, and the migration window it served is over. The last version that shipped it is in the git history. Never upload token stores or backups to source control.
+
+Deploy from an independently supervised transaction with the previous complete runtime retained and an automatic rollback deadline. Synthetic registration/PKCE/refresh/wrong-resource tests precede cutover; verify an actual existing connector afterwards before cancelling rollback. A rollback selects the prior runtime but must not restore token-store snapshots over newer grants or audit records. Additive resource fields are ignored by the previous runtime. Do not change issuer/resource identifiers at the same time as this migration.

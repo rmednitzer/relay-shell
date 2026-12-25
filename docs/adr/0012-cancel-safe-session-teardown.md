@@ -2,6 +2,10 @@
 
 - Status: Accepted
 - Date: 2026-10-14
+- Note (2026-12-24): this decision covers local sessions in full. Closing an SSH session
+  sends SIGTERM and does not close the channel, so CS-7 is wrong on that point. A remote
+  program that ignores the signal keeps running and holds the channel until the connection
+  closes. Tracked as A24-S3 in `BACKLOG.md`.
 
 ## Context
 

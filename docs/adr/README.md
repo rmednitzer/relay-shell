@@ -1,3 +1,7 @@
+---
+description: "All architecture decision records with status, date and subject."
+---
+
 # Architecture Decision Records
 
 These decisions shape the trust boundary, the runtime, and the
@@ -16,7 +20,21 @@ full procedure.
 | Superseded  | Replaced by a later ADR; see `Superseded by` line.       |
 | Deprecated  | No longer applicable; kept for history.                  |
 
+## By subject
+
+The site navigation uses the same groups.
+
+| Area | Decisions |
+|------|-----------|
+| Posture and foundations | [0001](0001-runtime-and-sdk.md) runtime and SDK, [0002](0002-no-sandbox-full-access.md) unsandboxed, full-access posture, [0005](0005-codebase-validation.md) codebase validation, [0013](0013-open-by-default-with-unsafe-notices.md) open by default, with unsafe notices |
+| Tiers and confirmation | [0003](0003-tiered-authority.md) tiered authority, [0009](0009-tier3-confirmation-broker.md) confirmation broker, [0010](0010-rollback-verify-broker.md) rollback and verify (proposed), [0015](0015-signed-operator-approval.md) signed operator approval, [0020](0020-confirmation-content-binding.md) confirmation content binding, [0022](0022-classifier-modern-surface.md) control planes, HTTP APIs and hidden code |
+| Audit | [0006](0006-seccomp-notify-audit-channel.md) syscall audit channel, [0007](0007-audit-hash-chain.md) audit hash chain, [0014](0014-seccomp-launch-and-install-recovery.md) fresh-process syscall auditing, [0019](0019-shared-audit-chain.md) shared audit chain |
+| Calls and sessions | [0012](0012-cancel-safe-session-teardown.md) cancel-safe session teardown, [0016](0016-protocol-error-flag.md) `isError` flag, [0017](0017-bounded-execution-lane.md) bounded execution lane, [0018](0018-failure-output-and-unknown-outcomes.md) failure output and unknown outcomes |
+| Edge, targets and operations | [0004](0004-edge-tls-automation.md) automated TLS, [0008](0008-operating-guidance-prompt.md) operating-guidance prompt, [0011](0011-windows-openssh-powershell.md) Windows targets, [0021](0021-readiness-and-call-latency.md) readiness and latency, [0023](0023-oauth-request-limits.md) OAuth request limits |
+
 ## Index
+
+<div class="rs-records" markdown>
 
 | ADR | Title | Status | Date | Subject |
 |-----|-------|--------|------|---------|
@@ -24,7 +42,7 @@ full procedure.
 | [0002](0002-no-sandbox-full-access.md) | Unsandboxed, full-access posture | Accepted | 2026-05-19 | Why the executor runs without a meaningful internal sandbox: the project exists to give an MCP client real administrative power, so the safety story is compensating controls (audit, tier policy, redaction, bounds, deployment discipline). 2026-10-06 clarification: the full-root execution contract for host-administrator deployments. 2026-10-14 addendum: the caller is told what is unsafe (ADR 0013). |
 | [0003](0003-tiered-authority.md) | Tiered authority | Accepted | 2026-05-19 | The four-tier classification (read-only / reversible / stateful / irreversible) plus `open` / `guarded` / `readonly` admission modes that consume it. The deny list is enforced first in every mode. 2026-10-14 update (A14-C9, `PATTERNS_VERSION` 16): classifier tuning, both directions, still heuristic. 2026-11-02: equivalent scan gates (`PATTERNS_VERSION` 17). Amended by ADR 0011 (PowerShell patterns), ADR 0013 (notices) and ADR 0022 (control planes, HTTP APIs, opaque floor; `PATTERNS_VERSION` 18). 2026-12-15: audit corrections (`PATTERNS_VERSION` 19): linear assignment scan, `rm` flag order, `su`/`run0`/`runuser` privilege. |
 | [0004](0004-edge-tls-automation.md) | Automated TLS at the edge | Accepted | 2026-05-20 | Why `deploy/install-edge.sh` provisions Caddy + ACME (Let's Encrypt) for the HTTP transport, and why certbot+cron and native TLS in the Python service were rejected. The installer now keeps the values in `/etc/relay-shell/relay-shell-edge.env`. |
-| [0005](0005-codebase-validation.md) | Codebase validation against known-good sources | Accepted | 2026-05-24 | The [2026-12-23 review](0005-codebase-validation.md#validation-outcome-2026-12-23) covers SDK 2.4 identity and discovery, approval feedback, deployment checks, site privacy and release artifacts. |
+| [0005](0005-codebase-validation.md) | Codebase validation against known-good sources | Accepted | 2026-05-24 | The [2026-12-24 review](0005-codebase-validation.md#validation-outcome-2026-12-24) compared the source, the guides and the register with the code and with current standards. |
 | [0006](0006-seccomp-notify-audit-channel.md) | Syscall-level audit channel via seccomp-bpf notification mode | Accepted (Proposed 2026-05-24) | 2026-06-02 | An audit-only seccomp-bpf channel (the kernel waits for CONTINUE) that closes the audit gap on the child side of `asyncio.create_subprocess_*` without re-introducing a sandbox. Shipped in `src/relay_shell/seccomp.py` (pure `ctypes`, no new deps): opt-in via `RELAY_SHELL_SECCOMP_NOTIFY` (default off), `CAP_SYS_ADMIN`-gated so set-uid/`sudo` posture is preserved, native little-endian `x86_64` or `aarch64` on Linux ≥ 5.5, additive `syscall_notify` / `syscall_notify_overflow` audit lines (extend the ADR 0007 chain) plus two bounded `/metrics` counters. Proposed 2026-05-24; accepted with the implementing PR (runbook §7.5 B-021). Follow-ups landed 2026-06-09 (filter version 2): `prctl` notified for privilege-relevant options via an eq-any predicate (B-024) and coverage extended to local PTY sessions, whose transport adopts the monitor for the session lifetime (B-026). 2026-10-14 correction (A14-R4): a closed listener makes the kernel fail notified syscalls with `ENOSYS`, not allow them, so a stopped monitor now hands its listener to a detached server that keeps answering CONTINUE while a backgrounded process still holds the filter. Amended by ADR 0014 (fresh-process launcher, filter version 3). B-025 added the native AArch64 table in filter version 4. |
 | [0007](0007-audit-hash-chain.md) | Tamper-evident audit log via per-record hash chaining | Accepted | 2026-06-01 | An opt-in (`RELAY_SHELL_AUDIT_CHAIN`, default off), additive per-record hash chain (`seq`/`prev`/`chain`) that makes edits, insertions, reorders, and interior deletions of the on-disk audit log detectable by recomputation; the fail-closed `relay-shell --verify-audit` also rejects a missing / empty / head-truncated log by default (`--segment` for a rotation segment; tail-truncation needs the off-host copy), closing the integrity gap left by `chattr +a` + off-host shipping against the ADR 0002 residual-risk attacker. `jsonl` only; a CLI verb, not an MCP tool. Amended by ADR 0019 (several relay processes share one chain). |
 | [0008](0008-operating-guidance-prompt.md) | Operating-guidance MCP prompt, audited like a resource read | Accepted | 2026-06-08 | Adds one MCP prompt (`operating_guide`) as the canonical home for detailed "when to use which tool" guidance (one-shot vs PTY session, the spawn+`session_*` workflow, fleet/transfer entry points), beyond the concise `instructions` string and per-tool descriptions. A fetch is a model-context pull, so it is audited (tier 0, stable `tool="prompt:<name>"`) and bounded by the same `max_output` cap, bypassing `Relay.run` as resource reads do; `prompts/list` returns metadata only and does not audit. No audit-record-shape change, only a new `prompt:` `tool` namespace alongside `resource:` / `syscall_notify`. |
@@ -44,6 +62,8 @@ full procedure.
 | [0022](0022-classifier-modern-surface.md) | Control planes, HTTP APIs and code the classifier cannot see | Accepted | 2026-12-14 | Patterns version 18: delete-family verbs after cloud and platform CLIs, `kubectl delete` of namespaces/volumes/CRDs/nodes and HTTP `DELETE` are Tier 3; create/update verbs and HTTP writes are Tier 2. A command whose effect its text does not show (inline code, `eval`, computed command name, piped program, unread script) is raised to `RELAY_SHELL_POLICY_OPAQUE_TIER` (default 2); local scripts are read (bounded) and classified. `open` refuses nothing new. 2026-12-15 (`PATTERNS_VERSION` 19): IaC/SQL/git/rsync deletes, read-subcommand and name-option exemptions; HTTP rules stay unanchored (no tier lower than v18). |
 | [0023](0023-oauth-request-limits.md) | Optional request limits on OAuth endpoints | Accepted | 2026-12-24 | Separate rolling one-minute limits for registration, authorization, exchange and revocation. Off by default. A caller can exhaust one route for all clients of a server. |
 
+</div>
+
 ## When to write an ADR
 
 Any of the following needs an ADR before code lands:
@@ -60,19 +80,21 @@ recipes per case.
 
 ## How to write one
 
-1. Number sequentially. Next free number is **0024**.
+1. Number sequentially. Next free number is **0024**. Add the record to the index,
+   to its subject group above and to the same group in `mkdocs.yml`.
 2. Filename pattern: `NNNN-short-slug.md`.
 3. Required header:
 
-   ```
-   # ADR NNNN: <Title>
+    ```
+    # ADR NNNN: <Title>
 
-   - Status: Accepted
-   - Date: YYYY-MM-DD
-   ```
+    - Status: Accepted
+    - Date: YYYY-MM-DD
+    ```
 
-   The status may carry its history in parentheses (ADR 0006:
-   `Accepted (Proposed 2026-05-24)`).
+    The status may carry its history in parentheses (ADR 0006:
+    `Accepted (Proposed 2026-05-24)`).
+
 4. Sections: `Context`, `Decision`, `Consequences`, and the alternatives
    (`Rejected alternatives`, `Alternatives considered`, or `Rejected` in the early ADRs).
    A decision that moves authority, admission or the audit record carries an STPA

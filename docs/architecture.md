@@ -1,3 +1,7 @@
+---
+description: "The request lifecycle, tier classification, audit sink, module map, resource model and transports."
+---
+
 # Architecture
 
 `relay-shell` exposes shell and SSH operations as MCP tools. The Python
@@ -8,30 +12,168 @@ for full host administration. There is no internal sandbox. The relay
 classifies calls, applies the operator's policy, limits resource use, records
 audit events and manages sessions.
 
-```
-MCP client (Claude / Inspector / SDK)
-        |
-        |  stdio  |  streamable-HTTP (+ optional OAuth 2.1, behind a TLS/CIDR proxy)
-        v
-   MCPServer (mcp>=2.4.0,<3)
-        v
-   Relay.run()  ── redaction ───> audit args
-        |        ── policy.check ──> tier + admit/deny      (size gate, then deny list)
-        |        ── broker ──────> Tier-3 confirmation, bound to file content (opt-in)
-        |        ── lane ────────> wait for an execution slot (run-to-completion tools only)
-        |        ── work() ──────> the actual operation
-        |        ── outcome ─────> mark a failed/timed-out call (isError)
-        |        ── truncate ────> output budget (a failed call keeps its tail)
-        |        ── audit.record > output length and hash, never the body
-        v        ── notices ─────> [NOTICE ...] for risky admitted calls
-   +-----------------------------+-----------------------------+
-   | shelltools                  | sshpool (asyncssh)          |
-   |  run_command / run_script   |  run / open_process / sftp  |
-   | sessions.LocalPtyTransport  |  forwarding / connect cache |
-   +-----------------------------+-----------------------------+
-                 \                              /
-                  \---- SessionRegistry -------/   (unified local + SSH PTYs)
-```
+## Request lifecycle
+
+All tools use the same runner, `Relay.run`. A refusal ends the call at the
+step that made the decision.
+
+<div class="rs-flow" markdown>
+
+- **Client call.** An MCP client sends a tool call over `stdio`, or over streamable HTTP
+  behind a TLS and CIDR proxy, with optional OAuth 2.1. `MCPServer` (`mcp>=2.4.0,<3`) passes
+  it to `Relay.run`.
+
+- **1. [Identify](#1-identify).** Take the request and client ids. Prepare the redacted copy of
+  the arguments for the audit record.
+
+- **2. [Classify and admit](#2-classify-and-admit).** Check the input size, the deny list, then
+  the tier against the policy mode.
+
+    Can stop with `[DENIED ...]`.
+
+- **2a. [Confirm](#2a-confirm-opt-in)** (opt-in). A Tier 3 call needs a single-use token bound to
+  the call and its local files.
+
+    Can stop with `[CONFIRM REQUIRED ...]` or `[REFUSED tier 3 ...]`.
+
+- **2b. [Queue](#2b-queue).** Run-to-completion tools wait for an execution slot. Other tools do
+  not wait.
+
+    Can stop with `[REFUSED - not started: ...]` when the queue is full.
+
+- **2c. [Re-check](#2c-re-check-confirmed-calls)** (confirmed calls). Hash the bound files again.
+
+    Can stop with `[DENIED ...]` if a file changed.
+
+- **3. [Execute](#3-execute).** Local work runs in `shelltools` or a local PTY. Remote work runs
+  through `sshpool` (asyncssh): commands, terminals, SFTP and forwards. One `SessionRegistry`
+  holds the local and the SSH terminals.
+
+    Can fail with `[TIMEOUT ...]` or `[ERROR: ...]`.
+
+- **4. [Flag and bound](#4-flag-failures-and-bound-output).** Mark a failure (`isError`), then cut
+  the output to its budget. A failed call keeps its end.
+
+- **5. [Audit](#5-audit).** Write one record with the output's length and hash, never the body.
+
+- **6. [Notify and return](#6-notify-and-return).** Add a `[NOTICE ...]` line to a risky admitted
+  call.
+
+</div>
+
+### 1. Identify
+
+The runner takes a best-effort `request_id` from the MCP context.
+It takes `client_id` only from a verified OAuth access token and leaves it
+empty without OAuth. Request metadata cannot supply this identity. The
+runner prepares a bounded, redacted copy for the call's audit records.
+
+### 2. Classify and admit
+
+The runner rejects policy text over `RELAY_SHELL_MAX_INPUT` before scanning
+it for command patterns. `policy.check` applies the deny list first in every
+mode. `readonly` admits only Tier 0. `guarded` requires an allow match for
+Tier 2 or 3. `open` still classifies calls, with no tier-based refusal.
+The runner audits a policy refusal and returns `[DENIED ...]`.
+
+### 2a. Confirm (opt-in)
+
+With `RELAY_SHELL_CONFIRM_TIER3=true`, an admitted Tier 3 call needs a
+single-use confirmation. The operation key covers the original arguments
+and the contents of local files the relay can bind
+([ADR 0020](adr/0020-confirmation-content-binding.md)). Without a matching
+armed token, the runner returns a time-limited plan (`action=confirm_plan`).
+The caller uses `operation_confirm` and repeats the same call before expiry.
+The broker checks client identity and consumes the token before queueing
+([ADR 0009](adr/0009-tier3-confirmation-broker.md)).
+
+Signature approval also requires that the redacted operation fits the display
+limit. Otherwise the runner records `action=confirm_too_large` and issues no
+token ([ADR 0015](adr/0015-signed-operator-approval.md)). The same refusal
+applies when the command, input or target fields are too long to scan in full
+<span class="rs-unreleased">Not in v0.6.0</span>. Both controls are off by default.
+
+### 2b. Queue
+
+`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`,
+`ssh_keyscan`, `ssh_upload` and `ssh_download` share
+`RELAY_SHELL_MAX_CONCURRENT_CALLS` slots. Other tools bypass this queue.
+Up to `RELAY_SHELL_MAX_QUEUED_CALLS` callers can wait in arrival order.
+An excess call is refused (`queue_full`). A caller cancelled while waiting
+never starts (`cancelled_queued`). Either outcome leaves a consumed token
+spent. The slot is released at the end of step 3
+([ADR 0017](adr/0017-bounded-execution-lane.md)).
+
+### 2c. Re-check (confirmed calls)
+
+After any wait, the runner hashes bound files again. A change results in
+`[DENIED ...]` and `action=confirm_stale`. The caller needs a new plan.
+
+### 3. Execute
+
+`RELAY_SHELL_AUDIT_INTENT=true` adds a
+[write-ahead record](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+before work starts. When confirmation binds files, the runner rechecks them
+after the intent append too <span class="rs-unreleased">Not in v0.6.0</span>. A surviving
+`action=intent` alone cannot establish whether the operation ran. The runner
+converts ordinary work exceptions to bounded errors. If the connection drops
+after an SSH command may have been sent, the outcome is unknown. Reconcile
+remote state before retrying.
+
+When cancellation reaches a running command, the relay attempts local process
+group cleanup or requests remote termination, records `action=cancelled` and
+propagates cancellation to the SDK. Cancellation does not prove that a remote
+process stopped, and a background process can outlive its shell.
+
+A client can cancel a call over stdio. **Over HTTP it cannot:** neither a
+disconnect nor `notifications/cancelled` stops a running or queued call. The
+call finishes and is recorded as completed. Set a `timeout` that you can wait
+for ([cancelled calls](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)).
+
+### 4. Flag failures and bound output
+
+The runner checks for tool failures before truncation. For a successful
+call it keeps the beginning of the output. For a failure or a non-zero or
+unknown command exit it preserves both ends when possible. A truncation
+marker reports omitted bytes. A known exit code appears as `[exit N]`
+([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
+
+### 5. Audit
+
+The audit record includes the timestamp, tool, tier, denied flag, redacted
+bounded arguments, exit code, output byte count and SHA-256 digest. The
+output body stays out of the log. Optional fields include `request_id`,
+`client_id`, the `action` (for example `confirm_execute`), file binding
+`content` and `confirm_consumed` when a confirmed call loses its place
+before execution. `RELAY_SHELL_AUDIT_CHAIN=true` adds `seq`, `prev` and
+`chain` for [tamper evidence](adr/0007-audit-hash-chain.md).
+
+Tool audit writes are synchronous by default. With `RELAY_SHELL_AUDIT_OFFLOAD=true`
+<span class="rs-unreleased">Not in v0.6.0</span>, each caller waits its turn on the
+server loop. The current caller submits one redacted entry to the loop's executor and
+waits for completion before the next submission ([ADR 0019](adr/0019-shared-audit-chain.md)). The same
+handler and chain locks protect the append. Resources, prompts and syscall
+observations keep their synchronous writes on their existing threads.
+
+The runner updates the tool-call counter and duration histogram on completion
+and on early exits. Failed and timed-out calls count as `error`. A command
+returning a non-zero exit code counts as `ok`. Other outcomes include
+`denied`, `confirm_required`, `queue_full`, `cancelled` and `cancelled_queued`
+([ADR 0021](adr/0021-readiness-and-call-latency.md)).
+
+### 6. Notify and return
+
+With notices enabled, an admitted Tier 2 or 3 operation or an SSH call
+with host verification off can carry a `[NOTICE ...]` after auditing.
+Notices leave the output digest unchanged. `ssh_fanout` adds a `notices`
+field to a JSON object and uses trailing lines for errors or truncated
+output ([ADR 0013](adr/0013-open-by-default-with-unsafe-notices.md)).
+
+The server sets MCP `isError` on refusals, pending confirmations, failures
+and timeouts. A completed command can exit non-zero without a protocol
+error ([ADR 0016](adr/0016-protocol-error-flag.md)).
+
+## Tier classification
 
 Tier classification uses the shared pattern tables. Necessary-syntax gates skip
 delete/format rule families only when their required syntax is absent. The full
@@ -47,116 +189,12 @@ script or local program the command runs. For the local shell tools, `binding.re
 reads those scripts (bounded, text only) and the classifier scans what they hold with the
 command. The reading, and the scan of an input over 16 KiB, run in a worker thread.
 
-## Request lifecycle
+ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
+and Tier-2 scans. Inputs containing any non-ASCII character retain the original
+Unicode regexes; replacing a published table disables its optimized variant.
+Differential tests cover both paths.
 
-All tools use the same runner, `Relay.run`. A refusal ends the call at the
-step that made the decision.
-
-**1. Identify**
-
-The runner takes a best-effort `request_id` from the MCP context.
-It takes `client_id` only from a verified OAuth access token and leaves it
-empty without OAuth. Request metadata cannot supply this identity. The
-runner prepares a bounded, redacted copy for the call's audit records.
-
-**2. Classify and admit**
-
-The runner rejects policy text over `RELAY_SHELL_MAX_INPUT` before scanning
-it for command patterns. `policy.check` applies the deny list first in every
-mode. `readonly` admits only Tier 0. `guarded` requires an allow match for
-Tier 2 or 3. `open` still classifies calls, with no tier-based refusal.
-The runner audits a policy refusal and returns `[DENIED ...]`.
-
-**2a. Confirm (opt-in)**
-
-With `RELAY_SHELL_CONFIRM_TIER3=true`, an admitted Tier 3 call needs a
-single-use confirmation. The operation key covers the original arguments
-and the contents of local files the relay can bind
-([ADR 0020](adr/0020-confirmation-content-binding.md)). Without a matching
-armed token, the runner returns a time-limited plan (`action=confirm_plan`).
-The caller uses `operation_confirm` and repeats the same call before expiry.
-The broker checks client identity and consumes the token before queueing
-([ADR 0009](adr/0009-tier3-confirmation-broker.md)).
-
-Signature approval also requires a complete scan of the command, input and
-target fields. If the scan is incomplete or the redacted operation exceeds
-the display limit, the runner records `action=confirm_too_large` and issues
-no token ([ADR 0015](adr/0015-signed-operator-approval.md)). Both controls
-are off by default.
-
-**2b. Queue**
-
-`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`,
-`ssh_keyscan`, `ssh_upload` and `ssh_download` share
-`RELAY_SHELL_MAX_CONCURRENT_CALLS` slots. Other tools bypass this queue.
-Up to `RELAY_SHELL_MAX_QUEUED_CALLS` callers can wait in arrival order.
-An excess call is refused (`queue_full`). A caller cancelled while waiting
-never starts (`cancelled_queued`). Either outcome leaves a consumed token
-spent. The slot is released at the end of step 3
-([ADR 0017](adr/0017-bounded-execution-lane.md)).
-
-**2c. Re-check (confirmed calls)**
-
-After any wait, the runner hashes bound files again. A change results in
-`[DENIED ...]` and `action=confirm_stale`. The caller needs a new plan.
-
-**3. Execute**
-
-`RELAY_SHELL_AUDIT_INTENT=true` adds a
-[write-ahead record](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
-before work starts. When confirmation binds files, the runner rechecks them
-after the intent append too. A surviving `action=intent` alone cannot establish
-whether the operation ran. The runner converts ordinary work exceptions
-to bounded errors. If the connection drops after an SSH command may have
-been sent, the outcome is unknown. Reconcile remote state before retrying.
-
-When cancellation reaches a running command, the relay attempts local process
-group cleanup or requests remote termination, records `action=cancelled` and
-propagates cancellation to the SDK. Neither cancellation nor a client
-disconnect proves a remote process stopped.
-
-**4. Flag failures and bound output**
-
-The runner checks for tool failures before truncation. For a successful
-call it keeps the beginning of the output. For a failure or a non-zero or
-unknown command exit it preserves both ends when possible. A truncation
-marker reports omitted bytes. A known exit code appears as `[exit N]`
-([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
-
-**5. Audit**
-
-The audit record includes the timestamp, tool, tier, denied flag, redacted
-bounded arguments, exit code, output byte count and SHA-256 digest. The
-output body stays out of the log. Optional fields include `request_id`,
-`client_id`, the `action` (for example `confirm_execute`), file binding
-`content` and `confirm_consumed` when a confirmed call loses its place
-before execution. `RELAY_SHELL_AUDIT_CHAIN=true` adds `seq`, `prev` and
-`chain` for [tamper evidence](adr/0007-audit-hash-chain.md).
-
-Tool audit writes are synchronous by default. With `RELAY_SHELL_AUDIT_OFFLOAD=true`,
-each caller waits its turn on the server loop. The current caller submits
-one redacted entry to the loop's executor and waits for completion before
-the next submission ([ADR 0019](adr/0019-shared-audit-chain.md)). The same
-handler and chain locks protect the append. Resources, prompts and syscall
-observations keep their synchronous writes on their existing threads.
-
-The runner updates the tool-call counter and duration histogram on completion
-and on early exits. Failed and timed-out calls count as `error`. A command
-returning a non-zero exit code counts as `ok`. Other outcomes include
-`denied`, `confirm_required`, `queue_full`, `cancelled` and `cancelled_queued`
-([ADR 0021](adr/0021-readiness-and-call-latency.md)).
-
-**6. Notify and return**
-
-With notices enabled, an admitted Tier 2 or 3 operation or an SSH call
-with host verification off can carry a `[NOTICE ...]` after auditing.
-Notices leave the output digest unchanged. `ssh_fanout` adds a `notices`
-field to a JSON object and uses trailing lines for errors or truncated
-output ([ADR 0013](adr/0013-open-by-default-with-unsafe-notices.md)).
-
-The server sets MCP `isError` on refusals, pending confirmations, failures
-and timeouts. A completed command can exit non-zero without a protocol
-error ([ADR 0016](adr/0016-protocol-error-flag.md)).
+## Audit sink
 
 The audit file handler validates its opened descriptor at initialization and every
 rotation reopen. It uses nonblocking open to avoid FIFO stalls, rejects nonregular
@@ -171,6 +209,13 @@ with the MCP `isError` flag set; a cancelled call is audited and then re-raised.
 describes the normal handler path, not guaranteed durable evidence after process loss or a
 degraded sink.
 The optional intent record can expose an execution with no completion record.
+
+Audit-tail reads (plain and gzip) and chain-verification opens use the same
+regular-descriptor validation. This also prevents a regular-to-FIFO replacement
+from blocking between a path check and the actual read. Invalid paths and an
+unavailable home directory degrade initialization through the existing fallback.
+
+### Syscall auditing
 
 When `RELAY_SHELL_SECCOMP_NOTIFY=true` (and the host supports it),
 `Relay.run` also activates a per-call seccomp-notify monitor during step 3: a
@@ -201,7 +246,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter, gauge and histogram registry rendered at `GET /metrics` (HTTP only); call duration and execution-slot wait histograms ([ADR 0021](adr/0021-readiness-and-call-latency.md)). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
-| `seccomp` | Optional syscall auditing for local commands and PTY sessions on native `x86_64` or `aarch64` Linux with `CAP_SYS_ADMIN`. The kernel waits for the supervisor to answer CONTINUE. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
+| `seccomp` | Optional syscall auditing for local commands and PTY sessions on native `x86_64` Linux with `CAP_SYS_ADMIN`, and on `aarch64` (<span class="rs-unreleased">Not in v0.6.0</span>). The kernel waits for the supervisor to answer CONTINUE. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
 | `errors` | Error types, including `OutcomeUnknownError` for an SSH command whose result was lost ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)), and the uniform `[ERROR: ...]` formatter. |
 | `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
 | `sessions` | Local PTY transport + transport-agnostic session registry. |
@@ -210,7 +255,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `sshpool` | asyncssh connection cache, exec, SFTP, forwarding, PTY adapter. |
 | `auth` | Package for the optional OAuth 2.1 surface (HTTP only); re-exports the provider and its builders. |
 | `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). |
-| `auth/resource` | The HTTP server applies [optional per-route limits](adr/0023-oauth-request-limits.md) before reading bodies. It checks the token `resource` parameter against the exact RFC 8707 binding. |
+| `auth/resource` | Checks the token `resource` parameter against the exact RFC 8707 binding. Applies the [optional per-route request limits](adr/0023-oauth-request-limits.md) before reading bodies (<span class="rs-unreleased">Not in v0.6.0</span>). |
 | `auth/admin` | Operator commands over the OAuth state: list, approve, reject clients (`--auth-*`). |
 | `verifier` | Drift-detection comparator powering `relay-shell --verify-deploy`. |
 | `server` | `MCPServer` assembly with the package version, audited runner, `call_tool` override for `isError`, health and metrics routes, tools, resources and prompts. |
@@ -270,7 +315,9 @@ produced.
   their output is drained (there is no maximum lifetime), and sweeps opportunistically on
   create/list so there is no fragile always-on reaper task. Closing a local PTY sends
   SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of its process group
-  ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)).
+  ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)). Closing an SSH session only asks the
+  remote side to send TERM. A program that ignores it, such as an interactive shell, can keep
+  running until the SSH connection closes. End the remote program yourself first.
 - On insertion, the SSH pool evicts the least recently used unpinned connections to meet
   `RELAY_SHELL_MAX_CONNS` (default 256). Sessions, forwards and in-flight calls can pin
   enough connections to exceed this target. Releasing a pin makes the entry eligible for
@@ -307,19 +354,9 @@ See `SECURITY.md` and the ADRs ([index](adr/README.md)). In short: the
 executor is deliberately unsandboxed (that is the capability); safety is
 compensating controls plus deployment discipline.
 
-For the operator-facing audit of the guarantees described above (deny
-list precedence, audit-record shape, hash-not-body invariant, output
-bounds), see [`runbook.md`](runbook.md) §2. The reproducible validation
+For the procedure that audits these guarantees (deny list precedence,
+audit-record shape, hash-not-body invariant, output bounds), see
+[`runbook.md`](runbook.md) §2. The reproducible validation
 pass against the upstream `mcp` / `asyncssh` / OAuth surfaces lives in
 [ADR 0005](adr/0005-codebase-validation.md), which records the
 methodology and the most recent pass outcome.
-
-ASCII-only inputs also use equivalent ASCII regex variants for common Tier-3
-and Tier-2 scans. Inputs containing any non-ASCII character retain the original
-Unicode regexes; replacing a published table disables its optimized variant.
-Differential tests cover both paths.
-
-Audit-tail reads (plain and gzip) and chain-verification opens use the same
-regular-descriptor validation. This also prevents a regular-to-FIFO replacement
-from blocking between a path check and the actual read. Invalid paths and an
-unavailable home directory degrade initialization through the existing fallback.

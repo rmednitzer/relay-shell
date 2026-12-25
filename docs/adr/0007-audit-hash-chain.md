@@ -57,17 +57,17 @@ Add an **opt-in, additive** per-record hash chain to the audit log.
   new fields, no new code on the write path, no lock taken.
 - **Additive record shape.** When on, each record gains three trailing
   fields and nothing else changes:
-  - `seq`: a monotonic integer, 0 at genesis.
-  - `prev`: the previous record's `chain` (the 64-zero genesis anchor for
-    `seq` 0).
-  - `chain`: `SHA-256(prev || canonical(record-without-chain))`, where the
-    canonical form is the record serialized with **sorted keys** and compact
-    separators so the value is independent of dict insertion order and of
-    the on-disk formatter. The existing fields (`ts`, `tool`, `tier`,
-    `denied`, `args`, `output_sha256`, `output_len`, `exit_code`,
-    `request_id`, `client_id`) keep their meaning and position. Off-host
-    parsers built against the current shape keep working; they simply see
-    three extra keys.
+    - `seq`: a monotonic integer, 0 at genesis.
+    - `prev`: the previous record's `chain` (the 64-zero genesis anchor for
+      `seq` 0).
+    - `chain`: `SHA-256(prev || canonical(record-without-chain))`, where the
+      canonical form is the record serialized with **sorted keys** and compact
+      separators so the value is independent of dict insertion order and of
+      the on-disk formatter. The existing fields (`ts`, `tool`, `tier`,
+      `denied`, `args`, `output_sha256`, `output_len`, `exit_code`,
+      `request_id`, `client_id`) keep their meaning and position. Off-host
+      parsers built against the current shape keep working; they simply see
+      three extra keys.
 - **`jsonl` only.** The chain is resumed across restarts and rotation by
   re-parsing the last on-disk record, which is only well-defined for the
   canonical `jsonl` format. `RELAY_SHELL_AUDIT_CHAIN=true` with

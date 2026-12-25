@@ -113,11 +113,11 @@ loop.
   HTTP `DELETE` now reads Tier 3, and running a local program reads Tier 2 unless its
   contents show otherwise.
 - `guarded` refuses more:
-  - control-plane and API changes;
-  - inline code, `eval`, and any script it cannot read.
-  An operator who relied on `guarded` admitting `./deploy.sh` adds an allow pattern
-  (`^shell_exec \./deploy\.sh\b`), or restores the old behaviour with
-  `RELAY_SHELL_POLICY_OPAQUE_TIER=1`.
+    - control-plane and API changes;
+    - inline code, `eval`, and any script it cannot read.
+    An operator who relied on `guarded` admitting `./deploy.sh` adds an allow pattern
+    (`^shell_exec \./deploy\.sh\b`), or restores the old behaviour with
+    `RELAY_SHELL_POLICY_OPAQUE_TIER=1`.
 - `RELAY_SHELL_POLICY_OPAQUE_TIER=3` puts hidden code behind the opt-in Tier-3 confirmation
   (ADR 0009), whose content binding (ADR 0020) then pins the scripts the approver saw.
 - Audit and metrics record the higher tiers. Dashboards that count Tier 2+ calls will see a
@@ -139,70 +139,70 @@ the result notice, the audit record and the `[DENIED ...]` text.
   L-2: an operator who trusts a tier the classifier had no basis for. L-3: the relay stops
   doing ordinary work (every command refused or slowed).
 - **Hazards.**
-  - H-1: a destructive control-plane or API call is classified Tier 1 (→ L-1).
-  - H-2: code whose effect is hidden from the text is reported as having "no state-changing
-    pattern" (→ L-1, L-2).
-  - H-3: the new rules or the floor refuse in `open`, or flag ordinary reads (→ L-3).
-  - H-4: reading scripts blocks the event loop or reads unbounded input (→ L-3).
+    - H-1: a destructive control-plane or API call is classified Tier 1 (→ L-1).
+    - H-2: code whose effect is hidden from the text is reported as having "no state-changing
+      pattern" (→ L-1, L-2).
+    - H-3: the new rules or the floor refuse in `open`, or flag ordinary reads (→ L-3).
+    - H-4: reading scripts blocks the event loop or reads unbounded input (→ L-3).
 - **Unsafe control actions.**
-  - UCA-1 (not provided): no Tier 3 for `aws ... delete-*`, `kubectl delete namespace`,
-    `curl -X DELETE` (H-1).
-  - UCA-2 (provided unsafely): Tier 1 for inline code, `eval`, a computed command name, a
-    piped program or an unread script (H-2).
-  - UCA-3 (provided unsafely): a read verb or a near-miss (`man aws`, `echo $x`,
-    `| python3 -m json.tool`) raised (H-3).
-  - UCA-4 (provided unsafely): a script read without bounds or on the event loop, or a
-    FIFO opened blocking (H-4).
-  - UCA-6 (provided unsafely): code in another language read as shell and treated as seen,
-    so neither its patterns nor the floor apply (H-2).
-  - UCA-5 (provided too late): the classification of a large input stalls other calls (H-4).
+    - UCA-1 (not provided): no Tier 3 for `aws ... delete-*`, `kubectl delete namespace`,
+      `curl -X DELETE` (H-1).
+    - UCA-2 (provided unsafely): Tier 1 for inline code, `eval`, a computed command name, a
+      piped program or an unread script (H-2).
+    - UCA-3 (provided unsafely): a read verb or a near-miss (`man aws`, `echo $x`,
+      `| python3 -m json.tool`) raised (H-3).
+    - UCA-4 (provided unsafely): a script read without bounds or on the event loop, or a
+      FIFO opened blocking (H-4).
+    - UCA-6 (provided unsafely): code in another language read as shell and treated as seen,
+      so neither its patterns nor the floor apply (H-2).
+    - UCA-5 (provided too late): the classification of a large input stalls other calls (H-4).
 - **Constraints.**
-  - SC-1 (UCA-1): delete-family verbs after the listed CLIs, and the kubectl and HTTP rules,
-    are Tier 3. Verified by
-    `tests/test_classifier_v18.py::test_destructive_control_plane_commands_are_tier3`.
-  - SC-2 (UCA-1): create/update verbs and HTTP writes are Tier 2. Verified by
-    `test_changing_control_plane_commands_are_tier2`.
-  - SC-3 (UCA-2): each hidden-code form is named. Verified by `test_hidden_code_is_named`,
-    `test_floor_raises_and_names_the_reason`, `test_remote_scripts_stay_opaque`,
-    `test_tool_supplied_reason_applies`, `test_long_command_is_opaque` and
-    `test_unreadable_scripts_stay_opaque`.
-  - SC-4 (UCA-2): the floor never lowers a pattern tier. Verified by
-    `test_floor_never_lowers_a_pattern_tier`.
-  - SC-5 (UCA-3): read verbs and near-misses stay Tier 1. Verified by
-    `test_reading_commands_stay_tier1` (including `gh release view` and `gh run list`),
-    `test_visible_commands_have_no_opaque_reason`,
-    `test_installed_programs_are_not_code_references` and
-    `test_link_to_an_installed_program_is_resolved`.
-  - SC-6 (H-3): `open` refuses nothing new. Verified by `test_open_server_notices_the_floor`
-    and the existing open-mode tests in `tests/test_notices.py`.
-  - SC-7 (UCA-4): reads are bounded per file and in total, text only, local tools only,
-    and non-blocking. Verified by `test_unreadable_scripts_stay_opaque`,
-    `test_scripts_are_read_only_for_local_tools`, `test_reads_never_pass_the_remaining_budget`,
-    `test_a_fifo_script_never_blocks_the_reader` and
-    `test_references_past_the_read_bound_stay_opaque`.
-  - SC-9 (UCA-6): only shell text is read. Verified by
-    `test_scripts_of_other_languages_stay_opaque`,
-    `test_a_program_runs_in_the_language_its_shebang_names` and
-    `test_script_interpreter_is_normalized_like_the_executor`.
-  - SC-8 (UCA-4, UCA-5): script tools and inputs over 16 KiB are classified in a worker
-    thread; the new patterns are linear. Verified by `test_new_patterns_stay_linear`.
+    - SC-1 (UCA-1): delete-family verbs after the listed CLIs, and the kubectl and HTTP rules,
+      are Tier 3. Verified by
+      `tests/test_classifier_v18.py::test_destructive_control_plane_commands_are_tier3`.
+    - SC-2 (UCA-1): create/update verbs and HTTP writes are Tier 2. Verified by
+      `test_changing_control_plane_commands_are_tier2`.
+    - SC-3 (UCA-2): each hidden-code form is named. Verified by `test_hidden_code_is_named`,
+      `test_floor_raises_and_names_the_reason`, `test_remote_scripts_stay_opaque`,
+      `test_tool_supplied_reason_applies`, `test_long_command_is_opaque` and
+      `test_unreadable_scripts_stay_opaque`.
+    - SC-4 (UCA-2): the floor never lowers a pattern tier. Verified by
+      `test_floor_never_lowers_a_pattern_tier`.
+    - SC-5 (UCA-3): read verbs and near-misses stay Tier 1. Verified by
+      `test_reading_commands_stay_tier1` (including `gh release view` and `gh run list`),
+      `test_visible_commands_have_no_opaque_reason`,
+      `test_installed_programs_are_not_code_references` and
+      `test_link_to_an_installed_program_is_resolved`.
+    - SC-6 (H-3): `open` refuses nothing new. Verified by `test_open_server_notices_the_floor`
+      and the existing open-mode tests in `tests/test_notices.py`.
+    - SC-7 (UCA-4): reads are bounded per file and in total, text only, local tools only,
+      and non-blocking. Verified by `test_unreadable_scripts_stay_opaque`,
+      `test_scripts_are_read_only_for_local_tools`, `test_reads_never_pass_the_remaining_budget`,
+      `test_a_fifo_script_never_blocks_the_reader` and
+      `test_references_past_the_read_bound_stay_opaque`.
+    - SC-9 (UCA-6): only shell text is read. Verified by
+      `test_scripts_of_other_languages_stay_opaque`,
+      `test_a_program_runs_in_the_language_its_shebang_names` and
+      `test_script_interpreter_is_normalized_like_the_executor`.
+    - SC-8 (UCA-4, UCA-5): script tools and inputs over 16 KiB are classified in a worker
+      thread; the new patterns are linear. Verified by `test_new_patterns_stay_linear`.
 - **Causal scenarios.**
-  - CS-1: a client cleaning up a test environment runs `gcloud projects delete` against the
-    wrong project. Under `guarded` it was admitted as Tier 1; it is now refused unless
-    allowed. With confirmation on, it needs an approval (UCA-1, SC-1).
-  - CS-2: a prompt-injected tool result leads the client to run `echo <base64> | base64 -d |
-    sh`. The basis now says the relay cannot see what runs, instead of reporting no pattern
-    (UCA-2, SC-3).
-  - CS-3: a client writes `cleanup.sh` containing `rm -rf` and runs `bash cleanup.sh`. It is
-    now Tier 3 from the script's content (UCA-2, SC-3).
+    - CS-1: a client cleaning up a test environment runs `gcloud projects delete` against the
+      wrong project. Under `guarded` it was admitted as Tier 1; it is now refused unless
+      allowed. With confirmation on, it needs an approval (UCA-1, SC-1).
+    - CS-2: a prompt-injected tool result leads the client to run `echo <base64> | base64 -d |
+      sh`. The basis now says the relay cannot see what runs, instead of reporting no pattern
+      (UCA-2, SC-3).
+    - CS-3: a client writes `cleanup.sh` containing `rm -rf` and runs `bash cleanup.sh`. It is
+      now Tier 3 from the script's content (UCA-2, SC-3).
 - **Residuals.**
-  - Text heuristics still miss a determined evasion: an SDK call from a compiled program, a
-    script the relay cannot read, or a command assembled across several calls.
-  - A local script can change after it is read (closed for Tier 3 by ADR 0020).
-  - Scripts on remote hosts are never read.
-  - A program under a system directory is trusted by location.
-  - Inputs past the 64 KiB reference limit are not parsed for scripts; they get the floor
-    instead.
+    - Text heuristics still miss a determined evasion: an SDK call from a compiled program, a
+      script the relay cannot read, or a command assembled across several calls.
+    - A local script can change after it is read (closed for Tier 3 by ADR 0020).
+    - Scripts on remote hosts are never read.
+    - A program under a system directory is trusted by location.
+    - Inputs past the 64 KiB reference limit are not parsed for scripts; they get the floor
+      instead.
 
 ## Alternatives considered
 

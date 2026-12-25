@@ -3,6 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-14
 - Note (2026-12-24): Recheck after write-ahead logging as well as the execution queue.
+- Note (2026-12-24): the scan can also miss a file because of how the command is written.
+  Tracked as A24-C1 in `BACKLOG.md`. Check that the plan lists every file you expect.
 
 ## Context
 
@@ -42,21 +44,22 @@ before launch.
    segment by segment after environment assignments and wrappers (`sudo`, `doas`, `env`,
    `nice`, `ionice`, `timeout`, `stdbuf`, `nohup`, `exec`, `command`, `time`, `setsid`,
    `chrt`), for:
-   - the script of a shell or script interpreter (`bash x.sh`, `python3 y.py`, `sh < z.sh`,
-     `pwsh -File a.ps1`), but not inline code (`-c`, `-e`) or a module (`-m`);
-   - the file of `source` / `.`;
-   - a program run by path (`./deploy`, `/opt/tool/run`);
-   - the input file of `dd` (`if=`).
+    - the script of a shell or script interpreter (`bash x.sh`, `python3 y.py`, `sh < z.sh`,
+      `pwsh -File a.ps1`), but not inline code (`-c`, `-e`) or a module (`-m`);
+    - the file of `source` / `.`;
+    - a program run by path (`./deploy`, `/opt/tool/run`);
+    - the input file of `dd` (`if=`).
 
-   Each reference is resolved against the call's `cwd` (or the relay's working directory),
-   symlinks followed to the real path, and hashed with SHA-256 if it is a regular file within
-   the bounds (256 MiB per file, 512 MiB and 32 references per call). The file is opened
-   non-blocking and its type checked on the descriptor, so a FIFO swapped in after the check
-   cannot stall the read, and exactly the admitted size is read: a file that grows or shrinks
-   meanwhile is reported as changed, never read to its end. Anything else is listed as
-   **unbound** with the reason: not found, not a regular file, a path that cannot be resolved
-   (a symlink loop), contains an expansion (`$VAR`, a glob, a brace), over a bound, changed
-   while hashing, or, for `ssh_exec` / `ssh_spawn` / `ssh_fanout`, on the remote host.
+    Each reference is resolved against the call's `cwd` (or the relay's working directory),
+    symlinks followed to the real path, and hashed with SHA-256 if it is a regular file within
+    the bounds (256 MiB per file, 512 MiB and 32 references per call). The file is opened
+    non-blocking and its type checked on the descriptor, so a FIFO swapped in after the check
+    cannot stall the read, and exactly the admitted size is read: a file that grows or shrinks
+    meanwhile is reported as changed, never read to its end. Anything else is listed as
+    **unbound** with the reason: not found, not a regular file, a path that cannot be resolved
+    (a symlink loop), contains an expansion (`$VAR`, a glob, a brace), over a bound, changed
+    while hashing, or, for `ssh_exec` / `ssh_spawn` / `ssh_fanout`, on the remote host.
+
 2. **The token binds it.** When the binding is not empty its canonical form is appended to
    `op_key`, so the operation hash covers the bound files' content. A file that changed
    between plan and re-issue (or was created, removed or re-pointed) gives a different hash:
@@ -106,40 +109,40 @@ Feedback: the plan text, the challenge, the audit records.
   the approval (→ L-1). H-3: the record of an approved call does not identify the files it
   ran (→ L-2).
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): the runner consumes an armed token although a referenced file
-    changed after the plan (H-1).
-  - UCA-2 (too late): a confirmed call runs after waiting in the execution lane, during which
-    a bound file changed (H-1).
-  - UCA-3 (provided unsafely): the operator signs a challenge that does not show which files
-    are, and which are not, covered (H-2).
-  - UCA-4 (provided unsafely): the binding breaks a call or the event loop (a parse error, a
-    huge file read synchronously, a FIFO that blocks the read, a path that cannot be
-    resolved, a file that keeps growing while it is read).
-  - UCA-5 (provided unsafely): the binding writes a secret-shaped file name to the audit
-    trail or the signed challenge, where the same name is redacted from `args` (→ L-2).
-  - UCA-6 (not provided): a `shell_script` interpreter written `BASH` or ` bash ` runs as
-    bash but is not bound, so an armed token runs changed content (H-1).
+    - UCA-1 (provided unsafely): the runner consumes an armed token although a referenced file
+      changed after the plan (H-1).
+    - UCA-2 (too late): a confirmed call runs after waiting in the execution lane, during which
+      a bound file changed (H-1).
+    - UCA-3 (provided unsafely): the operator signs a challenge that does not show which files
+      are, and which are not, covered (H-2).
+    - UCA-4 (provided unsafely): the binding breaks a call or the event loop (a parse error, a
+      huge file read synchronously, a FIFO that blocks the read, a path that cannot be
+      resolved, a file that keeps growing while it is read).
+    - UCA-5 (provided unsafely): the binding writes a secret-shaped file name to the audit
+      trail or the signed challenge, where the same name is redacted from `args` (→ L-2).
+    - UCA-6 (not provided): a `shell_script` interpreter written `BASH` or ` bash ` runs as
+      bash but is not bound, so an armed token runs changed content (H-1).
 - **Constraints.**
-  - SC-1 (UCA-1): bound content is part of the operation hash. Verified by
-    `tests/test_confirm_content_binding.py::test_a_file_changed_after_arming_needs_a_new_confirmation`.
-  - SC-2 (UCA-2): a confirmed call is re-bound after acquiring its slot and refused on change.
-    Verified by `test_a_file_changed_while_queued_is_refused`.
-  - SC-3 (UCA-3): the plan and the challenge list bound and unbound references. Verified by
-    `test_plan_lists_and_audits_the_bound_file`, `test_unbound_references_are_shown_to_the_approver`
-    and `test_challenge_line_is_unchanged_without_files`.
-  - SC-4 (H-3): the plan, execute and stale records carry the binding. Verified by
-    `test_plan_lists_and_audits_the_bound_file` and `test_a_file_changed_while_queued_is_refused`.
-  - SC-5 (UCA-4): parsing failures are reported, never raised; files are hashed in a worker
-    thread within size and count bounds; nothing runs with the broker off. Verified by
-    `test_unparsable_line_is_reported_not_raised`, `test_size_and_count_bounds`,
-    `test_a_fifo_is_never_opened_blocking`, `test_a_symlink_loop_is_unbound_not_raised`,
-    `test_a_growing_file_is_not_read_past_its_admitted_size` and
-    `test_broker_off_records_carry_no_content`. References are de-duplicated in constant time
-    (`test_references_are_deduplicated_in_order`), so the scan stays linear in the command.
-  - SC-6 (UCA-5): `audit_view` redacts names and reasons. Verified by
-    `test_audit_view_redacts_secret_shaped_names`.
-  - SC-7 (UCA-6): the interpreter is normalized as the executor normalizes it. Verified by
-    `test_script_interpreter_is_normalized_like_the_executor`.
+    - SC-1 (UCA-1): bound content is part of the operation hash. Verified by
+      `tests/test_confirm_content_binding.py::test_a_file_changed_after_arming_needs_a_new_confirmation`.
+    - SC-2 (UCA-2): a confirmed call is re-bound after acquiring its slot and refused on change.
+      Verified by `test_a_file_changed_while_queued_is_refused`.
+    - SC-3 (UCA-3): the plan and the challenge list bound and unbound references. Verified by
+      `test_plan_lists_and_audits_the_bound_file`, `test_unbound_references_are_shown_to_the_approver`
+      and `test_challenge_line_is_unchanged_without_files`.
+    - SC-4 (H-3): the plan, execute and stale records carry the binding. Verified by
+      `test_plan_lists_and_audits_the_bound_file` and `test_a_file_changed_while_queued_is_refused`.
+    - SC-5 (UCA-4): parsing failures are reported, never raised; files are hashed in a worker
+      thread within size and count bounds; nothing runs with the broker off. Verified by
+      `test_unparsable_line_is_reported_not_raised`, `test_size_and_count_bounds`,
+      `test_a_fifo_is_never_opened_blocking`, `test_a_symlink_loop_is_unbound_not_raised`,
+      `test_a_growing_file_is_not_read_past_its_admitted_size` and
+      `test_broker_off_records_carry_no_content`. References are de-duplicated in constant time
+      (`test_references_are_deduplicated_in_order`), so the scan stays linear in the command.
+    - SC-6 (UCA-5): `audit_view` redacts names and reasons. Verified by
+      `test_audit_view_redacts_secret_shaped_names`.
+    - SC-7 (UCA-6): the interpreter is normalized as the executor normalizes it. Verified by
+      `test_script_interpreter_is_normalized_like_the_executor`.
 - **Causal scenarios.** CS-1: a model plans `bash ./fix.sh && rm -rf /srv/old`, the operator
   reviews `fix.sh` and signs; the model then edits `fix.sh` and re-issues (UCA-1, prevented by
   SC-1). CS-2: the confirmed call waits behind 32 long calls; meanwhile a deploy job replaces

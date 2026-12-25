@@ -34,13 +34,14 @@ arguments or bodies.
    process serves HTTP: a liveness answer with no dependency in it.
 2. **`GET /readyz`** (HTTP transport only) returns `{"ready": bool, "checks": {...}}`, with
    status 200 when every check passes and 503 otherwise. The checks are booleans only:
-   - `audit`: the audit sink is open and not degraded;
-   - `auth_state` (only with OAuth on): the token-store directory is a real directory, not
-     group- or world-accessible, that the relay can read, write and search. This is the
-     condition the store itself fails closed on, checked on the path the store opens (`~`
-     expanded as the store expands it).
+    - `audit`: the audit sink is open and not degraded;
+    - `auth_state` (only with OAuth on): the token-store directory is a real directory, not
+      group- or world-accessible, that the relay can read, write and search. This is the
+      condition the store itself fails closed on, checked on the path the store opens (`~`
+      expanded as the store expands it).
 
-   Checks are computed on each request; they are a few attribute reads and one `lstat`.
+    Checks are computed on each request; they are a few attribute reads and one `lstat`.
+
 3. Both routes are mounted like `/metrics`: outside OAuth, behind the edge's client-CIDR gate
    (they are not among the edge's public OAuth paths). Their bodies carry no paths, versions,
    reasons or counts; `/metrics` already exposes the degraded state.
@@ -52,15 +53,16 @@ arguments or bodies.
    (`RELAY_MONITOR_READY_URL`, default `http://127.0.0.1:8080/readyz`) and exports
    `relay_app_ready` (1 or 0).
 7. **Histograms on `/metrics`:**
-   - `relay_shell_tool_call_duration_seconds{tool,outcome}`: from admission to result, for
-     every call through the runner, including the wait for an execution slot. Buckets
-     5 ms to 1 h.
-   - `relay_shell_execution_wait_seconds` (no labels): the wait of each run-to-completion
-     call for an execution slot, 0 when one was free. Buckets 10 ms to 5 min.
+    - `relay_shell_tool_call_duration_seconds{tool,outcome}`: from admission to result, for
+      every call through the runner, including the wait for an execution slot. Buckets
+      5 ms to 1 h.
+    - `relay_shell_execution_wait_seconds` (no labels): the wait of each run-to-completion
+      call for an execution slot, 0 when one was free. Buckets 10 ms to 5 min.
 
-   Labels are bounded (tool names and the fixed outcome set); `tier` and `mode` stay on the
-   counter only, so the duration histogram adds 15 series (13 buckets including `+Inf`,
-   `_sum` and `_count`) per tool and outcome seen.
+    Labels are bounded (tool names and the fixed outcome set); `tier` and `mode` stay on the
+    counter only, so the duration histogram adds 15 series (13 buckets including `+Inf`,
+    `_sum` and `_count`) per tool and outcome seen.
+
 8. **A timed-out call counts as `outcome="error"`**, matching the `isError` flag (ADR 0016).
    Before, only a call whose work raised counted as an error and a timeout counted as `ok`.
    A non-zero exit is still the command's result and counts as `ok`.
@@ -89,26 +91,26 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
   H-3: wait and duration are unobservable (→ L-3). H-4: the new endpoints disclose
   deployment detail to whoever can reach them.
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): readiness says ready while audit is degraded (H-1).
-  - UCA-2 (provided unsafely): readiness says ready while the OAuth store directory is
-    unusable (H-2).
-  - UCA-3 (provided unsafely): readiness turns into refusal of calls (violates ADR 0013).
-  - UCA-4 (provided unsafely): an endpoint body includes a path or detail (H-4).
-  - UCA-5 (provided unsafely): latency labels grow with user input.
+    - UCA-1 (provided unsafely): readiness says ready while audit is degraded (H-1).
+    - UCA-2 (provided unsafely): readiness says ready while the OAuth store directory is
+      unusable (H-2).
+    - UCA-3 (provided unsafely): readiness turns into refusal of calls (violates ADR 0013).
+    - UCA-4 (provided unsafely): an endpoint body includes a path or detail (H-4).
+    - UCA-5 (provided unsafely): latency labels grow with user input.
 - **Constraints.**
-  - SC-1 (UCA-1): `audit` is false when the sink is degraded; status 503. Verified by
-    `tests/test_readiness_latency.py::test_degraded_audit_is_not_ready`.
-  - SC-2 (UCA-2): `auth_state` follows the directory's existence, mode and access, at the
-    path the store opens. Verified by `test_auth_state_check_follows_the_store_directory` and
-    `test_auth_state_check_expands_the_home_directory`.
-  - SC-3 (UCA-3): calls run while not ready. Verified by `test_degraded_audit_is_not_ready`.
-  - SC-4 (UCA-4): bodies carry booleans only. Verified by
-    `test_readiness_body_carries_no_paths`.
-  - SC-5 (UCA-5): histogram labels are the tool name and the fixed outcome set. Verified by
-    `test_histogram_buckets_are_cumulative`, `test_wait_histogram_has_no_labels` and
-    `test_runner_observes_duration_and_wait`.
-  - SC-6 (H-3): the runner observes every call's duration and every lane wait. Verified by
-    `test_runner_observes_duration_and_wait` and `test_timeout_counts_as_error`.
+    - SC-1 (UCA-1): `audit` is false when the sink is degraded; status 503. Verified by
+      `tests/test_readiness_latency.py::test_degraded_audit_is_not_ready`.
+    - SC-2 (UCA-2): `auth_state` follows the directory's existence, mode and access, at the
+      path the store opens. Verified by `test_auth_state_check_follows_the_store_directory` and
+      `test_auth_state_check_expands_the_home_directory`.
+    - SC-3 (UCA-3): calls run while not ready. Verified by `test_degraded_audit_is_not_ready`.
+    - SC-4 (UCA-4): bodies carry booleans only. Verified by
+      `test_readiness_body_carries_no_paths`.
+    - SC-5 (UCA-5): histogram labels are the tool name and the fixed outcome set. Verified by
+      `test_histogram_buckets_are_cumulative`, `test_wait_histogram_has_no_labels` and
+      `test_runner_observes_duration_and_wait`.
+    - SC-6 (H-3): the runner observes every call's duration and every lane wait. Verified by
+      `test_runner_observes_duration_and_wait` and `test_timeout_counts_as_error`.
 - **Causal scenarios.** CS-1: the audit disk fills, the sink degrades, calls keep running
   unrecorded and the liveness probe stays green (UCA-1, prevented by SC-1). CS-2: the
   token-store directory is made group-readable or removed, and every sign-in fails until a

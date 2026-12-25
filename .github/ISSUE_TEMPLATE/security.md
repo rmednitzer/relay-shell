@@ -17,7 +17,8 @@ Preferred reporting channels (in order):
 
 This template is for findings that are generic and low in exploitability
 (e.g. "the redaction pattern misses a known token shape") and can be filed
-publicly. Use the private path for anything sensitive. See SECURITY.md.
+publicly. Use the private path for anything sensitive. If you are unsure, use the
+private path. See SECURITY.md.
 
 Response goal (SECURITY.md): acknowledge within 7 days.
 -->

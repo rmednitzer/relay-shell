@@ -7,6 +7,9 @@
 - Amended 2026-12-15 (0.6.0 pre-release audit): a released slot is handed to the first waiter
   inside `release()`, so a waiter that was given the slot but has not run yet no longer counts
   as queued (UCA-8 / SC-8).
+- Note (2026-12-24): decision 4 and CS-1 hold over stdio. Over streamable HTTP neither a
+  disconnect nor `notifications/cancelled` reaches a queued or running call. Tracked as A24-R1
+  in `BACKLOG.md`.
 
 ## Context
 
@@ -113,49 +116,49 @@ occupancy gauges and the audit records.
   audit trail that cannot tell whether a cancelled call ran (→ L-1). H-4: unbounded request
   state retained by waiting calls (→ L-2).
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): admitting an unbounded number of concurrent runs (H-1).
-  - UCA-2 (too late): `session_kill` / `server_info` / `audit_tail` delayed behind queued
-    work (H-2).
-  - UCA-3 (too late): a refusal or confirmation request delayed behind queued work,
-    tempting a caller to retry (→ L-1).
-  - UCA-4 (not provided): a slot not given back after a failure, a timeout or a cancel,
-    starving every later call (→ L-2).
-  - UCA-5 (wrong order): a cancelled waiter recorded like a cancelled run, so the operator
-    cannot tell whether it had effects (H-3).
-  - UCA-6 (provided unsafely): retaining every call that arrives while the lane is full
-    (H-4).
-  - UCA-7 (wrong order): a waiter counted only once it is admitted, so cancelled waiters
-    never reach the Prometheus counter and overload is hidden from dashboards (H-2).
-  - UCA-8 (provided unsafely, added 2026-12-15): refusing a call as `queue_full` when the queue
-    is not full, because the waiter a released slot went to still counts as queued until it
-    runs (with a semaphore, a call arriving in that loop turn saw `queued == max_queued`)
-    (H-2).
+    - UCA-1 (provided unsafely): admitting an unbounded number of concurrent runs (H-1).
+    - UCA-2 (too late): `session_kill` / `server_info` / `audit_tail` delayed behind queued
+      work (H-2).
+    - UCA-3 (too late): a refusal or confirmation request delayed behind queued work,
+      tempting a caller to retry (→ L-1).
+    - UCA-4 (not provided): a slot not given back after a failure, a timeout or a cancel,
+      starving every later call (→ L-2).
+    - UCA-5 (wrong order): a cancelled waiter recorded like a cancelled run, so the operator
+      cannot tell whether it had effects (H-3).
+    - UCA-6 (provided unsafely): retaining every call that arrives while the lane is full
+      (H-4).
+    - UCA-7 (wrong order): a waiter counted only once it is admitted, so cancelled waiters
+      never reach the Prometheus counter and overload is hidden from dashboards (H-2).
+    - UCA-8 (provided unsafely, added 2026-12-15): refusing a call as `queue_full` when the queue
+      is not full, because the waiter a released slot went to still counts as queued until it
+      runs (with a semaphore, a call arriving in that loop turn saw `queued == max_queued`)
+      (H-2).
 - **Constraints.**
-  - SC-1 (UCA-1): at most `max_concurrent_calls` run-to-completion calls hold a slot.
-    Verified by `tests/test_execution_lane.py::test_over_limit_calls_wait_and_control_tools_do_not`
-    and `test_waiters_are_admitted_in_arrival_order`.
-  - SC-2 (UCA-2): control tools are outside the lane. Verified by
-    `test_lane_membership_is_pinned`; `test_over_limit_calls_wait_and_control_tools_do_not`
-    answers `server_info` and `session_list` while the lane is full.
-  - SC-3 (UCA-3): admission happens after every gate. Verified by
-    `test_refusals_never_wait_for_a_slot`.
-  - SC-4 (UCA-4): the slot is released in `finally` around the work only. Verified by
-    `test_slot_is_released_when_the_work_fails`,
-    `test_slot_is_released_when_the_running_call_is_cancelled` and
-    `test_cancelled_waiter_takes_no_slot`.
-  - SC-5 (UCA-5): a distinct `cancelled_queued` record and no `intent` record. Verified by
-    `test_cancel_while_queued_is_audited_as_never_started`.
-  - SC-6 (UCA-6): at most `max_queued_calls` wait; a call past that is refused, audited
-    `queue_full` and never run. Verified by `test_queue_is_bounded`,
-    `test_zero_queue_bound_never_waits` and
-    `test_call_past_the_queue_bound_is_refused_and_audited`.
-  - SC-7 (UCA-7): the queue counter is bumped as a call joins the queue. Verified by
-    `test_cancelled_waiters_are_counted_as_queued`.
-  - SC-8 (UCA-8): the lane keeps its own FIFO of waiters; `release()` hands the slot to the
-    first one that is still waiting, which leaves `queued` at that moment, and `in_flight`
-    stays unchanged. A waiter cancelled after the handover passes the slot on. Verified by
-    `tests/test_partial_output.py::test_handover_does_not_count_the_admitted_waiter_as_queued`
-    and `test_waiter_cancelled_after_the_handover_passes_the_slot_on`.
+    - SC-1 (UCA-1): at most `max_concurrent_calls` run-to-completion calls hold a slot.
+      Verified by `tests/test_execution_lane.py::test_over_limit_calls_wait_and_control_tools_do_not`
+      and `test_waiters_are_admitted_in_arrival_order`.
+    - SC-2 (UCA-2): control tools are outside the lane. Verified by
+      `test_lane_membership_is_pinned`; `test_over_limit_calls_wait_and_control_tools_do_not`
+      answers `server_info` and `session_list` while the lane is full.
+    - SC-3 (UCA-3): admission happens after every gate. Verified by
+      `test_refusals_never_wait_for_a_slot`.
+    - SC-4 (UCA-4): the slot is released in `finally` around the work only. Verified by
+      `test_slot_is_released_when_the_work_fails`,
+      `test_slot_is_released_when_the_running_call_is_cancelled` and
+      `test_cancelled_waiter_takes_no_slot`.
+    - SC-5 (UCA-5): a distinct `cancelled_queued` record and no `intent` record. Verified by
+      `test_cancel_while_queued_is_audited_as_never_started`.
+    - SC-6 (UCA-6): at most `max_queued_calls` wait; a call past that is refused, audited
+      `queue_full` and never run. Verified by `test_queue_is_bounded`,
+      `test_zero_queue_bound_never_waits` and
+      `test_call_past_the_queue_bound_is_refused_and_audited`.
+    - SC-7 (UCA-7): the queue counter is bumped as a call joins the queue. Verified by
+      `test_cancelled_waiters_are_counted_as_queued`.
+    - SC-8 (UCA-8): the lane keeps its own FIFO of waiters; `release()` hands the slot to the
+      first one that is still waiting, which leaves `queued` at that moment, and `in_flight`
+      stays unchanged. A waiter cancelled after the handover passes the slot on. Verified by
+      `tests/test_partial_output.py::test_handover_does_not_count_the_admitted_waiter_as_queued`
+      and `test_waiter_cancelled_after_the_handover_passes_the_slot_on`.
 - **Causal scenarios.** CS-1: a client retries on its own deadline while the first call is
   still queued and then runs: both may run. The first call's cancellation takes it out of
   the queue (SC-5 records that it never started) only if the client cancels it; a client

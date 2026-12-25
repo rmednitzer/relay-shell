@@ -1,3 +1,7 @@
+---
+description: "Every MCP tool, resource and prompt, with policy tiers, parameters and the result grammar."
+---
+
 # Tool reference
 
 Tool calls that reach the runner return a text result. The runner applies
@@ -10,15 +14,27 @@ reply cannot establish whether the operation ran.
 The server supports stdio and stateless Streamable HTTP at `/mcp`. Use the
 protocol flow your client supports.
 
-| Revision | Start | What to check |
-|---|---|---|
-| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle) | Each request has its own protocol version and client capabilities in `params._meta`. `server/discover` returns the supported versions, capabilities and instructions. | Match the [HTTP headers](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) to the body, including `Mcp-Method` and the tool's `Mcp-Name` on `tools/call`. A mismatch is HTTP 400, JSON-RPC `-32020`. |
-| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) | Send `initialize`, check the negotiated version, then send `notifications/initialized`. | Use the negotiated revision on subsequent requests. The HTTP transport is stateless. |
+- **[2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).**
+  Each request has its own protocol version and client capabilities in `params._meta`.
+  `server/discover` returns the supported versions, capabilities and instructions. Over HTTP,
+  send `MCP-Protocol-Version: 2026-07-28` and match the
+  [other headers](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+  to the body, including `Mcp-Method` and the tool's `Mcp-Name` on `tools/call`. A mismatch is
+  HTTP 400 with JSON-RPC error `-32020`. The relay compares these headers with the body only
+  for this revision, so a gateway that relies on them must require the version header.
+- **[2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle).**
+  Send `initialize`, check the negotiated version, then send `notifications/initialized`. Use
+  the negotiated revision on subsequent requests. The older revisions `2025-06-18`,
+  `2025-03-26` and `2024-11-05` work the same way.
 
-Both flows expose `tools/list` and `tools/call`. Compare the implementation
-version in discovery metadata or `initialize` with the `server_info` tool.
-This identifies the package version. It cannot distinguish two builds of
-the same release. Check `isError` on the tool result even after HTTP 200.
+Both flows expose `tools/list` and `tools/call`. Discovery metadata and `initialize` report the
+same version as the `server_info` tool. That match is
+<span class="rs-unreleased">Not in v0.6.0</span>, where you read the version from `server_info`.
+It is the package version and cannot distinguish two builds of the same release.
+
+A tool result holds its text twice, in `content` and in `structuredContent.result`, so a
+response is about twice as large as the text. Check `isError` on the tool result even after
+HTTP 200, and see [Errors](#errors) for how to read the text.
 Never infer caller identity from client-supplied metadata.
 
 ## Policy and tiers
@@ -48,26 +64,37 @@ reads the shell scripts a command runs and classifies what they hold; a script f
 another interpreter is not read.
 
 Most command-name rules (power commands, account and firewall changes, cloud and platform
-CLIs) count only where a command runs: at the start of a line or after `;`, `&`, `|`, `(`, `$(`
-or a backtick, after `then`/`do`/`else`/`!`/`{`, after `VAR=value` words, after a wrapper
-(`sudo`, `doas`, `pkexec`, `run0`, `runuser`, `env`, `xargs`, `nice`, `timeout`, `watch`,
-`nsenter`, `systemd-run`, `chroot DIR`, `flock FILE`, ...), inside `sh -c '...'` or
-`su -c '...'`, after `ssh [options] host`, `kubectl exec ... --`, `docker|podman exec
-container` and `find -exec`. `ssh host` and the container `exec` forms count where they
-run themselves: at such a position or within the first eight words of any command that
-does not only read or print, so `firejail ssh host reboot` is Tier 3 and `echo ssh host
-reboot` or `grep -n 'ssh host reboot' notes.md` is Tier 1 (unless that output is piped into
-a shell, `xargs` or `at`). The argument scans stop at a newline that is not escaped: `git
-branch --list` on one line and `ls -d .` on the next is not a branch deletion. The HTTP rules (curl, xh, HTTPie, wget, `gh api`) and the
-`rm` rules match anywhere instead, because these clients are run by more wrappers than any
-list holds: text that only names a write (`grep -rn 'curl -X DELETE' docs/`) is an
-accepted over-classification and reads Tier 3. For a control-plane CLI, the verb is looked for before its first read
-subcommand (`view`, `get-*`, `describe`, `status`, `diff`, ...) and never in the value of a
-name option (`--function-name`, `--label`, `--repo`), so `gh pr view add-login-page` is
-Tier 1. `gh pr checkout` and `gh repo clone` change only the local checkout and are Tier 1;
-`gh pr checkout --force` is Tier 2. A `gh api graphql` call whose inline `query=` holds no
-`mutation` is a read; `curl -G` sends its data in a GET (not when `--next` or `-:` starts
-another transfer in the same command).
+CLIs) count only where a command runs:
+
+- at the start of a line or after `;`, `&`, `|`, `(`, `$(` or a backtick;
+- after `then`/`do`/`else`/`!`/`{` and after `VAR=value` words;
+- after a wrapper (`sudo`, `doas`, `pkexec`, `run0`, `runuser`, `env`, `xargs`, `nice`,
+  `timeout`, `watch`, `nsenter`, `systemd-run`, `chroot DIR`, `flock FILE`, ...);
+- inside `sh -c '...'` or `su -c '...'`;
+- after `ssh [options] host`, `kubectl exec ... --`, `docker|podman exec container` and
+  `find -exec`.
+
+`ssh host` and the container `exec` forms count where they run themselves: at such a position
+or within the first eight words of any command that does not only read or print, so
+`firejail ssh host reboot` is Tier 3 and `echo ssh host reboot` or
+`grep -n 'ssh host reboot' notes.md` is Tier 1 (unless that output is piped into a shell,
+`xargs` or `at`). The argument scans stop at a newline that is not escaped: `git branch --list`
+on one line and `ls -d .` on the next is not a branch deletion.
+
+The HTTP rules (curl, xh, HTTPie, wget, `gh api`) and the `rm` rules match anywhere instead,
+because these clients are run by more wrappers than any list holds: text that only names a
+write (`grep -rn 'curl -X DELETE' docs/`) is an accepted over-classification and reads Tier 3.
+A `gh api graphql` call whose inline `query=` holds no `mutation` is a read; `curl -G` sends
+its data in a GET (not when `--next` or `-:` starts another transfer in the same command).
+
+For a control-plane CLI, the verb is looked for before its first read subcommand (`view`,
+`get-*`, `describe`, `status`, `diff`, ...) and never in the value of a name option
+(`--function-name`, `--label`, `--repo`), so `gh pr view add-login-page` is Tier 1.
+`gh pr checkout` and `gh repo clone` change only the local checkout and are Tier 1;
+`gh pr checkout --force` is Tier 2.
+
+The rules have gaps, and a gap reads as Tier 1. Open ones are listed in the
+[backlog](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md).
 
 `RELAY_SHELL_POLICY_DENY` and `RELAY_SHELL_POLICY_ALLOW` are Python `re.search` patterns,
 unanchored, run over the probe `<tool> <policy text>` (the tool name, a space, then the
@@ -104,11 +131,14 @@ Conventions:
   file.
 - `known_hosts` is `strict` | `accept-new` | `ignore` (default: the inventory entry's mode,
   else `RELAY_SHELL_SSH_KNOWN_HOSTS`; the audit records the effective mode). `accept-new` is
-  trust-on-first-use: an unknown host is
-  accepted and recorded, a host with an existing entry is verified and a changed key is
-  refused. `ignore` never verifies. With `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` a
-  mode weaker than the server default is refused
-  (`[ERROR: RelayError: known_hosts=... would weaken ...]`).
+  trust-on-first-use: a host without an entry is accepted and recorded. A host whose entry the
+  relay finds is verified, and a changed key is refused. The relay looks for the name and port
+  that it resolved itself. An entry that only revokes a key does not count, and a new host is
+  not recorded when its key is already in the file
+  ([`A24-S8`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)). Use `strict`
+  where a changed or revoked key must never be accepted. `ignore` never verifies. With
+  `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` a mode weaker than the server default is
+  refused (`[ERROR: RelayError: known_hosts=... would weaken ...]`).
 - `jump` is an `ssh_config`-style `user@host[:port]` bastion (asyncssh
   `tunnel`); `ssh_config` `ProxyJump` is also honoured automatically. The jump host is
   dialled first, so it is part of the text `RELAY_SHELL_POLICY_DENY` matches against. Only
@@ -185,11 +215,18 @@ admitted it. At most `RELAY_SHELL_MAX_QUEUED_CALLS` (default 64) calls wait; a c
 that returns `[REFUSED - not started: every execution slot is busy and N calls already wait
 (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]` with the `isError` flag, never runs, and is
 audited as `queue_full`. The command's `timeout` starts when the call starts, not while it
-waits. A call cancelled while waiting never runs and is audited as `cancelled_queued`. A
-confirmed Tier-3 call (`operation_confirm`) that is refused or cancelled this way has used
+waits. No setting limits the number of calls per minute.
+
+A call cancelled while waiting never runs and is audited as `cancelled_queued`. A client can
+cancel over stdio only. [Over HTTP](architecture.md#3-execute) a waiting call still runs after
+the client disconnects.
+
+A confirmed Tier-3 call (`operation_confirm`) that is refused or cancelled this way has used
 its token: the refusal ends `its Tier-3 confirmation was used; re-issue it later and confirm
 again` instead of `retry later`, and either record adds `confirm_consumed: true` and the
-call's file binding (`content`). Every other tool (session I/O and `session_kill`, listings,
+call's file binding (`content`).
+
+Every other tool (session I/O and `session_kill`, listings,
 `server_info`, `audit_tail`, `operation_confirm`, spawns and forwards) bypasses
 the execution queue. Each reply still waits for its audit append attempt,
 including with [offloading enabled](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
@@ -209,12 +246,16 @@ Tests: `tests/test_shell.py`, `tests/test_tool_wrappers.py`.
 |-------|------|---------|-------|
 | `command` | str | - | the command |
 | `timeout` | int | 0 | `0` = `RELAY_SHELL_DEFAULT_TIMEOUT` (60 s unless set); clamped to `[1, RELAY_SHELL_MAX_TIMEOUT]` |
-| `max_output` | int | 65536 | clamped to `[1024, RELAY_SHELL_MAX_OUTPUT_HARD]` |
+| `max_output` | int | 65536 | clamped to `[1024, RELAY_SHELL_MAX_OUTPUT_HARD]`; `RELAY_SHELL_MAX_OUTPUT` does not change it |
 | `cwd` | str | "" | working directory |
 | `stdin` | str | "" | written to the process stdin |
 | `merge_stderr` | bool | true | fold stderr into stdout |
 | `use_shell` | bool | true | false = exec argv (no shell) |
-| `env_json` | str | "" | JSON object overlaid on the environment |
+| `env_json` | str | "" | JSON object overlaid on the environment; see below |
+
+A `null` value in `env_json` removes the variable. Text that is not a JSON object is ignored
+without an error, and the command still runs. The server sets
+`DEBIAN_FRONTEND=noninteractive` and `GIT_TERMINAL_PROMPT=0` unless the overlay changes them.
 
 Tier: heuristic from the command text and the local scripts it runs: Tier 3 for an
 irreversible-operation pattern, Tier 2 for a state-changing or privilege-escalation pattern
@@ -266,10 +307,12 @@ recursive=false, timeout=0, ...)`. `timeout` caps the transfer in seconds
 (clamped to the server max); `0` (default) means no per-call cap, leaving only
 the connection keepalive. A transfer that exceeds the cap returns a
 `[TIMEOUT after Ns] ...` string whose text says the outcome is unknown (see Errors).
+Tier 2 (mutating).
+
 A recursive transfer copies at most 128 directory levels, counting the top directory
-(an asyncssh limit since 2.25.0). A deeper tree fails with an error when the copy reaches
-the limit, and what was copied until then stays at the destination. For such a tree,
-transfer an archive instead. Tier 2 (mutating).
+(an asyncssh limit since 2.25.0, <span class="rs-unreleased">Not in v0.6.0</span>). A deeper
+tree fails with an error when the copy reaches the limit, and what was copied until then stays
+at the destination. For such a tree, transfer an archive instead.
 
 Tests: `tests/test_ssh_integration.py`, `tests/test_sshpool_unit.py`,
 `tests/test_tool_wrappers.py`.
@@ -364,11 +407,22 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 
 | tool | params | notes |
 |------|--------|-------|
-| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter`. At a recognized secret prompt the audit record replaces input with a fixed marker and withholds its digest. See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
+| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter` (<span class="rs-unreleased">Not in v0.6.0</span>, which counts characters). At a recognized secret prompt, and whenever a local terminal has echo off (as at the prompt of an interactive `bash` or `python3`), the audit record replaces the input with a fixed marker and withholds its digest. See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
 | `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]` and bounds the returned text in UTF-8 bytes (an undecodable byte becomes a three-byte U+FFFD); only the bytes returned leave the buffer, the rest wait for the next call; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
 | `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
-| `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; closing a local PTY escalates SIGTERM, SIGHUP after 0.5 s, SIGKILL at 5 s (including whatever is left of its process group; ADR 0012); `signal_name` is a real signal name with or without the `SIG` prefix (`TERM`, `SIGKILL`, `usr1`); anything else returns `[ERROR: RelayError: unknown signal ...]` and touches nothing |
+| `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; see below |
 | `session_list` | - | active sessions with size/age/idle/byte counters |
+
+`session_kill` takes a real signal name with or without the `SIG` prefix (`TERM`, `SIGKILL`,
+`usr1`). Anything else returns `[ERROR: RelayError: unknown signal ...]` and touches nothing.
+What closing does depends on the session:
+
+- **Local PTY.** SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of
+  its process group ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)).
+- **SSH PTY.** The relay asks the server to send the signal and drops the session. Only `HUP`,
+  `INT`, `QUIT`, `KILL` and `TERM` are passed on; any other name is sent as `TERM`. A remote
+  program that ignores the signal, such as an interactive shell, can keep running although the
+  reply says `killed and closed`. End the remote program first, for example with `exit`.
 
 `session_recv` and `session_list` are Tier 0; `session_resize` and `session_kill` are Tier 1;
 `session_send` is classified from its policy text (Tier 1 when nothing matches), so typing
@@ -388,35 +442,39 @@ Tests: `tests/test_sessions.py`, `tests/test_tool_wrappers.py`.
 ## Diagnostics
 
 ### `server_info`
-Version, transport, policy mode, `warnings` (the permissive settings in effect, ADR 0013),
-`runtime` (`uid`, `euid`, `user`, `is_root`, `sudo_binary`), effective `limits` (including
-`max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls`), `execution`
-(execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`,
-`refused_total`, `queue_wait_max_s`; ADR 0017), `audit` (path,
-`session_input` mode, `degraded` flag, format, `chain` (the tamper-evident hash chain state,
-ADR 0007), `chain_lock` (whether chained writers in other relay processes are serialized
-through `.<log name>.lock`, ADR 0019), `intent` (write-ahead records) and
-`offload` (tool audit writes in a worker)), `confirm` (the Tier-3
-confirmation broker: `tier3` enabled, `ttl`, live `pending` token count, `approval` mode
-(`client` or `signature`; empty when the broker is off) and the allowed `signers` (principal
-and key fingerprint); ADR 0009,
-ADR 0015), `seccomp` (`notify` enabled, `supported` + `reason`, the per-call `cap`, the
-`filter_version`; ADR 0006), `ssh` (known-hosts mode and whether a weaker per-call mode is
-allowed, inventory size, the active `ssh_config` path, connect/keepalive/idle timeouts).
-Tier 0.
+Report the version, the effective configuration and the health of the audit log as JSON. Tier 0.
+
+| Field | Contents |
+|---|---|
+| `name`, `version`, `transport` | `relay-shell`, the package version, `stdio` or `http` |
+| `policy_mode`, `policy_opaque_tier`, `patterns_version` | The policy in effect and the classifier version |
+| `warnings` | The permissive settings in effect ([ADR 0013](adr/0013-open-by-default-with-unsafe-notices.md)) |
+| `runtime` | `uid`, `euid`, `user`, `is_root`, `sudo_binary` |
+| `limits` | The configured limits, including `max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls` |
+| `execution` | Execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`, `refused_total`, `queue_wait_max_s` ([ADR 0017](adr/0017-bounded-execution-lane.md)) |
+| `audit` | `path`, `session_input` mode, `degraded` (the log could not be opened or written, was found truncated or with a partial last record, the `offload` worker was unavailable, or a syscall-audit channel failed), `format`, `chain` (the hash chain, [ADR 0007](adr/0007-audit-hash-chain.md)), `chain_lock` (whether chained writers in other relay processes are serialized, [ADR 0019](adr/0019-shared-audit-chain.md)), `intent` (write-ahead records), `offload` (writes in a worker, <span class="rs-unreleased">Not in v0.6.0</span>) |
+| `confirm` | The Tier-3 confirmation: `tier3` enabled, `ttl`, live `pending` tokens, `approval` mode (`client` or `signature`, empty when off) and the allowed `signers` with key fingerprints ([ADR 0009](adr/0009-tier3-confirmation-broker.md), [ADR 0015](adr/0015-signed-operator-approval.md)) |
+| `seccomp` | Syscall auditing: `notify` enabled, `supported` and `reason`, the per-call `cap`, `filter_version` ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)) |
+| `ssh` | `known_hosts_default`, `allow_weaker_known_hosts`, `inventory_hosts`, the active `ssh_config` path, and the connect, keepalive and idle timeouts |
 
 Tests: `tests/test_tool_wrappers.py`, `tests/test_stdio_e2e.py`.
 
 ### `audit_tail`
-Return recent audit-log records as JSONL (oldest first), optionally filtered.
+Return recent audit-log records as JSONL (oldest first), optionally filtered. Tier 0.
+
 `lines` defaults to 50 and is clamped to `[1, 1000]`; it is the size of the scanned window.
 Optional read-only triage filters narrow *within* that window (widen `lines` to reach further
 back): `tool` (exact tool name, e.g. `shell_exec`; empty = any), `tier` (`0`..`3`; `-1` =
 any), and `denied` (`true`/`false`; unset = any). Returns the empty string if the audit file
-does not exist, is empty, or nothing in the window matches. It opens a fresh fd, so the
+does not exist, is empty, or nothing in the window matches.
+
+A result longer than `RELAY_SHELL_MAX_OUTPUT` is cut at the end, so the newest records are the
+ones lost. If the result ends with `[TRUNCATED ...]`, use a smaller `lines` or a filter.
+
+It opens a fresh fd, so the
 writer's append-only handle is untouched. One call reads at most the last 8 MiB of the log
 (`audit.TAIL_MAX_BYTES`): if the window's records do not fit, it scans the newest whole
-records that do, so fewer than `lines`. Tier 0. Chain *verification* stays off the tool
+records that do, so fewer than `lines`. Chain *verification* stays off the tool
 surface: it is the CLI `relay-shell --verify-audit`, an operator/forensic action (see
 [ADR 0007](adr/0007-audit-hash-chain.md)).
 
@@ -461,7 +519,13 @@ bound too. `~` uses the `HOME` of `env_json` when
 it sets one; the slash-less file of `source`/`.` is searched on the effective `PATH` and
 then in the working directory. A command past the 256 KiB parse limit, or one where the
 script an interpreter runs is uncertain, is planned with a note that part of it could not be
-parsed (`parsed: false` in `content`). Names in the plan and the `content` field are capped
+parsed (`parsed: false` in `content`).
+
+Check that the plan lists every local file you rely on. A file that is not listed is not bound,
+with or without such a note, and can change before the call runs. A command on one line that
+names its files directly is bound most reliably.
+
+Names in the plan and the `content` field are capped
 at 512 characters with a `(+N)` count of what was cut; the token key keeps the full name.
 Binding never fails a call: an unexpected error is planned as `parsed: false`. A bound file
 that changes before the re-issue needs a new confirmation; one that changes while the confirmed call waits for an execution slot refuses
@@ -478,8 +542,9 @@ value affects the decision, withhold approval and re-plan.
 
 The arguments that say what runs and where (`host`, `hosts`, `command`,
 `script`, `interpreter`, `stdin`, session `data`, `cwd`, `local`, `remote`,
-`spec`) take priority. Each must fit the 20,480-character input scan, and the
-redacted group must fit 4,096 characters when rendered as JSON. Otherwise
+`spec`) take priority. Each must fit the 20,480-character input scan
+(<span class="rs-unreleased">Not in v0.6.0</span>), and the redacted group must fit 4,096
+characters when rendered as JSON. Otherwise
 the response carries `isError`, the audit action is `confirm_too_large` and
 nothing runs. No token is issued. Split the work or use a reviewed local
 script whose content is bound by hash ([ADR 0020](adr/0020-confirmation-content-binding.md)).
@@ -556,11 +621,12 @@ Tests: `tests/test_prompts.py`.
 ## Syscall-notify audit events (ADR 0006)
 
 When `RELAY_SHELL_SECCOMP_NOTIFY=true` and the host supports it (Linux ≥ 5.5,
-native `x86_64` or `aarch64`, `CAP_SYS_ADMIN`), a locally-spawned child is observed by a seccomp
+`CAP_SYS_ADMIN`, and native `x86_64` or, <span class="rs-unreleased">Not in v0.6.0</span>,
+`aarch64`), a locally-spawned child is observed by a seccomp
 user-notify supervisor that appends *additional* audit lines to the same
 JSONL stream. The child is a one-shot (`shell_exec` / `shell_script` / `ssh_keyscan`) or a
 local PTY session (`shell_spawn`, where the filter rides the session child for the session's
-whole life and the cap applies per session). These never replace the per-call tool record - they are a
+whole life and the cap applies per session). These never replace the per-call tool record. They are a
 distinct, narrower shape keyed on `tool`, so log shippers and the ADR 0007
 hash chain handle them like any other line:
 
@@ -601,35 +667,42 @@ Tests: `tests/test_seccomp.py`.
 The runner reports failures in bounded text. A rejection before dispatch
 can instead produce a protocol or transport error.
 
-- `[DENIED tier N (NAME): reason]` - refused by policy; `[DENIED tier N (NAME): input is X
-  characters, over RELAY_SHELL_MAX_INPUT (Y)]` - the policy text exceeds the input cap and was
-  refused before classification.
-- `[CONFIRM REQUIRED tier 3 (IRREVERSIBLE): ...]` - only with `RELAY_SHELL_CONFIRM_TIER3=true`;
-  see `operation_confirm`.
-- `[REFUSED - not started: every execution slot is busy and N calls already wait
-  (RELAY_SHELL_MAX_QUEUED_CALLS); retry later]` - the execution lane's queue was full
-  (ADR 0017); the call did not run.
-- `[TIMEOUT after Ns]` - exceeded the (clamped) timeout. For SSH commands and SFTP
-  transfers the string continues `outcome unknown: ...`: the client gave up, but the remote
-  side may still be running, may have completed, or may have applied part of the change.
-  Verify the remote state before retrying a mutation. A local `shell_exec` timeout kills the
-  command's process group instead, so its outcome is the partial effects of a killed command.
-  The output captured before the deadline follows the marker line.
-- `[ERROR: OutcomeUnknownError: ...]` - the SSH connection failed after the command was
-  requested. The command may not have started, may still be running, or may have finished; the
-  text carries the same `outcome unknown` guidance as an SSH timeout. A refused channel (the
-  server declined the session or the exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`:
-  that command did not start.
-- `[ERROR: ExcType: message]` - any other failure. `ssh_check` and `ssh_fanout` with no hosts
-  (none passed and no inventory) and `ssh_keyscan` with an empty `hosts` return
-  `[ERROR: no hosts ...]`.
-- `[TRUNCATED - N bytes total, M shown]` - output exceeded the budget; the first `M` bytes are
-  shown. `N` is what the command printed, also when the output passed
-  `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran and only the kept head fits, so a cut result is
-  always marked. With `merge_stderr=false`, stderr the capture could not keep is named in the
-  marker (`; stderr: K of N bytes not kept`). For a failed call or a non-zero exit the marker sits between the start and the end of
-  the output instead, `[TRUNCATED - N bytes total, H head + T tail shown]`, because the cause of
-  a failure is usually in its last lines. A command whose output exceeded
+| The result starts with | `isError` | Did the command run? |
+|---|---|---|
+| `[exit N]` | no | Yes, to the end. `N` is its exit status, also when it is not 0. |
+| `[exit unknown]` | no | Yes, over SSH, but no exit status arrived. |
+| `[DENIED tier N ...]` | yes | No. The policy refused it, the input was too long, or a bound file changed after the confirmation. |
+| `[CONFIRM REQUIRED tier 3 ...]` | yes | No. Use [`operation_confirm`](#operation_confirm), then repeat the call. |
+| `[REFUSED tier 3 ...]` | yes | No. The relay issued no confirmation token. The text gives the reason. |
+| `[REFUSED - not started: ...]` | yes | No. The queue is full. Retry later. |
+| `[TIMEOUT after Ns]` | yes | It started. The effects can be partial, and over SSH the outcome is unknown. |
+| `[ERROR: OutcomeUnknownError: ...]` | yes | Unknown. The SSH connection failed after the request. |
+| `[ERROR: ...]` | yes | The call failed. It can have had partial effects. |
+
+`[TRUNCATED ...]` and `[NOTICE ...]` are not failures. They are added to a result that is
+returned.
+
+- **Input too long.** `[DENIED tier N (NAME): input is X characters, over
+  RELAY_SHELL_MAX_INPUT (Y)]` is a refusal before classification.
+- **Timeout.** The deadline is the clamped `timeout`. The output captured before it follows the
+  marker line. A local timeout kills the command's process group. A background process can
+  survive if the shell that started it had already exited. For SSH commands and SFTP transfers
+  the text continues `outcome unknown: ...`: the client gave up, but the remote side may still
+  be running, may have completed, or may have applied part of the change. Verify the remote
+  state before retrying a mutation.
+- **Lost connection.** After `OutcomeUnknownError` the command may not have started, may still
+  be running, or may have finished. A refused channel (the server declined the session or the
+  exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`: that command did not start.
+- **Missing hosts.** `ssh_check` and `ssh_fanout` with no hosts (none passed and no inventory)
+  and `ssh_keyscan` with an empty `hosts` return `[ERROR: no hosts ...]`.
+- **Truncation.** `[TRUNCATED - N bytes total, M shown]` means that the output exceeded the
+  budget and the first `M` bytes are shown. `N` is what the command printed, also when the
+  output passed `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran and only the kept head fits, so a cut
+  result is always marked. With `merge_stderr=false`, stderr the capture could not keep is named
+  in the marker (`; stderr: K of N bytes not kept`).
+- **Truncation of a failure.** For a failed call or a non-zero exit the marker sits between the
+  start and the end of the output, `[TRUNCATED - N bytes total, H head + T tail shown]`, because
+  the cause of a failure is usually in its last lines. A command whose output exceeded
   `RELAY_SHELL_MAX_OUTPUT_HARD` while it ran also shows a `[... K bytes not kept ...]` line where
   bytes were dropped ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)).
 
@@ -641,9 +714,12 @@ failing hosts inside it. `session_recv` returns a program's output verbatim: out
 happens to start with `[ERROR: ` is data, so only a failed `session_recv` call (an unknown
 session, say) is flagged. `isError` means the call did not do what was asked, **not** that
 it had no effect: a timeout or a contained error can follow partial changes, so verify
-state before retrying a mutation. On `/metrics`, a timeout or tool failure
-counts as `error`, a policy denial as `denied`, a full execution queue as
-`queue_full`, and a pending confirmation as `confirm_required`. A non-zero
+state before retrying a mutation. One exception: `operation_confirm` does not set the flag when
+it arms nothing (an invalid or expired token, a missing or bad signature, or the broker off), so
+read its text.
+
+On `/metrics`, a timeout or tool failure counts as `error`, a policy denial as `denied`, a full
+execution queue as `queue_full`, and a pending confirmation as `confirm_required`. A non-zero
 command exit counts as `ok` ([ADR 0021](adr/0021-readiness-and-call-latency.md)).
 
 Tests: `tests/test_tool_error_flag.py`, `tests/test_failure_output.py`, `tests/test_partial_output.py`,

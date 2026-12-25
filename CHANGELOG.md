@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- [Get started](docs/getting-started.md): install the relay on one machine, connect a
+  client over stdio, make the first call and read its audit record.
+- [Release trust](docs/release-trust.md) shows how to verify a release yourself. It also
+  records that v0.5.0 was published by a dispatch from `main`, so the check of its source
+  distribution against the tag is refused.
+- Tests check that the settings reference in the deployment guide lists every setting with
+  its default, and that "Not in vX.Y.Z" labels and the install pages name the latest release.
 - Operator guide for an [opt-in SPIFFE gateway](docs/deployment.md#4b-opt-in-spiffe-gateway)
   in front of OAuth-protected HTTP. Native SPIFFE support remains deferred.
 - Set `RELAY_SHELL_AUDIT_OFFLOAD=true` to move tool audit writes off the
@@ -28,6 +35,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The guides, `README.md` and `SECURITY.md` were checked against the source, and the
+  commands that a container allows were run (2026-12-24 audit pass,
+  [`audit/2026-12-24-engagement.md`](audit/2026-12-24-engagement.md)). They now state limits
+  that were missing: cancelling a call over HTTP, SFTP transfers without a deadline,
+  processes that outlive their shell, input at an interactive `bash` prompt, `accept-new`
+  host keys, files that content binding can miss, and what the off-host evidence check
+  compares.
+- The website has a new overview, a page description for every guide and its own stylesheet.
+  Existing page and section links keep working. Links to a single line of a code block
+  (`#__codelineno-…`) do not, because each one was an empty stop for keyboard users. Nested lists
+  show as nested lists. Before, all their items stood on one level, so the numbers of the steps in
+  the runbook and in some decision records were wrong. A test checks the indentation.
+- `BACKLOG.md` starts with one table of open findings, followed by the accepted risks. Each
+  closed row names the pull request that closed it.
+- `AGENTS.md` is the one contract for coding agents. `CLAUDE.md` and the Copilot
+  instructions refer to it instead of repeating it. `CONTRIBUTING.md` lists what `main`
+  requires for a merge.
 - The documentation build checks generated JavaScript against the installed
   UI wheel and verifies search worker URLs, guide coverage and result links.
 - Filter version 4 adds opt-in syscall auditing on native little-endian
@@ -78,6 +102,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Commands in the deployment, OAuth, log-shipping, evidence and monitoring guides that
+  failed on a standard Ubuntu host: a missing `python3-venv` or `acl` package, a checkout
+  that the service account cannot read, missing `sudo -u relay-shell`, a directory that does
+  not exist yet and timers that were never enabled.
+- Correction to the 0.2.0 entry on build provenance: it says that the attestation reaches
+  SLSA Build Level 3 and that trusted publishing already gave Level 2. No SLSA level has been
+  assessed. Trusted publishing authenticates the upload and is not provenance.
 - Confirmed operations that use write-ahead logging recheck bound files
   after the intent append in both writer modes.
 - Release builds and SBOMs now use the installer's hash-locked pip version
@@ -103,11 +134,16 @@ All notable changes to this project are documented here. The format follows
   [JSON validation](https://github.com/pydantic/pydantic/security/advisories/GHSA-qpmf-fgh3-ff25)
   and [TLS hostnames](https://github.com/agronholm/anyio/security/advisories/GHSA-82r6-8w77-94w6).
   Both tested profiles already meet these requirements.
-- The package now requires Starlette `>=1.11.2,<2` (SEC-3). Both tested
-  profiles pin 1.11.2. The new minimum extends the previous pin’s
+- The v0.6.0 locks and SBOM pin versions with advisories that were published after that
+  release: `starlette` 1.10.0, `python-multipart` 0.0.34
+  ([boundary scanning](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8))
+  and `asyncssh` 2.24.2. The locks on `main` pin fixed versions. See the Starlette
+  and asyncssh entries below.
+- The package now requires Starlette `>=1.11.2,<2` (SEC-3), and both tested
+  profiles pin 1.11.2. This brings the fixes for
   [multipart parsing](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6)
   and [route matching](https://github.com/Kludex/starlette/security/advisories/GHSA-r9ph-x68w-rx5r)
-  fixes to installs without a lockfile. Version 1.11.2 also fixes
+  to locked and unlocked installs. Version 1.11.2 also fixes
   [compound route matching](https://github.com/Kludex/starlette/security/advisories/GHSA-c375-xmjr-3hg8)
   and [static file handling on Windows](https://github.com/Kludex/starlette/security/advisories/GHSA-x93w-7jmp-whwp).
   The relay uses fixed HTTP paths and does not mount `StaticFiles`.

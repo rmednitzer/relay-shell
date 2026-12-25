@@ -69,16 +69,18 @@ server instructions and `operating_guide`, and the MCP tool annotations
   token instead of running; the client arms it with `operation_confirm` and re-issues the
   exact call within `RELAY_SHELL_CONFIRM_TTL` seconds. The token is bound to the tool, every
   executor-visible byte and argument, the authenticated client it was issued to, and the
-  content of the local files the command runs or reads (ADR 0020): a bound file that changes
+  content of the local files the plan lists (ADR 0020): a bound file that changes
   before the call runs needs a new confirmation. References the relay cannot hash (on a remote
   host, behind an expansion such as `$VAR`, over a size bound) are listed in the plan as
-  unbound. The broker runs after the deny list and mode check, so it adds a step and never
-  admits a call they refuse. With the default `RELAY_SHELL_CONFIRM_APPROVAL=client` the client
-  that received the token can arm it, so the approval is only as strong as that client's own
-  prompt to its user; with `signature` only an SSH signature over the plan's challenge by a
-  key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` arms it (ADR 0015). Keep signing
-  keys outside the relay's reach. A root-capable client can still change
-  the host, including the relay itself. Monitor the signer list independently.
+  unbound. The relay finds file names by reading the command text, so it can miss one. A file the
+  plan does not list is not bound. A script that the relay misses is also not classified by its
+  content, so the call can be rated too low and run without a confirmation. The broker runs after
+  the deny list and mode check, so it adds a step and never admits a call they refuse. With the
+  default `RELAY_SHELL_CONFIRM_APPROVAL=client` the client that received the token can arm it, so
+  the approval is only as strong as that client's own prompt to its user; with `signature` only an
+  SSH signature over the plan's challenge by a key in `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` arms
+  it (ADR 0015). Keep signing keys outside the relay's reach. A root-capable client can still
+  change the host, including the relay itself. Monitor the signer list independently.
 - **Append-only audit** (`audit.jsonl`). One JSON object per line:
   timestamp, tool, tier, denied flag, redacted/truncated args, SHA-256 of the output, output
   byte length, exit code, request id, client id, and for confirmation, cancellation and
@@ -111,7 +113,11 @@ server instructions and `operating_guide`, and the MCP tool annotations
   cannot prove its own newest record is the true end). The bundled
   `deploy/evidence/` verifier checks every retained segment and the seams between
   them and gates the off-host copy on the result (it tolerates logrotate pruning the
-  oldest segments, see its README for what that does and does not detect). A runtime
+  oldest segments, see its README for what that does and does not detect). Its mirror is not an
+  independent copy against an attacker who can rewrite the log: it does not compare a new chain
+  epoch, accepts a longer chain without proof that it extends the remote one, and replaces
+  off-host files of the same name. Keep snapshots on the backup host, or also stream the log
+  with a shipper. A runtime
   write failure marks the audit sink degraded (`server_info.audit.degraded`,
   `relay_shell_audit_degraded`, a 503 from `/readyz`) rather than failing silently; calls
   keep running, so alert on it. With the chain on, so do a log truncated under a running
@@ -119,8 +125,8 @@ server instructions and `operating_guide`, and the MCP tool annotations
   records' numbers) and a partial last line from an interrupted append (ended with a newline
   before the next record, so it stays one invalid line; ADR 0019). Undecodable file names and
   other lone surrogates are written as backslash escapes, so every record is valid UTF-8 and
-  its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without a completion
-  record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
+  its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without
+  a completion record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
   With `RELAY_SHELL_AUDIT_OFFLOAD=true`, each tool waits for its append attempt
   even on cancellation. A slow sink can still delay replies. After a disconnect,
   reconcile effects before retrying. Neither mode guarantees crash durability.
@@ -139,11 +145,13 @@ server instructions and `operating_guide`, and the MCP tool annotations
   unparsable state file fails closed instead of reopening registration. See `docs/auth.md`
   (Operator approval).
 - **SSH host identity.** Host keys are verified: `RELAY_SHELL_SSH_KNOWN_HOSTS` is `strict`
-  (known hosts only), `accept-new` (trust on first use; a changed key is refused) or
-  `ignore` (never verifies). A caller may pass a weaker `known_hosts` per call unless
-  `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`; the audit record states the mode actually
-  used. Jump hosts are verified against `~/.ssh/known_hosts`. Local (`L`) and dynamic (`D`)
-  forwards listen on loopback only.
+  (known hosts only), `accept-new` (trust on first use) or `ignore` (never verifies).
+  `accept-new` refuses a changed key only when the relay finds an entry for the host name and
+  port that it resolved itself. An entry that only revokes a key does not count. Use `strict`
+  for every host whose identity matters. A caller may pass a weaker `known_hosts` per call
+  unless `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`; the audit record states the mode
+  actually used. Jump hosts are verified against `~/.ssh/known_hosts`. Local (`L`) and dynamic
+  (`D`) forwards listen on loopback only.
 - **SSH target tokens.** A caller-supplied host, `user` or `jump` hop must be a plain token
   (no whitespace, quotes or leading `-`) or the call is refused. asyncssh substitutes them
   into an `ssh_config` `ProxyCommand` (`%h`, `%n`, `%r`) and splits the result into argv, so
@@ -155,7 +163,15 @@ server instructions and `operating_guide`, and the MCP tool annotations
   refused without running; session, listing and diagnostic tools never wait,
   ADR 0017), bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
-  session lifetime). The runner prepares a bounded audit view and refuses
+  session lifetime). A timeout ends the command's shell and its process group. A background
+  process can outlive its shell and then keeps running; under systemd it stays inside the
+  service's cgroup limits. Closing or reaping an SSH session, and cancelling an SSH command, only
+  asks the server to signal the remote program. A program that ignores the signal, such as an
+  interactive shell, can keep running after the relay has dropped the session, so check the
+  remote host. Over HTTP a client cannot cancel a running call. The relay stops waiting for a
+  command at its timeout, but a remote command can keep running after it. An
+  SFTP transfer has no deadline unless the call passes `timeout`, and that deadline does not
+  cover opening the SFTP channel. The runner prepares a bounded audit view and refuses
   policy text over `RELAY_SHELL_MAX_INPUT` before scanning it for command
   patterns. Tool failures carry a structured error string and the MCP
   `isError` flag (ADR 0016). A failed call can have partial effects. An SSH timeout,
@@ -184,9 +200,9 @@ specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
 |---|---|
 | Credentials in text | Bearer tokens, authorization and cookie headers, URL user information, secret assignments, JSON keys, long CLI flags, private-key blocks and recognizable provider tokens. A slash in a URL password can look like a path boundary. |
 | Program-specific flags | Examples include MySQL's compact `-p`, `curl -u`, `sshpass -p`, `docker login -p`, `redis-cli -a`, `openssl -pass`, `ssh-keygen -N`, `ldapsearch -w`, `nmcli` credentials and PowerShell `-Credential` and `ConvertTo-SecureString -AsPlainText`. The same short flag can mean something else on another command. |
-| Positional passwords (patterns version 20) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
-| Password input (version 20) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. |
-| Curl cookies (versions 20 and 21) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
+| Positional passwords (patterns version 20, not in v0.6.0) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
+| Password input (version 20, not in v0.6.0) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. |
+| Curl cookies (versions 20 and 21, not in v0.6.0) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
 
 Version 21 checks which options take an argument against
 [curl 8.14.1](https://github.com/curl/curl/blob/curl-8_14_1/src/tool_getparam.c).
@@ -215,6 +231,9 @@ and [redactor](src/relay_shell/redaction.py) for exact matching and limits.
 
 **Interactive input.** At a recognized secret prompt or when terminal echo
 is off, `session_send` withholds input and its digest from the audit log.
+An interactive local `bash`, or another program that edits the line itself, turns
+echo off at its own prompt, so commands typed there are withheld as well. Use
+`shell_exec` or `shell_script` where the record must name each command.
 `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records only the length and SHA-256
 of other input. The default redacted mode may record an unrecognized secret.
 See [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
@@ -252,6 +271,8 @@ These are **required**, not optional, for any non-local deployment:
    `docs/tools.md` lists the per-tool probe text), review the regex for catastrophic
    backtracking. The pattern is compiled with stdlib `re` (no timeout) and matched on every
    tool call on the asyncio event loop; a pathological pattern is a self-inflicted DoS.
+   A pattern sees the text of the call as it was sent. A shell accepts many spellings of the
+   same command, so `DENY` stops mistakes, not a client that wants to get past it.
    Prefer simple literals without nested quantifiers: short substrings for `DENY` (a fully
    anchored deny is easy to defeat with appended text), start-anchored ones for `ALLOW`.
 

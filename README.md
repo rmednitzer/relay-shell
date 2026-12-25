@@ -3,6 +3,13 @@
 v0.6.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
 `mcp>=2.4.0,<3` · Apache-2.0
 
+[Documentation](https://rmednitzer.github.io/relay-shell/) ·
+[Get started](https://rmednitzer.github.io/relay-shell/getting-started/) ·
+[Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+
+This README describes `main`, which can have changes that the latest release does not contain
+(see the [changelog](CHANGELOG.md)).
+
 `relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
 client a shell on hosts you administer. It runs local commands and scripts, keeps
 interactive terminals open, and supports SSH, SFTP and port forwarding.
@@ -32,7 +39,8 @@ it does.
   confirmation step are available and all off by default. The confirmation can require the
   operator's SSH signature ([ADR 0015](docs/adr/0015-signed-operator-approval.md)), and it
   binds the content of the local files the command runs or reads, so a file changed after
-  approval needs a new one ([ADR 0020](docs/adr/0020-confirmation-content-binding.md)).
+  approval needs a new one ([ADR 0020](docs/adr/0020-confirmation-content-binding.md)). Check
+  that the plan lists every file you rely on; an unlisted file is not bound.
 - **Clear failures:** a refused, timed-out or failed call is returned with the MCP `isError`
   flag ([ADR 0016](docs/adr/0016-protocol-error-flag.md)); a failed command's output keeps its
   last lines, where the cause usually is, and an SSH connection lost mid-command is reported as
@@ -40,7 +48,11 @@ it does.
   ([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)).
 - **Resource bounds:** input and output caps, session and forward limits, a cap on
   concurrently running one-shot calls (further calls wait, up to a bounded queue past which a
-  call is refused without running) and one-shot command timeouts; see [Default behaviour](#default-behaviour).
+  call is refused without running) and one-shot command timeouts. Over HTTP a client cannot
+  cancel a running call. A command's timeout ends the wait for it, but a remote command or a
+  background process can keep running. An SFTP transfer has no deadline unless you pass
+  `timeout`, and that deadline does not cover opening the SFTP channel. See
+  [Default behaviour](#default-behaviour).
 - **Observability:** over HTTP, `/metrics` serves Prometheus counters, gauges and call-latency
   histograms, and `/healthz` / `/readyz` answer liveness and readiness; a relay whose audit
   sink degraded answers 503 on `/readyz` but keeps running calls
@@ -95,15 +107,14 @@ The server also exposes three read-only MCP resources (`relay-shell://inventory`
 `relay-shell://inventory/{host}`, `relay-shell://ssh-config`) and one prompt,
 `operating_guide`, with guidance on which tool to use when; resource reads and prompt fetches
 are audited too. Full reference, with tiers, parameters and the result grammar:
-[`docs/tools.md`](docs/tools.md). Over HTTP, `GET /metrics` serves Prometheus counters, gauges
-and call-latency histograms, and `GET /healthz` / `GET /readyz` answer liveness and readiness
-([`docs/deployment.md`](docs/deployment.md) §9).
+[`docs/tools.md`](docs/tools.md).
 
 ## Quickstart
 
 Qualified host profiles are Ubuntu 24.04 LTS with CPython 3.12 and Ubuntu 26.04 LTS
 with CPython 3.14. Use the matching hashed dependency profile. The package minimum
 is CPython 3.12; other interpreter/OS combinations are not qualified.
+[Get started](docs/getting-started.md) explains each step and the client setup.
 
 ```bash
 git clone https://github.com/rmednitzer/relay-shell.git && cd relay-shell
@@ -180,10 +191,10 @@ and startup checks include:
 | Bound | Setting (default) | Behaviour |
 |-------|-------------------|-----------|
 | Input size (command, stdin, script, env) | `RELAY_SHELL_MAX_INPUT` (2,097,152 characters) | refused before classification to bound the work per call |
-| One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | local process group terminated; remote termination is best effort; use `shell_spawn` / `ssh_spawn` for longer work |
+| One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | local process group terminated, except a background process that outlived its shell; remote termination is best effort; use `shell_spawn` / `ssh_spawn` for longer work |
 | Live sessions / forwards | `RELAY_SHELL_MAX_SESSIONS` (64), `RELAY_SHELL_MAX_FORWARDS` (64) | a new one is refused at the cap |
 | Run-to-completion calls at once (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) | `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32), `RELAY_SHELL_MAX_QUEUED_CALLS` (64) | further calls wait their turn; past 64 waiters a call is refused without running; every other tool (sessions, spawns, forwards, listings, diagnostics) never waits ([ADR 0017](docs/adr/0017-bounded-execution-lane.md)) |
-| Output returned | `RELAY_SHELL_MAX_OUTPUT` (64 KiB) | truncated, not refused |
+| Output returned | 64 KiB for commands and scripts (`shell_exec` accepts `max_output`); `RELAY_SHELL_MAX_OUTPUT` (64 KiB) sets it for `ssh_fanout`, `ssh_keyscan`, `audit_tail` and resources | truncated, not refused |
 | HTTP without OAuth on a non-loopback address | `RELAY_SHELL_ALLOW_UNAUTH_NETWORK` | refused at startup unless set |
 
 Session output buffers are also bounded, and idle sessions (`RELAY_SHELL_SESSION_IDLE_TIMEOUT`,
@@ -271,9 +282,10 @@ no network).
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) covers scope, branch naming, the local loop and review of
 security-sensitive changes; [`docs/runbook.md`](docs/runbook.md) holds the audit, review and
-validation procedures and the backlog. AI agents follow [`AGENTS.md`](AGENTS.md) (with
-[`CLAUDE.md`](CLAUDE.md) for Claude). Participation is governed by the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+validation procedures, and [`BACKLOG.md`](BACKLOG.md) lists the open findings. In the guides,
+a "Not in vX.Y.Z" label marks what the latest release does not contain. AI agents follow
+[`AGENTS.md`](AGENTS.md) (with [`CLAUDE.md`](CLAUDE.md) for Claude). Participation is governed by
+the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

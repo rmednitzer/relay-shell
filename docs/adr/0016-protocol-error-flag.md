@@ -12,6 +12,8 @@
   the relay-written `[exit unknown]`, so remote output is never prefix-scanned as relay text,
   and the no-hosts results of `ssh_check`, `ssh_fanout` and `ssh_keyscan` became
   `[ERROR: no hosts ...]`, so they carry the flag (decision 1). See UCA-2 / SC-2.
+- Note (2026-12-24): an `operation_confirm` call that arms nothing does not carry the flag
+  that decision 1 asks for. Tracked as A24-R8 in `BACKLOG.md`.
 
 ## Context
 
@@ -78,25 +80,25 @@ continue or stop after a call. Feedback: the result text and the `isError` flag.
   (→ L-1). H-2: the flag disagrees with what happened: remote output is read as the relay's
   own failure text, or a call that did nothing reads as completed (→ L-1).
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): the client re-issues a mutation after a call that is
-    flagged as an error but did have effects (a timeout with outcome unknown, a contained
-    error after partial work) (H-1).
-  - UCA-2 (provided unsafely): the client treats an SSH command whose output begins
-    `[ERROR: ` or `[TIMEOUT after ` as failed when no exit status arrived, or a `ssh_fanout`
-    with no hosts as a completed run, and retries or moves on accordingly (H-2).
+    - UCA-1 (provided unsafely): the client re-issues a mutation after a call that is
+      flagged as an error but did have effects (a timeout with outcome unknown, a contained
+      error after partial work) (H-1).
+    - UCA-2 (provided unsafely): the client treats an SSH command whose output begins
+      `[ERROR: ` or `[TIMEOUT after ` as failed when no exit status arrived, or a `ssh_fanout`
+      with no hosts as a completed run, and retries or moves on accordingly (H-2).
 - **Constraints.**
-  - SC-1 (UCA-1): the flag is never described as "no effect"; the text that says
-    "outcome unknown" is preserved byte-for-byte next to it. `docs/tools.md` (Errors)
-    carries the wording. Verified by `tests/test_tool_error_flag.py`, which pins the flag
-    per outcome, the unchanged text, concurrent isolation
-    (`test_concurrent_calls_keep_their_own_flag`) and the wire format
-    (`test_flag_reaches_the_wire`).
-  - SC-2 (UCA-2, added 2026-12-15): every result the runner reads for a failure prefix starts
-    with text the relay wrote: `[exit N]`, `[exit unknown]` (an SSH command whose exit status
-    never arrived; not flagged) or a documented failure string. A call that did no work
-    because it had no hosts says `[ERROR: no hosts ...]` and is flagged. Verified by
-    `tests/test_partial_output.py` (`test_ssh_exec_without_exit_status_is_never_read_as_relay_text`,
-    `test_no_hosts_is_a_flagged_error`).
+    - SC-1 (UCA-1): the flag is never described as "no effect"; the text that says
+      "outcome unknown" is preserved byte-for-byte next to it. `docs/tools.md` (Errors)
+      carries the wording. Verified by `tests/test_tool_error_flag.py`, which pins the flag
+      per outcome, the unchanged text, concurrent isolation
+      (`test_concurrent_calls_keep_their_own_flag`) and the wire format
+      (`test_flag_reaches_the_wire`).
+    - SC-2 (UCA-2, added 2026-12-15): every result the runner reads for a failure prefix starts
+      with text the relay wrote: `[exit N]`, `[exit unknown]` (an SSH command whose exit status
+      never arrived; not flagged) or a documented failure string. A call that did no work
+      because it had no hosts says `[ERROR: no hosts ...]` and is flagged. Verified by
+      `tests/test_partial_output.py` (`test_ssh_exec_without_exit_status_is_never_read_as_relay_text`,
+      `test_no_hosts_is_a_flagged_error`).
 - **Causal scenarios.** CS-1: an agent loop maps `isError` to "nothing happened" and
   retries (UCA-1, mitigated by SC-1).
 - **Residuals.** The opposite omission (a failure reported as success, the previous
