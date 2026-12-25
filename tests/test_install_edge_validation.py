@@ -1,10 +1,16 @@
-"""A14-D6: install-edge.sh validates every value before it reaches the Caddyfile."""
+"""A14-D6: install-edge.sh validates every value before it reaches the Caddyfile.
+
+A24-D2: it also validates the Caddyfile as the account that runs Caddy, before it replaces
+the live file.
+"""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -167,3 +173,171 @@ def test_operator_file_last_assignment_wins(tmp_path: Path) -> None:
         [BASH, str(script)], env=env, capture_output=True, text=True, timeout=15, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+_STUBS = {
+    # The commands that need root or a systemd host. Each records how it was called.
+    "id": '[ "$*" = -u ] && echo 0 || exec /usr/bin/id "$@"',
+    "sleep": ":",
+    "systemctl": (
+        'echo "systemctl $*" >> "$CALLS"\n'
+        '[ "$1" != list-unit-files ] || echo "caddy.service enabled enabled"'
+    ),
+    "getent": (
+        '[ -n "$STUB_CADDY_UID" ] || exit 2\n'
+        'case "$1" in\n'
+        '    passwd) echo "caddy:x:$STUB_CADDY_UID:990:Caddy:/var/lib/caddy:/usr/sbin/nologin" ;;\n'
+        '    group) echo "caddy:x:990:" ;;\n'
+        "esac"
+    ),
+    "chown": 'echo "chown $*" >> "$CALLS"',
+    "setsid": '[ "$1" = -w ] || exit 64\nshift\nSTUB_SESSION=own exec "$@"',
+    "setpriv": (
+        '[ "$2 $3" = "--regid=990 --init-groups" ] || exit 64\n'
+        'STUB_ACCOUNT="${1#--reuid=}"; export STUB_ACCOUNT\nshift 3\nexec "$@"'
+    ),
+    # Like the real account, this one does not see what root has exported.
+    "caddy": (
+        '[ "$1" = validate ] || exit 0\n'
+        'root="${0%/bin/caddy}"\n'
+        'env > "$root/caddy-env"\ncat > "$root/caddy-input"\n'
+        'echo "validate as=${STUB_ACCOUNT:-root} session=${STUB_SESSION:-root} home=$HOME'
+        ' domain=$RELAY_SHELL_EDGE_DOMAIN" >> "$root/calls"\n'
+        '[ ! -e "$root/invalid" ]'
+    ),
+}
+
+
+@dataclass
+class Host:
+    """A directory that stands in for the root of a host with Caddy installed."""
+
+    root: Path
+
+    @property
+    def live(self) -> Path:
+        return self.root / "etc/caddy/Caddyfile"
+
+    @property
+    def access_log(self) -> Path:
+        return self.root / "var/log/caddy/relay-shell-access.log"
+
+    def install(
+        self, *, uid: int | None = 990, valid: bool = True
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the whole installer against this host; return the result and the stub calls.
+
+        ``uid`` is the user ID of the caddy account; ``None`` for a host without one.
+        """
+        calls = self.root / "calls"
+        calls.write_text("")
+        if not valid:
+            (self.root / "invalid").touch()
+        env = {
+            "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": "/nonexistent",
+            "CALLS": str(calls),
+            "STUB_CADDY_UID": "" if uid is None else str(uid),
+            "ROOT_ONLY": "synthetic value",
+            **GOOD,
+        }
+        assert BASH is not None
+        proc = subprocess.run(
+            [BASH, str(self.root / "deploy/install-edge.sh")],
+            env=env,
+            input="typed by root\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc, calls.read_text().splitlines()
+
+
+@pytest.fixture
+def host(tmp_path: Path) -> Host:
+    for sub in ("bin", "deploy", "etc/systemd/system", "var/log/caddy"):
+        (tmp_path / sub).mkdir(parents=True)
+    for name, body in _STUBS.items():
+        stub = tmp_path / "bin" / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    text = re.sub(r"(?<![\w.])/(etc|var)/", rf"{tmp_path}/\1/", SCRIPT.read_text())
+    (tmp_path / "deploy/install-edge.sh").write_text(text)
+    shutil.copyfile(SCRIPT.parent / "Caddyfile", tmp_path / "deploy/Caddyfile")
+    return Host(tmp_path)
+
+
+def test_the_caddyfile_is_validated_as_the_account_that_runs_caddy(host: Host) -> None:
+    proc, calls = host.install()
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert calls[0] == "systemctl list-unit-files caddy.service"
+    validate = "validate as=990 session=own home=/var/lib/caddy domain=relay.example.org"
+    assert [c for c in calls if c.startswith("validate")] == [validate]
+    assert calls.index(validate) < calls.index("systemctl restart caddy")
+    assert "reverse_proxy" in host.live.read_text()
+    assert not [c for c in calls if str(host.access_log) in c]  # nothing to repair
+
+
+def test_the_validation_gets_neither_the_variables_nor_the_terminal_of_root(host: Host) -> None:
+    proc, _ = host.install()
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    seen = {line.partition("=")[0] for line in (host.root / "caddy-env").read_text().splitlines()}
+    assert {"RELAY_SHELL_EDGE_DOMAIN", "RELAY_SHELL_EDGE_CLIENT_CIDRS", "HOME", "PATH"} <= seen
+    assert not seen & {"ROOT_ONLY", "CALLS"}
+    assert (host.root / "caddy-input").read_text() == ""
+
+
+def test_a_log_left_by_an_earlier_installation_is_given_to_caddy_first(host: Host) -> None:
+    host.access_log.write_text("")
+    proc, calls = host.install()
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    repair = f"chown -h caddy: {host.access_log}"
+    assert repair in calls
+    assert calls.index(repair) < next(i for i, c in enumerate(calls) if c.startswith("validate"))
+
+
+@pytest.mark.parametrize("kind", ["of caddy", "symbolic link", "hard link", "directory"])
+def test_nothing_else_in_the_place_of_the_log_changes_its_owner(host: Host, kind: str) -> None:
+    other = host.root / "other"
+    other.write_text("")
+    uid = 990
+    if kind == "of caddy":
+        host.access_log.write_text("")
+        uid = os.getuid()
+    elif kind == "symbolic link":
+        host.access_log.symlink_to(other)
+    elif kind == "hard link":
+        host.access_log.hardlink_to(other)
+    else:
+        host.access_log.mkdir()
+    proc, calls = host.install(uid=uid)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert not [c for c in calls if c.startswith("chown") and str(host.access_log) in c]
+
+
+def test_a_failed_validation_keeps_the_live_file_and_the_service(host: Host) -> None:
+    host.live.parent.mkdir()
+    host.live.write_text("# relay-shell:install-edge:managed\nlive\n")
+    proc, calls = host.install(valid=False)
+    assert proc.returncode != 0
+    assert "failed validation" in proc.stderr
+    assert host.live.read_text() == "# relay-shell:install-edge:managed\nlive\n"
+    assert [p.name for p in host.live.parent.iterdir()] == ["Caddyfile"]
+    assert "systemctl restart caddy" not in calls
+
+
+def test_a_host_without_a_caddy_account_still_installs(host: Host) -> None:
+    host.access_log.write_text("")
+    proc, calls = host.install(uid=None)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "validate as=root session=root home=/nonexistent domain=relay.example.org" in calls
+    assert not [c for c in calls if c.startswith("chown")]
+    assert host.live.exists()
+
+
+def test_the_installer_and_the_caddyfile_name_the_same_access_log() -> None:
+    named = re.findall(r"^\s*output file (\S+)", (SCRIPT.parent / "Caddyfile").read_text(), re.M)
+    declared = re.findall(r'^ACCESS_LOG="([^"]+)"', SCRIPT.read_text(), re.M)
+    assert named == declared
+    assert len(declared) == 1
