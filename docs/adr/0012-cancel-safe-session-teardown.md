@@ -216,6 +216,9 @@ of them block every later call to the host (A24-S3).
    had been replaced. Up to v0.6.0 a cancelled `ssh_forward` could leave its port open, on the relay host or on the
    remote one. `ssh_forward_close` waited for those connections, and if it was cancelled, the relay
    kept the SSH connection for good (A24-S20).
+8. A server can leave a request to open a channel unanswered. The task from point 3 then waits until
+   the connection ends. If ten such requests of callers that have left wait on one connection, the
+   next call gets a new connection, as in point 6 (A24-S21).
 
 | Unsafe control action | Constraint | Scenario and test |
 |---|---|---|
@@ -226,6 +229,7 @@ of them block every later call to the host (A24-S3).
 | UCA-14, provided unsafely: the second attempt repeats a command, or the attempts go on without end (L-1, L-2) | SC-11: only a refused channel leads to a second attempt, and there is only one | CS-21, the command was sent already: `test_a_command_that_was_sent_is_not_sent_again`, `test_an_unknown_kind_of_channel_is_not_tried_again`. CS-22, the server refuses every channel: `test_a_channel_refused_on_the_new_connection_too_is_an_error`, `test_a_call_is_tried_on_one_new_connection_only`, `test_a_server_that_opens_no_channel_keeps_its_connection`, `test_calls_in_parallel_to_such_a_server_make_one_more_connection`, `test_the_second_try_gets_the_rest_of_the_timeout` |
 | UCA-15, provided unsafely: the old connection closes, or leaves the cache, while something uses it or before there is a new one. Or it never closes (H-2, L-2) | SC-12: the old connection stays in use until there is a new one, and closes with the last session, forward or call on it | CS-23, the new login fails, is cancelled or meets a shutdown: `test_a_full_connection_stays_in_use_if_no_new_one_can_be_made`, `test_a_call_cancelled_during_the_new_login_leaves_it_to_the_others`, `test_a_call_that_the_shutdown_refuses_makes_no_new_connection`. CS-24, the old connection still has users: `test_a_full_connection_stays_open_for_its_holder`, `test_a_call_that_already_has_the_replaced_connection_holds_it`, `test_shutdown_closes_a_replaced_connection` |
 | UCA-16, not provided: a port stays open after its call has left, and no list shows it. Or a closed forward never releases its SSH connection (H-1, L-2) | SC-13: a listener that opens after its caller has left is closed. A closed local or SOCKS forward releases the SSH connection when nothing runs through it any more, a remote one when the server has answered, whatever happens to the call that closes it | CS-25, the caller leaves while the listener opens: `test_a_cancelled_remote_forward_leaves_no_port_open`, `test_a_cancelled_local_forward_leaves_no_port_open`. CS-26, connections still run through the closed forward: `test_a_closed_forward_serves_the_connections_that_it_has`, `test_the_shutdown_ends_what_runs_through_a_closed_forward`. CS-27, the server is slow to answer the close, or the call is cancelled then: `test_closing_a_remote_forward_waits_for_the_server` |
+| UCA-17, not provided: requests that the server never answers pile up on a connection after their callers have left, until memory runs out (L-2) | SC-14: a connection with ten of them gets no further call, and it closes with the last session, forward or call on it | CS-28, the server answers no request: `test_unanswered_channels_do_not_pile_up_on_a_connection`, `test_every_kind_of_unanswered_channel_counts`. CS-29, the old connection still has users: `test_a_connection_with_unanswered_channels_stays_open_for_its_holder`. CS-30, the server is only slow: `test_late_answers_make_room_on_the_connection_again` |
 
 The tests are in `tests/test_ssh_channels.py` and use a real asyncssh server on loopback. The relay
 also ran against `sshd` of OpenSSH 9.6p1 and 10.2p1 on loopback, as root and as an unprivileged
@@ -254,7 +258,8 @@ Limits of the second connection:
   forward or call, so the limits on those also bound the number of such connections. The exception
   is a connection that only serves what still runs through a closed local or SOCKS forward.
 
-A channel that the server never confirms stays until the connection closes. The `timeout` of a
+A channel that the server never confirms stays until the connection closes. Calls that wait on it at
+the same time can exceed the ten, by at most the number of calls that may run at once. The `timeout` of a
 transfer does not cover the start of the SFTP client (A24-S5). If the server closes the channel after
 it received the command but before it answered, the call reports a refused session, although the
 command may have run (A24-S10). Aborting an SFTP channel uses an internal attribute of asyncssh

@@ -450,6 +450,85 @@ async def test_session_cancelled_while_the_channel_opens_is_never_started(env: _
     assert env.state.commands == ["ok"]
 
 
+async def _abandon(env: _Env, count: int) -> asyncio.Event:
+    """Cancel ``count`` calls whose channel the server neither opens nor refuses."""
+    env.state.gate = gate = asyncio.Event()
+    for _ in range(count):
+        env.state.asked.clear()
+        task = asyncio.create_task(env.run("stuck", 60))
+        await asyncio.wait_for(env.state.asked.wait(), 3)
+        await _cancel(task)
+    env.state.gate = None  # later requests are answered, these only with the gate
+    return gate
+
+
+@pytest.fixture
+def three_abandoned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fewer than the ten sessions at which the test server refuses one, like OpenSSH."""
+    monkeypatch.setattr(sshpool, "_MAX_ABANDONED", 3, raising=False)
+
+
+@pytest.mark.usefixtures("three_abandoned")
+async def test_unanswered_channels_do_not_pile_up_on_a_connection(env: _Env) -> None:
+    gate = await _abandon(env, 2)
+    assert (await env.run("ok"))[1] == 0
+    assert len(env.state.connections) == 1 and len(env.pool._opening) == 2
+    gates = [gate, await _abandon(env, 1)]
+    # The next call gets a new connection. The old one closes, and with it what waited there.
+    assert (await env.run("ok"))[1] == 0
+    assert len(env.state.connections) == 2
+    await _until(lambda: env.state.lost == 1 and not env.pool._opening)
+    for late in gates:
+        late.set()
+    assert env.state.commands == ["ok", "ok"]
+
+
+@pytest.mark.usefixtures("three_abandoned")
+async def test_a_connection_with_unanswered_channels_stays_open_for_its_holder(env: _Env) -> None:
+    transport = await env.spawn()
+    gate = await _abandon(env, 3)
+    assert (await env.run("ok"))[1] == 0
+    assert len(env.state.connections) == 2 and env.state.lost == 0
+    await transport.write(b"still here\n")
+    await _until(lambda: "".join(env.state.received) == "still here\n")
+    await transport.aclose()
+    await _until(lambda: env.state.lost == 1 and not env.pool._opening)
+    gate.set()
+
+
+@pytest.mark.usefixtures("three_abandoned")
+async def test_late_answers_make_room_on_the_connection_again(env: _Env) -> None:
+    (await _abandon(env, 3)).set()
+    await _until(lambda: not env.pool._opening)
+    await env.assert_released()  # on the same connection
+
+
+@pytest.mark.parametrize("kind", ["run", "timeout", "session", "upload", "forward"])
+async def test_every_kind_of_unanswered_channel_counts(
+    env: _Env, tmp_path: Path, kind: str
+) -> None:
+    await env.run("ok")
+    proxy = env.state.proxy
+    assert proxy is not None
+    (entry,) = env.pool._conns.values()
+    proxy.hold()
+    if kind == "timeout":
+        assert "[TIMEOUT" in (await env.run("ok", 0.2))[0]
+    else:
+        calls: dict[str, Callable[[], Any]] = {
+            "run": lambda: env.run("ok", 60),
+            "session": env.spawn,
+            "upload": lambda: env.upload(tmp_path),
+            "forward": lambda: env.forward("R:0:127.0.0.1:9"),
+        }
+        task = asyncio.ensure_future(calls[kind]())
+        await asyncio.wait_for(proxy.held.wait(), 3)
+        await _cancel(task)
+    assert entry.abandoned == 1
+    proxy.release()
+    await _until(lambda: entry.abandoned == 0 and not env.pool._opening)
+
+
 @pytest.mark.parametrize("end", ["close_all", "dropped"])
 async def test_connection_ending_while_an_abandoned_channel_opens(env: _Env, end: str) -> None:
     env.state.gate = asyncio.Event()
