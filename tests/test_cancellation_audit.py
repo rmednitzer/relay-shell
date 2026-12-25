@@ -133,6 +133,9 @@ class _Conn:
     def is_closed(self) -> bool:
         return False
 
+    async def create_session(self, _factory: object, *a: object, **k: object) -> tuple[None, _Proc]:
+        return None, await self.create_process(*a, **k)
+
     async def create_process(self, *_a: object, **_k: object) -> _Proc:
         self.created.set()
         return self.proc

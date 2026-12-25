@@ -211,9 +211,9 @@ def test_docs_tools_md_matches_registered_set() -> None:
     """``docs/tools.md`` lists exactly the registered tool set.
 
     Drift here means a tool exists in code but has no documentation
-    (or vice versa). The contract for adding a tool documented in
-    AGENTS.md §6 and the runbook §6.1 includes this file; the check
-    is here so a missed update fails a PR rather than ships silently.
+    (or vice versa). The contract for adding a tool in runbook §6.1
+    includes this file; the check is here so a missed update fails a PR
+    rather than ships silently.
     """
     docs_tools = _extract_tools_from_docs()
     assert docs_tools == _EXPECTED, (

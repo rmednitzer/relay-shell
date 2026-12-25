@@ -8,6 +8,16 @@
   over `/etc/relay-shell/relay-shell.env`.
 - See also ADR 0021 (2026-12-14): `/healthz` and `/readyz` sit behind the edge's
   client-CIDR gate, like `/metrics`.
+- See also ADR 0023 (2026-12-24): the edge serves the OAuth paths before the client-CIDR
+  gate. The relay can limit the request rate of registration, authorization, token and
+  revocation requests. The limit is off by default.
+- Note (2026-12-24): the standalone validation command under "Operational notes" needs the
+  edge settings, which the installed Caddyfile reads from its environment:
+  `sudo caddy validate --envfile /etc/relay-shell/relay-shell-edge.env --config
+  /etc/caddy/Caddyfile --adapter caddyfile`. Run as root, it creates a missing access log with
+  root as its owner, and Caddy then does not start. [Deployment guide](../deployment.md) §4a
+  has the repair. `install-edge.sh` itself validates as the `caddy` account (A24-D2, not in
+  v0.6.0).
 - Note (2026-12-14): the shipped Caddyfile always sets `acme_ca` (Let's Encrypt unless
   `RELAY_SHELL_EDGE_ACME_CA` says otherwise), and a global `acme_ca` replaces Caddy's
   default issuer pair (Let's Encrypt with ZeroSSL fallback) with that one CA. The
@@ -92,27 +102,27 @@ Two commands cover day-to-day operation. They live here rather than in
 - **Cert issuance / renewal troubleshooting.** Caddy logs ACME activity
   to its systemd journal stream. The most useful first look:
 
-  ```bash
-  sudo journalctl -u caddy -n 200 --no-pager
-  sudo journalctl -u caddy -f          # follow during an issuance attempt
-  ```
+    ```bash
+    sudo journalctl -u caddy -n 200 --no-pager
+    sudo journalctl -u caddy -f          # follow during an issuance attempt
+    ```
 
-  ACME failures usually show as `obtain: ...` or `solve: ...` errors;
-  the message names the failing challenge (HTTP-01) and the upstream
-  reason (rate limit, DNS, port 80 unreachable). Switch to the LE
-  staging directory via `RELAY_SHELL_EDGE_ACME_CA` (see
-  `deployment.md` §4a) while reproducing; production rate limits are
-  unforgiving.
+    ACME failures usually show as `obtain: ...` or `solve: ...` errors;
+    the message names the failing challenge (HTTP-01) and the upstream
+    reason (rate limit, DNS, port 80 unreachable). Switch to the LE
+    staging directory via `RELAY_SHELL_EDGE_ACME_CA` (see
+    `deployment.md` §4a) while reproducing; production rate limits are
+    unforgiving.
 
 - **Caddyfile drift / validation.** A misconfigured Caddyfile fails
   closed at service-start. Validate before pushing:
 
-  ```bash
-  sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-  ```
+    ```bash
+    sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    ```
 
-  `install-edge.sh` runs this before swapping the file; run it standalone
-  after a later config change (a new CIDR, a header edit). Pair with
-  `relay-shell --verify-deploy` (see `deployment.md` §10) for a byte-for-byte
-  comparison against the shipped template when the question is whether someone
-  hand-edited the file.
+    `install-edge.sh` runs this before swapping the file; run it standalone
+    after a later config change (a new CIDR, a header edit). Pair with
+    `relay-shell --verify-deploy` (see `deployment.md` §10) for a byte-for-byte
+    comparison against the shipped template when the question is whether someone
+    hand-edited the file.

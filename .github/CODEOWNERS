@@ -23,6 +23,7 @@
 /src/relay_shell/seccomp.py             @rmednitzer
 /src/relay_shell/broker.py              @rmednitzer
 /src/relay_shell/binding.py             @rmednitzer
+/src/relay_shell/shellsyntax.py         @rmednitzer
 /src/relay_shell/approval.py            @rmednitzer
 /src/relay_shell/sshpool.py             @rmednitzer
 /src/relay_shell/verifier.py            @rmednitzer

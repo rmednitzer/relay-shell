@@ -72,17 +72,17 @@ uniformly.
   list and classifier already gate centrally.
 
 - **The flow (three audited steps on the normal stream).**
-  1. **plan**: a Tier-3 call with no armed confirmation returns
-     `[CONFIRM REQUIRED tier 3 …: call operation_confirm(token="…") then
-     re-issue this exact call within Ns.]` and is audited with
-     `action=confirm_plan`. `work()` does **not** run, so there is no side effect.
-  2. **arm**: a new `operation_confirm(token)` MCP tool marks that token
-     armed. It is Tier 0 (it mutates only ephemeral broker state and authorizes
-     nothing on its own); its audit record carries only a non-replayable token
-     *fingerprint*, never the raw token.
-  3. **execute**: re-issuing the *exact* same call finds the armed token,
-     burns it (single-use), and proceeds to `work()`; the executed record is
-     tagged `action=confirm_execute`.
+    1. **plan**: a Tier-3 call with no armed confirmation returns
+       `[CONFIRM REQUIRED tier 3 …: call operation_confirm(token="…") then
+       re-issue this exact call within Ns.]` and is audited with
+       `action=confirm_plan`. `work()` does **not** run, so there is no side effect.
+    2. **arm**: a new `operation_confirm(token)` MCP tool marks that token
+       armed. It is Tier 0 (it mutates only ephemeral broker state and authorizes
+       nothing on its own); its audit record carries only a non-replayable token
+       *fingerprint*, never the raw token.
+    3. **execute**: re-issuing the *exact* same call finds the armed token,
+       burns it (single-use), and proceeds to `work()`; the executed record is
+       tagged `action=confirm_execute`.
 
 - **Additive record shape.** The audit record gains one optional `action`
   field, written only when non-empty (exactly like `request_id`/`client_id`).

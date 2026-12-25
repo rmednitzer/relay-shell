@@ -18,8 +18,9 @@ import pytest
 
 from relay_shell import sshpool
 from relay_shell.config import Settings
+from relay_shell.errors import SessionError
 from relay_shell.inventory import Inventory
-from relay_shell.sshpool import SshPool
+from relay_shell.sshpool import _MAX_PENDING_WRITE, SshPool, SshProcessTransport
 
 
 class _MockConn:
@@ -270,6 +271,11 @@ class _GatedConn(_MockConn):
     def __init__(self, gate: asyncio.Event) -> None:
         super().__init__()
         self._gate = gate
+
+    async def create_session(
+        self, _factory: object, *a: object, **k: object
+    ) -> tuple[None, _GatedProc]:
+        return None, await self.create_process(*a, **k)
 
     async def create_process(self, *_a: object, **_k: object) -> _GatedProc:
         return _GatedProc(self._gate)
@@ -534,6 +540,11 @@ class _ProcConn(_MockConn):
         super().__init__()
         self.proc = _FakeProc()
 
+    async def create_session(
+        self, _factory: object, *a: object, **k: object
+    ) -> tuple[None, _FakeProc]:
+        return None, await self.create_process(*a, **k)
+
     async def create_process(self, *_a: object, **_k: object) -> _FakeProc:
         return self.proc
 
@@ -724,6 +735,11 @@ class _BulkConn(_MockConn):
         self._out = out_total
         self._err = err_total
 
+    async def create_session(
+        self, _factory: object, *a: object, **k: object
+    ) -> tuple[None, _BulkProc]:
+        return None, await self.create_process(*a, **k)
+
     async def create_process(self, *_a: object, **_k: object) -> _BulkProc:
         return _BulkProc(self._out, self._err)
 
@@ -805,36 +821,69 @@ async def test_cancelled_connect_owner_does_not_cancel_waiters(
     await pool.close_all()
 
 
+class _Stdin:
+    """The parts of an asyncssh ``SSHWriter`` that the transport uses. The size of its write
+    buffer is known only to its channel (tests/test_ssh_channels.py has a real one)."""
+
+    def __init__(self, pending: int = 0, error: Exception | None = None) -> None:
+        self.channel = SimpleNamespace(get_write_buffer_size=lambda: pending)
+        self.error = error
+        self.closing = False
+        self.written: list[bytes] = []
+
+    def is_closing(self) -> bool:
+        return self.closing
+
+    def write(self, data: bytes) -> None:
+        if self.closing:
+            raise BrokenPipeError("Channel not open for sending")
+        self.written.append(data)
+
+    async def drain(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+async def test_ssh_process_transport_says_that_a_closed_channel_took_nothing() -> None:
+    stdin = _Stdin()
+    stdin.closing = True
+    transport = SshProcessTransport(SimpleNamespace(stdin=stdin))
+    with pytest.raises(SessionError, match="nothing was sent"):
+        await transport.write(b"ls\n")
+    assert stdin.written == []
+
+
 async def test_ssh_process_transport_refuses_unbounded_input_buffering() -> None:
-    from relay_shell.errors import SessionError
-    from relay_shell.sshpool import _MAX_PENDING_WRITE, SshProcessTransport
-
-    class _Stdin:
-        def __init__(self, pending: int) -> None:
-            self.pending = pending
-            self.written: list[bytes] = []
-
-        def get_write_buffer_size(self) -> int:
-            return self.pending
-
-        def write(self, data: bytes) -> None:
-            self.written.append(data)
-
-        async def drain(self) -> None:
-            return None
-
-    class _Proc:
-        def __init__(self, stdin: _Stdin) -> None:
-            self.stdin = stdin
-
-    healthy = _Stdin(0)
-    await SshProcessTransport(_Proc(healthy)).write(b"ls\n")  # type: ignore[arg-type]
+    healthy = _Stdin(_MAX_PENDING_WRITE)
+    await SshProcessTransport(SimpleNamespace(stdin=healthy)).write(b"ls\n")
     assert healthy.written == [b"ls\n"]
 
     stuck = _Stdin(_MAX_PENDING_WRITE + 1)
-    with pytest.raises(SessionError, match="not reading input"):
-        await SshProcessTransport(_Proc(stuck)).write(b"more\n")  # type: ignore[arg-type]
+    with pytest.raises(SessionError, match=r"not reading input .* nothing was sent"):
+        await SshProcessTransport(SimpleNamespace(stdin=stuck)).write(b"more\n")
     assert stuck.written == []
+
+
+@pytest.mark.parametrize(
+    "error", [BrokenPipeError(), TimeoutError(), asyncssh.ConnectionLost("Connection lost")]
+)
+async def test_ssh_process_transport_reports_text_that_a_closing_channel_drops(
+    error: Exception,
+) -> None:
+    stdin = _Stdin(error=error)
+    transport = SshProcessTransport(SimpleNamespace(stdin=stdin))
+    await transport.write(b"ls\n")
+    stdin.closing = True
+    with pytest.raises(SessionError, match="part of it may be lost"):
+        await transport.drain()
+
+
+async def test_ssh_process_transport_leaves_text_queued_for_a_slow_remote() -> None:
+    stdin = _Stdin(error=TimeoutError())
+    transport = SshProcessTransport(SimpleNamespace(stdin=stdin))
+    await transport.write(b"ls\n")
+    await transport.drain()
+    assert stdin.written == [b"ls\n"]
 
 
 # --- A14-R3: a caller must not be able to downgrade host-key verification ---
@@ -879,6 +928,9 @@ async def test_per_call_downgrade_is_refused_when_weaker_is_disallowed(
         return _MockConn()
 
     monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "known_hosts").touch()  # strict reads it before it connects
     pool = _pool_with(tmp_path, ssh_known_hosts=server_default, ssh_allow_weaker_known_hosts=False)
     if refused:
         with pytest.raises(RelayError, match="would weaken the server default"):

@@ -1,11 +1,14 @@
 """asyncssh-backed connection pool, SFTP, port forwarding, and a PTY adapter.
 
 Cache keys include the resolved host, user, port, host-key verification
-mode, identity file and jump host. AsyncSSH reads ``ssh_config`` for
-``ProxyJump`` and other per-host options. Explicit arguments override it.
+mode, identity file, jump host and host key alias. AsyncSSH reads
+``ssh_config`` for ``ProxyJump`` and other per-host options. Explicit
+arguments override it.
 The ``known_hosts`` policy is explicit:
 ``strict`` (verify against the known_hosts file), ``ignore`` (no verification),
-or ``accept-new`` (trust-on-first-use, persisted to the known_hosts file).
+or ``accept-new`` (trust-on-first-use, persisted to the known_hosts file). Under
+``accept-new`` AsyncSSH decides which name and port are verified, and the relay
+judges first contact by that name, from one snapshot of the file.
 
 A remote command or transfer that times out, or whose connection fails after the
 command was sent, is reported as "outcome unknown" (a ``[TIMEOUT after Ns]``
@@ -19,8 +22,9 @@ import asyncio
 import contextlib
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +45,23 @@ _KNOWN_HOSTS_MODES = frozenset({"strict", "accept-new", "ignore"})
 _KNOWN_HOSTS_WEAKNESS = {"strict": 0, "accept-new": 1, "ignore": 2}
 # How long `run` waits for the channel to close after both output streams hit EOF.
 _WAIT_CLOSED_TIMEOUT = 5.0
+# How long closing a session waits for the remote program to end after TERM.
+_CLOSE_TIMEOUT = 5.0
+# Removes the host certificate algorithms from AsyncSSH's offer, so a server presents
+# its plain key.
+_PLAIN_HOST_KEY_ALGS = "-*-cert-v01@openssh.com"
+# AsyncSSH refuses a certificate signed with such an algorithm (ssh-rsa, SHA-1) before it
+# asks the client about the CA, so only the error text tells this case apart.
+_REFUSED_CA_ALGORITHM = "Host CA signature algorithm not allowed"
+# The server opened no channel. With AsyncSSH's own OPEN_REQUEST_* codes it did, and the
+# command that it then refused may even have run (A24-S10).
+_CHANNEL_REFUSED = frozenset(
+    {
+        asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED,
+        asyncssh.OPEN_CONNECT_FAILED,
+        asyncssh.OPEN_RESOURCE_SHORTAGE,
+    }
+)
 # ssh_spawn stdin back-pressure: bound the local write buffer and the wait for it to drain.
 _MAX_PENDING_WRITE = 1 << 20
 # Appended to every SSH timeout string. A timeout is not a result: the remote side may
@@ -98,16 +119,23 @@ def _conn_key(
     mode: str = "",
     key_path: str = "",
     jump: str = "",
+    alias: str = "",
 ) -> str:
     """Cache identity of a connection.
 
     Everything that decides *who we are talking to* or *who we are* must be in
     the key, otherwise a later call asking for stricter verification, another
     identity key or another jump host silently reuses a connection established
-    under weaker or different terms. The connect timeout is excluded: it does
-    not change the peer.
+    under weaker or different terms. An unset port stays unset: ``ssh_config`` may
+    choose another than 22. An ``ssh_config`` alias counts, because its ``HostKeyAlias``
+    decides which key is expected. The connect timeout is excluded: it does not change
+    the peer.
     """
-    return f"{user or ''}@{host}:{port or 22}|{mode}|{key_path}|{jump}"
+    return f"{user or ''}@{host}:{port or ''}|{mode}|{key_path}|{jump}|{alias}"
+
+
+# A known_hosts line cannot hold such a name, or it would mean other hosts too.
+_NOT_A_HOST_FIELD = re.compile(r"[\s,*?!|/]|\A[@#]")
 
 
 def _known_host_pattern(hostname: str, port: int | None) -> str:
@@ -115,31 +143,119 @@ def _known_host_pattern(hostname: str, port: int | None) -> str:
     return hostname if not port or port == 22 else f"[{hostname}]:{port}"
 
 
-def _host_is_known(path: str, hostname: str, port: int | None) -> bool:
-    """True if ``path`` already holds a key (or CA) entry for ``hostname:port``.
+class _KnownHosts(asyncssh.SSHKnownHosts):
+    """One reading of a known_hosts file, used to verify and to judge first contact.
 
-    Fails closed: a known_hosts file that exists but cannot be read or parsed is
-    reported as "known", so the caller verifies strictly against it and the
-    connection is refused instead of silently trusting a new key.
+    AsyncSSH looks a host up under the name that ``ssh_config`` chooses, for example the
+    ``HostKeyAlias``. While that name has no entry, one for ``dialled``, the name the
+    relay connects to, still counts: v0.6.0 knew and recorded only that one.
     """
-    kh = Path(path)
-    if not kh.is_file():
-        return False
-    try:
-        matched = asyncssh.read_known_hosts(str(kh)).match(hostname, "", port or 22)
-        if matched[0] or matched[1]:
+
+    def __init__(self, text: str, dialled: str, *, strict: bool = False) -> None:
+        super().__init__(text)
+        self._lines = text.splitlines()
+        self._dialled = dialled
+        self._strict = strict
+        # The name, address and port AsyncSSH last looked up.
+        self._looked_up: tuple[str, str, int | None] | None = None
+
+    def _listed_as(self, host: str, port: int | None) -> str | None:
+        """The name whose entries decide about ``host``, or None if it is new."""
+        for name in (host, self._dialled):
+            if self._lists(name, port):
+                return name
+        return None
+
+    def has_entry(self, host: str, port: int | None) -> bool:
+        return self._listed_as(host, port) is not None
+
+    def _lists(self, hostname: str, port: int | None) -> bool:
+        """True if there is a key or CA entry for this name and port.
+
+        A line that only revokes a key does not make a host known: AsyncSSH refuses
+        that key itself, and any other key is a first contact.
+        """
+        matched = super().match(hostname, "", port or 22)
+        if matched[0] or matched[1] or matched[3] or matched[5]:
             return True
-        # asyncssh silently skips an entry whose key field is corrupt, so a
-        # damaged entry for this host would look "unknown". Treat a textual
-        # host-field match as known too, so the strict path fails.
-        pattern = _known_host_pattern(hostname, port)
-        for line in kh.read_text(encoding="utf-8").splitlines():
-            fields = line.split()
-            if fields and not fields[0].startswith("#") and pattern in fields[0].split(","):
+        # AsyncSSH silently skips an entry whose key field is corrupt, so a damaged
+        # entry for this host would look unknown. Its host field still counts.
+        names = {hostname, _known_host_pattern(hostname, port)}
+        for line in self._lines:
+            fields = line.removeprefix("@cert-authority").split()
+            if fields and names.intersection(fields[0].split(",")):
                 return True
-    except Exception:  # noqa: BLE001 - unreadable file: fail closed
+        return False
+
+    def match(self, host: str, addr: str, port: int | None) -> Any:
+        """AsyncSSH's lookup, under the name that decides.
+
+        An old entry for a reused address must neither vouch for a name nor block it, so the
+        address counts only in ``strict`` mode, while no name has an entry. A revocation is
+        kept whether it is for the host, ``dialled`` or the address, with the port or without.
+        """
+        self._looked_up = (host, addr, port)
+        name = self._listed_as(host, port)
+        by_address = self._strict and name is None
+        found = list(super().match(name or host, addr if by_address else "", port))
+        if name == host and found[1] and not found[0]:
+            # An authority for the alias does not replace the key recorded for ``dialled``.
+            found[0] = super().match(self._dialled, "", port)[0]
+        for other in (host, self._dialled):
+            for where in (port, None):
+                revoked = super().match(other, addr, where)
+                for kind in (2, 4, 6):
+                    found[kind] = [*found[kind], *revoked[kind]]
+        return tuple(found)
+
+    def unrestricted_new_host(self) -> bool:
+        """True if the name last looked up has no entry and no revoked key applies to it."""
+        if self._looked_up is None:
+            return False
+        host, addr, port = self._looked_up
+        return not self.has_entry(host, port) and not self.match(host, addr, port)[2]
+
+
+def _read_known_hosts(path: str, dialled: str, *, strict: bool = False) -> _KnownHosts:
+    """Parse ``path``. A failure refuses the connection.
+
+    Without a file every host is new in ``accept-new`` mode, so it reads as empty there.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if strict:
+            raise
+        text = ""
+    return _KnownHosts(text, dialled, strict=strict)
+
+
+class _FirstContactClient(asyncssh.SSHClient):
+    """Accepts an untrusted host key only for a name and port with no entry."""
+
+    def __init__(self, known: _KnownHosts) -> None:
+        self._known = known
+        # The name and port AsyncSSH verified, once it accepted a new key for them.
+        self.first_contact: tuple[str, int] | None = None
+        self.refused_certificate = False
+        self.connected_at = time.monotonic()
+
+    def connection_made(self, conn: asyncssh.SSHClientConnection) -> None:
+        self.connected_at = time.monotonic()
+
+    def validate_host_public_key(
+        self, host: str, addr: str, port: int, key: asyncssh.SSHKey
+    ) -> bool:
+        if self._known.has_entry(host, port):
+            return False
+        self.first_contact = (host, port)
         return True
-    return False
+
+    def validate_host_ca_key(self, host: str, addr: str, port: int, key: asyncssh.SSHKey) -> bool:
+        # An unknown CA is never trusted. On first contact the caller connects again
+        # and records the plain key, as OpenSSH falls back to it.
+        self.refused_certificate = not self._known.has_entry(host, port)
+        return False
 
 
 def _append_known_host(hostname: str, algo: str, b64: str, port: int | None = None) -> None:
@@ -147,11 +263,76 @@ def _append_known_host(hostname: str, algo: str, b64: str, port: int | None = No
     kh = Path(_known_hosts_path())
     kh.parent.mkdir(parents=True, exist_ok=True)
     existing = kh.read_text(encoding="utf-8") if kh.is_file() else ""
-    if b64 not in existing:
-        # A final line without a newline would fuse with the new entry and corrupt both.
-        sep = "\n" if existing and not existing.endswith("\n") else ""
-        with kh.open("a", encoding="utf-8") as fh:
-            fh.write(f"{sep}{_known_host_pattern(hostname, port)} {algo} {b64}\n")
+    pattern = _known_host_pattern(hostname, port)
+    for line in existing.splitlines():
+        fields = line.split()
+        # The same key under another name does not cover this host.
+        if len(fields) >= 3 and pattern in fields[0].split(",") and fields[1:3] == [algo, b64]:
+            return
+    # A final line without a newline would fuse with the new entry and corrupt both.
+    sep = "\n" if existing and not existing.endswith("\n") else ""
+    with kh.open("a", encoding="utf-8") as fh:
+        fh.write(f"{sep}{pattern} {algo} {b64}\n")
+
+
+def _close_channel(proc: Any) -> None:
+    """Close a process's channel now, without awaiting anything."""
+    # abort() first: close() alone waits until queued input was sent, which never
+    # happens when the remote side has stopped reading.
+    with contextlib.suppress(Exception):
+        proc.channel.abort()
+    with contextlib.suppress(Exception):
+        proc.close()
+
+
+def _terminate_and_close(proc: Any) -> None:
+    with contextlib.suppress(Exception):
+        proc.terminate()
+    _close_channel(proc)
+
+
+def _abort_sftp(client: Any) -> None:
+    """Close an SFTP client's channel now, without waiting for the server."""
+    # AsyncSSH has no public handle on this channel. A no-op once it is closed.
+    with contextlib.suppress(Exception):
+        client._handler._writer.channel.abort()
+
+
+def _release_if_opened[T](release: Callable[[T], None], task: asyncio.Task[T]) -> None:
+    if not task.cancelled() and task.exception() is None:
+        release(task.result())
+
+
+class _ChannelOwner:
+    """Closes a process channel whose caller left before it was handed over."""
+
+    def __init__(self, entry: _ConnEntry | None) -> None:
+        self.entry = entry
+        self.abandoned = False
+        self.proc: _OwnedProcess | None = None
+
+    def abandon(self) -> None:
+        self.abandoned = True
+        if self.proc is not None:
+            _terminate_and_close(self.proc)
+
+
+class _OwnedProcess(asyncssh.SSHClientProcess[bytes]):
+    """Reports itself to its owner as soon as the server confirms the channel."""
+
+    def __init__(self, owner: _ChannelOwner) -> None:
+        super().__init__()
+        self._owner = owner
+
+    def connection_made(self, chan: Any) -> None:
+        super().connection_made(chan)
+        self._owner.proc = self
+        if self._owner.entry is not None:
+            self._owner.entry.served = True
+        # Confirmed after the caller left. Closing here, before the command is
+        # requested, means it never runs.
+        if self._owner.abandoned:
+            chan.abort()
 
 
 class _OwnerCancelled(Exception):
@@ -166,8 +347,8 @@ class ForwardHandle:
     listen_port: int
     target: str
     listener: Any
-    # Cache entry this forward pins; released in close_forward so the idle reaper
-    # cannot evict a connection while a forward still listens on it.
+    # Cache entry this forward pins; released in _end_forward so the idle reaper
+    # cannot evict a connection while a forward is in use.
     entry: _ConnEntry | None = None
 
 
@@ -181,6 +362,10 @@ class _ConnEntry:
     # idle reaper never evicts an entry with pins > 0: a long-lived holder connects
     # once and drives channels directly, never refreshing last_used.
     pins: int = 0
+    # The server has opened a channel on it.
+    served: bool = False
+    # Another connection replaced it in the cache. The last holder closes it.
+    retired: bool = False
 
 
 class SshProcessTransport:
@@ -199,26 +384,33 @@ class SshProcessTransport:
         # build a bare transport around a fake process).
         self._pool = pool
         self._entry = entry
+        self._closing = False
 
     async def write(self, data: bytes) -> None:
         stdin = self._p.stdin
         # A remote that stops reading must not let session_send grow the local
         # write buffer without bound (max_input only caps a single call).
-        try:
-            pending = stdin.get_write_buffer_size()
-        except Exception:  # noqa: BLE001 - not every stdin double reports it
-            pending = 0
+        pending = stdin.channel.get_write_buffer_size()
         if pending > _MAX_PENDING_WRITE:
             raise SessionError(
-                f"remote is not reading input ({pending} bytes pending); "
-                "close the session or wait for it to drain"
+                f"the remote is not reading input ({pending} bytes pending); nothing was sent. "
+                "Wait until it reads, or close the session"
             )
-        with contextlib.suppress(Exception):
+        try:
             stdin.write(data)
-        # A drain timeout leaves the data queued (the cap above stops further growth);
-        # a closed channel drops the input, as before.
-        with contextlib.suppress(Exception):
+        except OSError as exc:  # the channel is closed
+            raise SessionError("the session ended; nothing was sent") from exc
+
+    async def drain(self) -> None:
+        stdin = self._p.stdin
+        try:
             await asyncio.wait_for(stdin.drain(), _DRAIN_TIMEOUT)
+        except (OSError, asyncssh.Error) as exc:  # a timeout, or the channel closed
+            if self._closing or stdin.is_closing():  # it drops what it has not sent
+                raise SessionError(
+                    "the session ended while the text was being sent; part of it may be lost"
+                ) from exc
+            # The rest stays queued (the cap in `write` stops further growth).
 
     def resize(self, cols: int, rows: int) -> None:
         with contextlib.suppress(Exception):
@@ -246,14 +438,16 @@ class SshProcessTransport:
             sink(data if isinstance(data, bytes) else str(data).encode("utf-8", "replace"))
 
     async def aclose(self) -> None:
+        self._closing = True
         try:
             with contextlib.suppress(Exception):
                 self._p.terminate()
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._p.wait_closed(), 5)
+                await asyncio.wait_for(self._p.wait_closed(), _CLOSE_TIMEOUT)
         finally:
-            # Even if terminate/wait_closed raised: a session that fails to close
-            # cleanly must not pin its connection against the idle reaper forever.
+            # Whatever happened above, a program that ignores TERM must not keep its
+            # channel, and the session must not stay pinned against the idle reaper.
+            _close_channel(self._p)
             if self._pool is not None:
                 await self._pool._unpin(self._entry)
 
@@ -268,7 +462,14 @@ class SshPool:
     # one target share a single ``asyncssh.connect``. Otherwise both would miss the
     # cache and dial, and the second would silently leak the first connection.
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    # Connections that were replaced while something still ran on them. Each has at least
+    # one holder, so the limits on calls, sessions and forwards bound them too.
+    _retired: list[_ConnEntry] = field(default_factory=list)
+    _closings: int = field(default=0, init=False)  # how often close_all was called
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Channel openings, file copies and closings of forwards in progress. They can outlive a
+    # cancelled caller: an opening is still closed once the server confirms it.
+    _opening: set[asyncio.Task[Any]] = field(default_factory=set)
     _next_sweep: float = field(default=0.0, init=False)
 
     async def _sweep_conns(self, requested: str | None = None) -> None:
@@ -329,13 +530,13 @@ class SshPool:
         return evictable[:overflow]
 
     async def _pin(self, conn: Any) -> _ConnEntry | None:
-        """Pin the cached entry backing ``conn`` against idle eviction.
+        """Pin the entry backing ``conn`` against idle eviction.
 
-        Returns the entry (pass it to :meth:`_unpin`) or ``None`` if ``conn`` is
-        not the cached connection, which the reaper cannot touch anyway.
+        Returns the entry (pass it to :meth:`_unpin`) or ``None`` if the pool no
+        longer knows ``conn``, so the reaper cannot touch it anyway.
         """
         async with self._lock:
-            for entry in self._conns.values():
+            for entry in (*self._conns.values(), *self._retired):
                 if entry.conn is conn:
                     entry.pins += 1
                     entry.last_used = time.monotonic()
@@ -344,38 +545,69 @@ class SshPool:
 
     async def _unpin(self, entry: _ConnEntry | None) -> None:
         """Release a pin taken by :meth:`_pin` (a no-op for ``None``)."""
+        # No lock and no await: a caller that is cancelled again during cleanup
+        # must still release its pin.
         if entry is None:
             return
-        async with self._lock:
-            if entry.pins > 0:
-                entry.pins -= 1
-            entry.last_used = time.monotonic()
+        if entry.pins > 0:
+            entry.pins -= 1
+        entry.last_used = time.monotonic()
+        if entry.retired and entry.pins == 0:
+            self._retired = [other for other in self._retired if other is not entry]
+            with contextlib.suppress(Exception):
+                entry.conn.close()
 
     @contextlib.asynccontextmanager
-    async def _pinned(self, conn: Any) -> AsyncIterator[None]:
-        """Pin ``conn``'s cache entry for a scoped operation (``run`` / SFTP
-        transfer). Long-lived holders (sessions, forwards) pin explicitly and
-        release on their own close.
+    async def _pinned(self, conn: Any) -> AsyncIterator[_ConnEntry | None]:
+        """Pin ``conn``'s cache entry for a scoped operation. Long-lived holders
+        (sessions, forwards) take a pin of their own and release it on their own close.
         """
         entry = await self._pin(conn)
         try:
-            yield
+            yield entry
         finally:
             await self._unpin(entry)
 
-    def _known_hosts_arg(self, mode: str, known: bool = False) -> object:
-        """asyncssh ``known_hosts`` argument for ``mode``.
+    async def _with_connection[T](
+        self,
+        target: str,
+        connect_kwargs: dict[str, Any],
+        use: Callable[[Any, _ConnEntry | None], Awaitable[T]],
+    ) -> T:
+        """Run ``use`` with the connection to ``target``, pinned until it returns.
 
-        ``accept-new`` is trust-on-first-use: a host with no entry connects
-        unverified and is then recorded, but a host that already has an entry
-        (``known=True``) is verified strictly, so a changed key is refused.
+        ``use`` opens one channel. If the server refuses it, ``use`` runs once more on a new
+        connection. That repeats no effect: nothing is sent on a channel before the server
+        has opened it. OpenSSH keeps a session slot until the remote program ends, also when
+        its channel is closed, so programs that outlive their calls can fill a connection.
+        """
+        closings = self._closings
+        conn = await self.connect(target, **connect_kwargs)
+        async with self._pinned(conn) as entry:
+            try:
+                return await use(conn, entry)
+            except asyncssh.ChannelOpenError as exc:
+                # A server that opened no channel on it would refuse a new one as well. With
+                # other holders it can have opened one: an SFTP client tells that late.
+                unused = entry is not None and not entry.served and entry.pins == 1
+                if exc.code not in _CHANNEL_REFUSED or unused or closings != self._closings:
+                    raise
+            # Until there is a new one, the old one stays in the cache.
+            conn = await self.connect(target, **connect_kwargs, instead_of=conn)
+        async with self._pinned(conn) as entry:
+            return await use(conn, entry)
+
+    async def _known_hosts_arg(self, mode: str, host: str) -> _KnownHosts | None:
+        """asyncssh ``known_hosts`` argument for ``strict`` and ``ignore``.
+
+        For ``accept-new`` see :meth:`_connect_accept_new`.
         """
         if mode not in _KNOWN_HOSTS_MODES:
             allowed = ", ".join(repr(v) for v in sorted(_KNOWN_HOSTS_MODES))
             raise ValueError(f"known_hosts must be one of {allowed}")
-        if mode == "strict" or (mode == "accept-new" and known):
-            return _known_hosts_path()
-        return None
+        if mode != "strict":
+            return None
+        return await asyncio.to_thread(_read_known_hosts, _known_hosts_path(), host, strict=True)
 
     async def _persist_host_key(self, conn: Any, hostname: str, port: int | None = None) -> None:
         try:
@@ -389,6 +621,47 @@ class SshPool:
         except Exception:  # noqa: BLE001 - host-key persistence is best-effort
             return
 
+    async def _connect_accept_new(self, host: str, opts: dict[str, Any]) -> Any:
+        """Trust on first use: verify a known host, accept and record a new one."""
+        known = await asyncio.to_thread(_read_known_hosts, _known_hosts_path(), host)
+
+        async def _attempt(client: _FirstContactClient, options: dict[str, Any]) -> Any:
+            return await asyncssh.connect(
+                host, known_hosts=known, client_factory=lambda: client, **options
+            )
+
+        client = _FirstContactClient(known)
+        try:
+            conn = await _attempt(client, opts)
+        except asyncssh.HostKeyNotVerifiable as exc:
+            # A revoked key could be the CA behind the refused algorithm, so any
+            # revocation that applies to the name keeps the refusal.
+            weak_ca = str(exc).startswith(_REFUSED_CA_ALGORITHM)
+            if not (client.refused_certificate or (weak_ca and known.unrestricted_new_host())):
+                raise
+            # What the first attempt left of the connect timeout. AsyncSSH applies it after
+            # it has read ssh_config, so a slow ``Match exec`` does not count. 0 is no limit.
+            left = opts["connect_timeout"] - (time.monotonic() - client.connected_at)
+            client = _FirstContactClient(known)
+            plain = {
+                **opts,
+                "server_host_key_algs": _PLAIN_HOST_KEY_ALGS,
+                "connect_timeout": max(left, 0.001),
+            }
+            conn = await _attempt(client, plain)
+        if client.first_contact is not None:
+            name, port = client.first_contact
+            # ``ssh`` looks a HostKeyAlias up without the port, so record it that way.
+            aliased = bool(getattr(conn, "_host_key_alias", None))
+            if aliased and _NOT_A_HOST_FIELD.search(name):
+                name, aliased = host, False  # an entry for this name counts as well
+            try:
+                await self._persist_host_key(conn, name, None if aliased else port)
+            except BaseException:
+                conn.close()  # the caller never receives it, so nothing else would
+                raise
+        return conn
+
     async def connect(
         self,
         target: str,
@@ -399,7 +672,12 @@ class SshPool:
         known_hosts: str = "",
         jump: str = "",
         connect_timeout: int = 0,
+        instead_of: Any = None,
     ) -> Any:
+        """Return the cached connection to ``target``, or a new one.
+
+        A new one replaces the connection ``instead_of``, which is not returned.
+        """
         spec: HostSpec = self.inventory.resolve(target)
         if not self.inventory.knows(target):
             # A passthrough target (``host`` or ``user@host``) is caller input.
@@ -415,6 +693,10 @@ class SshPool:
         eff_key = key_path or spec.identity_file or ""
         eff_jump = jump or spec.jump or ""
         mode = (known_hosts or spec.known_hosts or self.settings.ssh_known_hosts).lower()
+        # AsyncSSH matches ssh_config against the HostName, so it does not see the
+        # HostKeyAlias of such an alias.
+        by_alias = spec.source == "ssh_config" and spec.hostname != target and mode != "ignore"
+        alias = target if by_alias else ""
         # Only the caller-supplied value is policed: the server default and an
         # operator-written inventory entry are the operator's own choices.
         if (
@@ -428,7 +710,9 @@ class SshPool:
                 f"{self.settings.ssh_known_hosts!r}; refused "
                 "(RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false)"
             )
-        key = _conn_key(spec.hostname, eff_user or None, eff_port or None, mode, eff_key, eff_jump)
+        key = _conn_key(
+            spec.hostname, eff_user or None, eff_port or None, mode, eff_key, eff_jump, alias
+        )
 
         await self._sweep_conns(key)
         # Cache lookup and single-flight claim happen together under the lock. If
@@ -439,7 +723,7 @@ class SshPool:
         own_future: asyncio.Future[Any] | None = None
         async with self._lock:
             entry = self._conns.get(key)
-            if entry is not None and not entry.conn.is_closed():
+            if entry is not None and entry.conn is not instead_of and not entry.conn.is_closed():
                 entry.last_used = time.monotonic()
                 return entry.conn
             other_future = self._pending.get(key)
@@ -452,10 +736,12 @@ class SshPool:
                 self._pending[key] = own_future
         if own_future is None:
             assert other_future is not None
-            # Shield: task.cancel() cancels the awaited future, which unshielded
-            # would be the shared one and poison every other waiter and the owner.
+            # task.cancel() cancels an awaited future, which would be the shared one and
+            # poison every other waiter and the owner. wait() leaves it alone. So does
+            # shield(), but from Python 3.14 on that logs the owner's error in this case.
+            await asyncio.wait((other_future,))
             try:
-                return await asyncio.shield(other_future)
+                return other_future.result()
             except _OwnerCancelled:
                 # The owner was cancelled, this waiter was not: retry (one waiter
                 # becomes the new owner).
@@ -467,6 +753,7 @@ class SshPool:
                     known_hosts=known_hosts,
                     jump=jump,
                     connect_timeout=connect_timeout,
+                    instead_of=instead_of,
                 )
 
         try:
@@ -474,17 +761,7 @@ class SshPool:
             # stays inside this try, so the slot is always released and later
             # callers never wait on an unresolved future.
             #
-            # accept-new verifies hosts it has seen before; only a first contact is
-            # accepted unverified (and recorded below).
-            known = (
-                await asyncio.to_thread(
-                    _host_is_known, _known_hosts_path(), spec.hostname, eff_port
-                )
-                if mode == "accept-new"
-                else False
-            )
             opts: dict[str, Any] = {
-                "known_hosts": self._known_hosts_arg(mode, known),
                 "connect_timeout": connect_timeout or self.settings.ssh_connect_timeout,
             }
             if self.settings.ssh_keepalive:
@@ -497,13 +774,19 @@ class SshPool:
                 opts["client_keys"] = [str(Path(eff_key).expanduser())]
             if eff_jump:
                 opts["tunnel"] = eff_jump
+            if alias:
+                key_alias = await asyncio.to_thread(self.inventory.host_key_alias, alias, eff_user)
+                if key_alias is not None:
+                    opts["host_key_alias"] = key_alias
             cfg = self.inventory.ssh_config_file
             if cfg:
                 opts["config"] = [cfg]
 
-            conn = await asyncssh.connect(spec.hostname, **opts)
-            if mode == "accept-new" and not known:
-                await self._persist_host_key(conn, spec.hostname, eff_port or None)
+            if mode == "accept-new":
+                conn = await self._connect_accept_new(spec.hostname, opts)
+            else:
+                opts["known_hosts"] = await self._known_hosts_arg(mode, spec.hostname)
+                conn = await asyncssh.connect(spec.hostname, **opts)
         except BaseException as exc:
             # Including CancelledError: clear the slot so a later caller can retry.
             # Pop only OUR slot: if close_all raced and a new caller installed a
@@ -534,6 +817,12 @@ class SshPool:
             need = 0 if key in self._conns else 1
             for evict_key in self._select_conn_evictions(need):
                 doomed.append(self._conns.pop(evict_key).conn)
+            replaced = self._conns.get(key)
+            if replaced is not None and replaced.pins:
+                replaced.retired = True
+                self._retired.append(replaced)
+            elif replaced is not None:
+                doomed.append(replaced.conn)
             self._conns[key] = _ConnEntry(conn=conn)
             if self._pending.get(key) is own_future:
                 self._pending.pop(key, None)
@@ -542,6 +831,49 @@ class SshPool:
             with contextlib.suppress(Exception):
                 dead.close()
         return conn
+
+    def _opened(self, task: asyncio.Task[Any]) -> None:
+        self._opening.discard(task)
+        if not task.cancelled():
+            task.exception()  # retrieved: the caller may be gone
+
+    async def _own_open[T](
+        self, opening: Coroutine[Any, Any, T], release: Callable[[T], None]
+    ) -> T:
+        """Open a channel in a task of its own, releasing it if the caller leaves.
+
+        Cancelling an AsyncSSH channel open leaves the channel open with no owner
+        once the server confirms it.
+        """
+        task = asyncio.create_task(opening)
+        self._opening.add(task)
+        task.add_done_callback(self._opened)
+        try:
+            # Unlike awaiting the task, wait() does not cancel it with the caller.
+            await asyncio.wait((task,))
+            return task.result()
+        except BaseException:
+            task.add_done_callback(partial(_release_if_opened, release))
+            raise
+
+    async def _create_process(
+        self, conn: Any, entry: _ConnEntry | None, command: str | None, **options: Any
+    ) -> Any:
+        """``conn.create_process`` that cannot leak the channel or run a command late."""
+        owner = _ChannelOwner(entry)
+
+        async def _open() -> Any:
+            # The same call create_process makes, with our own process class.
+            _, proc = await conn.create_session(
+                partial(_OwnedProcess, owner), command, encoding=None, **options
+            )
+            return proc
+
+        try:
+            return await self._own_open(_open(), _terminate_and_close)
+        except BaseException:
+            owner.abandon()
+            raise
 
     async def run(
         self,
@@ -552,18 +884,21 @@ class SshPool:
         connect_kwargs: dict[str, Any],
         max_output_bytes: int | None = None,
     ) -> tuple[str, int | None]:
-        conn = await self.connect(target, **connect_kwargs)
-        # Pin for the run's duration: last_used freezes at connect time, so a run
-        # outliving the idle window would otherwise be evicted and closed mid-drain
-        # by a concurrent connect()'s sweep. max_timeout (up to 86400) can exceed
-        # ssh_idle_timeout (down to 0), so pin explicitly rather than rely on a
-        # cross-setting invariant.
-        # Bounded and unbounded paths share the explicit-create_process and
-        # terminate-on-timeout cleanup, so a TimeoutError never leaves a remote
-        # process parked on the connection. Only the bounded path caps kept bytes.
-        budget = CaptureBudget(max_output_bytes)
+        # What is left of ``timeout``, so that a second try cannot double it.
+        left = float(timeout)
 
-        async with self._pinned(conn):
+        # The connection stays pinned for the run's duration: last_used freezes at
+        # connect time, so a run outliving the idle window would otherwise be evicted
+        # and closed mid-drain by a concurrent connect()'s sweep. max_timeout (up to
+        # 86400) can exceed ssh_idle_timeout (down to 0), so pin explicitly rather than
+        # rely on a cross-setting invariant.
+        async def _run(conn: Any, entry: _ConnEntry | None) -> tuple[str, int | None]:
+            nonlocal left
+            started = time.monotonic()
+            # Bounded and unbounded paths share the process creation and channel
+            # cleanup, so no way out of a run leaves a channel on the connection. Only the
+            # bounded path caps kept bytes.
+            budget = CaptureBudget(max_output_bytes)
             # One head budget shared by stdout and stderr so the *combined* head
             # stays within the cap; fanout's sizing math assumes it. Each stream
             # also keeps a bounded tail for a failed call (ADR 0018).
@@ -588,11 +923,11 @@ class SshPool:
                 # that accepts the connection but stalls on process creation is
                 # still bounded by ``timeout``.
                 nonlocal proc
-                proc = await conn.create_process(command, encoding=None)
+                proc = await self._create_process(conn, entry, command)
                 return await asyncio.gather(_drain(proc.stdout, out), _drain(proc.stderr, err))
 
             try:
-                await asyncio.wait_for(_open_and_drain(), timeout)
+                await asyncio.wait_for(_open_and_drain(), left)
                 assert proc is not None  # narrows the Optional; set by _open_and_drain
                 # wait_closed needs its own bound: a misbehaving peer can hold the
                 # channel open after EOF. The output is in hand, so a lingering
@@ -600,16 +935,12 @@ class SshPool:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(proc.wait_closed(), _WAIT_CLOSED_TIMEOUT)
             except TimeoutError:
-                # Terminate so the remote process does not park on the connection
-                # until it dies; bound the post-terminate wait so cleanup cannot
-                # hang. ``proc`` is None if the timeout fired during create_process.
+                # TERM only reaches a cooperative direct child, and closing the channel
+                # does not end the others (see _with_connection). Bound the wait so
+                # cleanup cannot hang. ``proc`` is None if the timeout fired while the
+                # process was being created.
                 if proc is not None:
-                    with contextlib.suppress(Exception):
-                        proc.terminate()
-                    # SIGTERM only reaches a cooperative direct child; closing the
-                    # channel also releases the session slot on the shared connection.
-                    with contextlib.suppress(Exception):
-                        proc.close()
+                    _terminate_and_close(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait_closed(), 2)
                 # Output received before the deadline shows where the command stalled.
@@ -617,15 +948,15 @@ class SshPool:
                 marker = f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}"
                 return (prepend(f"{marker}\n", partial) if partial else marker, None)
             except asyncio.CancelledError:
-                # Caller went away: best-effort terminate rather than leave the
+                # Caller went away: terminate and close rather than leave the
                 # command on the shared connection, then propagate for audit.
                 if proc is not None:
-                    with contextlib.suppress(Exception):
-                        proc.terminate()
+                    _terminate_and_close(proc)
                 raise
             except asyncssh.ChannelOpenError:
                 # The server refused the session or the exec request: the command
                 # was not started, so this is an ordinary failure.
+                left = max(left - (time.monotonic() - started), 0.0)
                 raise
             except (asyncssh.Error, OSError, EOFError) as exc:
                 # The connection failed once the command could have been sent. Only
@@ -635,6 +966,10 @@ class SshPool:
                     f"({exc.__class__.__name__}: {str(exc).strip() or 'no detail'}); "
                     f"{_OUTCOME_UNKNOWN}"
                 ) from exc
+            finally:
+                # Also a channel the server held open past EOF. No-op once closed.
+                if proc is not None:
+                    _close_channel(proc)
             code = proc.exit_status
             exit_code = int(code) if isinstance(code, int) else None
             # A failed or unknown exit keeps the end of its output (ADR 0018). A
@@ -649,6 +984,8 @@ class SshPool:
                 text = prepend(f"{EXIT_UNKNOWN}\n", text)
             return (text, exit_code)
 
+        return await self._with_connection(target, connect_kwargs, _run)
+
     async def open_process(
         self,
         target: str,
@@ -658,26 +995,18 @@ class SshPool:
         rows: int,
         connect_kwargs: dict[str, Any],
     ) -> SshProcessTransport:
-        conn = await self.connect(target, **connect_kwargs)
-        proc = await conn.create_process(
-            command or None,
-            term_type="xterm-256color",
-            term_size=(cols, rows),
-            encoding=None,
-        )
-        # The session drives the channel directly and never re-connects, so pin
-        # the connection for its lifetime; the transport releases it in aclose().
-        try:
-            entry = await self._pin(conn)
-        except BaseException:
-            # Cancelled or failed before a transport owns the channel: release
-            # the remote PTY here, nobody else holds a reference.
-            with contextlib.suppress(Exception):
-                proc.terminate()
-            with contextlib.suppress(Exception):
-                proc.close()
-            raise
-        return SshProcessTransport(proc, pool=self, entry=entry)
+        async def _open(conn: Any, entry: _ConnEntry | None) -> SshProcessTransport:
+            proc = await self._create_process(
+                conn, entry, command or None, term_type="xterm-256color", term_size=(cols, rows)
+            )
+            # The session drives the channel directly and never re-connects, so it holds
+            # the connection for its lifetime; the transport releases it in aclose().
+            # No await in between: a cancelled caller would leave the remote PTY behind.
+            if entry is not None:
+                entry.pins += 1
+            return SshProcessTransport(proc, pool=self, entry=entry)
+
+        return await self._with_connection(target, connect_kwargs, _open)
 
     async def _sftp_transfer(
         self,
@@ -692,26 +1021,43 @@ class SshPool:
         timeout: int,
     ) -> str:
         """Shared body of :meth:`sftp_put` / :meth:`sftp_get`; ``route`` names the transfer."""
-        conn = await self.connect(target, **connect_kwargs)
-        # With timeout=0 a transfer is bounded only by keepalive, so it must not
-        # be idle-evicted mid-transfer.
-        async with self._pinned(conn):
-            async with conn.start_sftp_client() as sftp:
-                move = sftp.put if upload else sftp.get
-                transfer = move(src, dst, recurse=recurse, preserve=True)
-                # ``timeout`` caps the transfer itself; 0 disables it. wait_for
-                # cancels a hung transfer and the context manager closes the client.
-                if timeout > 0:
-                    try:
-                        await asyncio.wait_for(transfer, timeout)
-                    except TimeoutError:
-                        kind = "upload" if upload else "download"
-                        return (
-                            f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}; partial {kind} {route}"
-                        )
-                else:
-                    await transfer
+
+        async def _transfer(conn: Any, entry: _ConnEntry | None) -> str:
+            # With timeout=0 a transfer is bounded only by keepalive, so the connection
+            # stays pinned: it must not be idle-evicted mid-transfer.
+            client = conn.start_sftp_client()
+            sftp = await self._own_open(client.__aenter__(), _abort_sftp)
+            if entry is not None:
+                entry.served = True
+            move = sftp.put if upload else sftp.get
+            # A task of its own: a cancelled copy still closes its remote file, which
+            # an unresponsive server never answers, so the wait for that is bounded.
+            transfer = asyncio.ensure_future(move(src, dst, recurse=recurse, preserve=True))
+            self._opening.add(transfer)
+            transfer.add_done_callback(self._opened)
+            try:
+                # ``timeout`` caps the transfer itself; 0 disables it.
+                done, _ = await asyncio.wait((transfer,), timeout=timeout if timeout > 0 else None)
+                if not done:
+                    raise TimeoutError
+                transfer.result()
+            except TimeoutError:
+                if timeout <= 0:
+                    raise
+                kind = "upload" if upload else "download"
+                return f"[TIMEOUT after {timeout}s] {_OUTCOME_UNKNOWN}; partial {kind} {route}"
+            finally:
+                try:
+                    transfer.cancel()
+                    await asyncio.wait((transfer,), timeout=_CLOSE_TIMEOUT)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(client.__aexit__(None, None, None), _CLOSE_TIMEOUT)
+                finally:
+                    # Also when the server never closes it.
+                    _abort_sftp(sftp)
             return f"{'uploaded' if upload else 'downloaded'} {route}"
+
+        return await self._with_connection(target, connect_kwargs, _transfer)
 
     async def sftp_put(
         self,
@@ -790,7 +1136,7 @@ class SshPool:
         # Cap active forwards (SSH-3): a persuaded client looping ssh_forward
         # would otherwise exhaust local fds / listen ports. This pre-check fails
         # fast before dialling; the authoritative check under the lock below
-        # closes the listener if a concurrent caller took the last slot.
+        # finds out if a concurrent caller took the last slot.
         cap = self.settings.max_forwards
         async with self._lock:
             if len(self._forwards) >= cap:
@@ -798,33 +1144,28 @@ class SshPool:
                     f"forward limit reached ({cap}); close an existing forward first"
                 )
         conn = await self.connect(target, **connect_kwargs)
-        # Pinned for the forward's lifetime (released in close_forward). Unpinned
+        # Pinned for the forward's lifetime (released in _end_forward). Unpinned
         # on any failure before the handle is tracked, so a listener error or lost
         # cap race cannot leak a pin that keeps the connection alive forever.
         entry = await self._pin(conn)
         listener: Any = None
+
+        async def _listen() -> Any:
+            if kind == "L":
+                return await conn.forward_local_port(_LOOPBACK, lport, dhost, dport)
+            if kind == "R":
+                return await conn.forward_remote_port("", lport, dhost, dport)
+            return await conn.forward_socks(_LOOPBACK, lport)  # D (validated above)
+
         try:
             fid = gen_id("fwd")
-            if kind == "L":
-                listener = await conn.forward_local_port(_LOOPBACK, lport, dhost, dport)
-                handle = ForwardHandle(
-                    fid, "local", spec, listener.get_port(), f"{dhost}:{dport}", listener, entry
-                )
-            elif kind == "R":
-                listener = await conn.forward_remote_port("", lport, dhost, dport)
-                handle = ForwardHandle(
-                    fid, "remote", spec, listener.get_port(), f"{dhost}:{dport}", listener, entry
-                )
-            else:  # D (validated above)
-                listener = await conn.forward_socks(_LOOPBACK, lport)
-                handle = ForwardHandle(
-                    fid, "dynamic", spec, listener.get_port(), "socks", listener, entry
-                )
+            # Closed again if it opens after the caller has left: no forward id names it.
+            listener = await self._own_open(_listen(), lambda late: late.close())
+            name = {"L": "local", "R": "remote", "D": "dynamic"}[kind]
+            to = "socks" if kind == "D" else f"{dhost}:{dport}"
+            handle = ForwardHandle(fid, name, spec, listener.get_port(), to, listener, entry)
             async with self._lock:
                 if len(self._forwards) >= cap:
-                    with contextlib.suppress(Exception):
-                        listener.close()
-                        await listener.wait_closed()
                     raise ForwardError(
                         f"forward limit reached ({cap}); close an existing forward first"
                     )
@@ -832,8 +1173,8 @@ class SshPool:
             return handle
         except BaseException:
             # An untracked listener has no forward id for ssh_forward_close to
-            # name and would keep its port for the life of the connection.
-            # Closing twice (the cap-race branch above) is harmless.
+            # name and would keep its port for the life of the connection. It is
+            # closed without the lock, which a login needs to clear its slot.
             if listener is not None:
                 with contextlib.suppress(Exception):
                     listener.close()
@@ -861,19 +1202,33 @@ class SshPool:
             handle = self._forwards.pop(fid, None)
         if handle is None:
             return f"[ERROR: unknown forward: {fid}]"
-        with contextlib.suppress(Exception):
-            handle.listener.close()
-            await handle.listener.wait_closed()
-        await self._unpin(handle.entry)
+        closing = asyncio.create_task(self._end_forward(handle))
+        self._opening.add(closing)
+        closing.add_done_callback(self._opened)
+        # A local port is closed at once, and what still runs through it goes on. A remote one
+        # is closed when the server answers. Unlike awaiting the task, wait() does not cancel
+        # it with the caller.
+        await asyncio.wait((closing,), timeout=None if handle.kind == "remote" else 0)
         return f"closed forward {fid}"
+
+    async def _end_forward(self, handle: ForwardHandle) -> None:
+        """Close a forward and release its pin once nothing runs through it any more."""
+        try:
+            with contextlib.suppress(Exception):
+                handle.listener.close()
+                await handle.listener.wait_closed()
+        finally:
+            await self._unpin(handle.entry)
 
     async def close_all(self) -> None:
         async with self._lock:
             forwards = list(self._forwards.values())
-            entries = list(self._conns.values())
+            entries = [*self._conns.values(), *self._retired]
             pending = list(self._pending.values())
+            self._closings += 1  # a call whose channel is refused now makes no new connection
             self._forwards.clear()
             self._conns.clear()
+            self._retired.clear()
             self._pending.clear()
         for fut in pending:
             if not fut.done():

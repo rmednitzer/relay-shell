@@ -8,7 +8,8 @@
   (`http_transport_kwargs()` in `server.py`), not constructor arguments. The
   `mcp.server.auth.provider` and `mcp.shared.auth` targets are unchanged.
 - Note (2026-12-23): for SDK 2.4, use the [current validation targets](#validation-outcome-2026-12-23)
-  in place of the original FastMCP and client-identity checks below.
+  in place of the original FastMCP and client-identity checks below. The
+  [2026-12-24 outcome](#validation-outcome-2026-12-24) confirmed them.
 
 ## Context
 
@@ -41,35 +42,35 @@ this order:
 3. **Upstream surface validation.** Import every dependency the code
    touches and assert that the symbols and signatures we rely on still
    exist on the pinned version:
-   - `mcp.server.fastmcp.FastMCP.__init__` accepts the kwargs `build_server`
-     passes (`instructions`, `host`, `port`, `stateless_http`,
-     `json_response`, `auth`, `auth_server_provider`).
-   - `mcp.server.fastmcp.Context` exposes `request_id` and `client_id`
-     (the audit pipeline reads both best-effort).
-   - `mcp.server.auth.provider.OAuthAuthorizationServerProvider` advertises
-     the nine methods `FileOAuthProvider` implements (`authorize`,
-     `exchange_authorization_code`, `exchange_refresh_token`, `get_client`,
-     `load_access_token`, `load_authorization_code`, `load_refresh_token`,
-     `register_client`, `revoke_token`).
-   - `mcp.server.auth.provider.AuthorizationParams` exposes the fields the
-     provider reads (`code_challenge`, `redirect_uri`,
-     `redirect_uri_provided_explicitly`, `scopes`, `state`, `resource`).
-   - `mcp.shared.auth.OAuthClientInformationFull` /
-     `mcp.shared.auth.OAuthToken` carry the fields the provider sets.
-   - `asyncssh.connect` accepts `known_hosts`, `username`, `port`,
-     `client_keys`, `connect_timeout`, `config`, `tunnel`,
-     `keepalive_interval`, the surface the pool relies on.
+    - `mcp.server.fastmcp.FastMCP.__init__` accepts the kwargs `build_server`
+      passes (`instructions`, `host`, `port`, `stateless_http`,
+      `json_response`, `auth`, `auth_server_provider`).
+    - `mcp.server.fastmcp.Context` exposes `request_id` and `client_id`
+      (the audit pipeline reads both best-effort).
+    - `mcp.server.auth.provider.OAuthAuthorizationServerProvider` advertises
+      the nine methods `FileOAuthProvider` implements (`authorize`,
+      `exchange_authorization_code`, `exchange_refresh_token`, `get_client`,
+      `load_access_token`, `load_authorization_code`, `load_refresh_token`,
+      `register_client`, `revoke_token`).
+    - `mcp.server.auth.provider.AuthorizationParams` exposes the fields the
+      provider reads (`code_challenge`, `redirect_uri`,
+      `redirect_uri_provided_explicitly`, `scopes`, `state`, `resource`).
+    - `mcp.shared.auth.OAuthClientInformationFull` /
+      `mcp.shared.auth.OAuthToken` carry the fields the provider sets.
+    - `asyncssh.connect` accepts `known_hosts`, `username`, `port`,
+      `client_keys`, `connect_timeout`, `config`, `tunnel`,
+      `keepalive_interval`, the surface the pool relies on.
 4. **Behavior validation.** Drive at least one real tool through
    `build_server(...).call_tool(...)`, then inspect the resulting audit
    record on disk and confirm:
-   - the record schema (`ts`, `tool`, `tier`, `denied`, `args`,
-     `output_sha256`, `output_len`, `exit_code`) is intact;
-   - the output body is *not* present in the record (only its hash);
-   - a sample of tier classifications matches the table in ADR 0003;
-   - canonical redaction inputs (Bearer, AWS SigV4, MySQL `-p`, URL
-     creds, PEM block, GitHub token, `--password "two words"`) all
-     produce the documented redacted output and `ssh -p22` is *not*
-     redacted (the well-known under-scrub regression).
+    - the record schema (`ts`, `tool`, `tier`, `denied`, `args`,
+      `output_sha256`, `output_len`, `exit_code`) is intact;
+    - the output body is *not* present in the record (only its hash);
+    - a sample of tier classifications matches the table in ADR 0003;
+    - canonical redaction inputs (Bearer, AWS SigV4, MySQL `-p`, URL
+      creds, PEM block, GitHub token, `--password "two words"`) all
+      produce the documented redacted output and `ssh -p22` is *not*
+      redacted (the well-known under-scrub regression).
 5. **Findings**: any code/doc mismatch surfaced by steps 1-4 becomes a
    line item with a severity (P0 release-blocker through P3 nice-to-fix)
    and a resolution that lands in the same PR.
@@ -316,6 +317,8 @@ For the current SDK, check the following interfaces in steps 1 and 3.
 The locations refer to the baseline. Resolutions below are in source,
 pending integration. No PR number has been assigned.
 
+Note (2026-12-24): these resolutions merged in PR #326.
+
 | Priority | Baseline location | Finding and resolution |
 |---|---|---|
 | P1 | `src/relay_shell/redaction.py:445`, `server.py:916` | Masking a long value could hide an unscanned tail. Signature mode now requires a complete scan before issuing a token (ADR 0015). |
@@ -332,6 +335,39 @@ pending integration. No PR number has been assigned.
 | P3 | `docs/deployment.md:785–797` | Clarified the limits of Windows command classification and the difference between returned text and audited output metadata. |
 | P3 | `docs/runbook.md:563`, `docs/adr/0002-no-sandbox-full-access.md:25` | Retain bookmarks when changing these headings. A missing section target now fails the strict site build. |
 | P3 | `docs/adr/0005-codebase-validation.md:42–46`, `docs/runbook.md:103` | Updated SDK identity checks and distinguished tool-call records from syscall events. |
+
+## Validation outcome (2026-07-15, recorded 2026-12-24)
+
+The 2026-07-15 passes ran steps 1 to 4, but this record got no outcome at the time. Their
+results are in the [audit pack](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-engagement.md)
+and the [adversarial pack](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-07-15-adversarial-engagement.md).
+
+## Validation outcome (2026-12-24)
+
+Baseline `36bc25e`, CPython 3.12 and 3.14 from the hash-locked profiles, `mcp==2.4.0` and
+`asyncssh==2.25.0`. The method, the results of the gates and the limits are in the
+[audit pack](https://github.com/rmednitzer/relay-shell/blob/main/audit/2026-12-24-engagement.md).
+
+- **Steps 1 and 2.** 22 tools, two resources, one resource template and the
+  `operating_guide` prompt, as `_EXPECTED` and `docs/tools.md` list them. `Settings` has 51
+  fields.
+- **Step 3.** The interfaces named in the 2026-12-23 outcome resolve on both interpreters.
+  `FileOAuthProvider` implements nine of the ten provider methods with matching parameters and
+  inherits `exchange_identity_assertion`.
+- **Step 4.** The findings below are documentation that did not match the code. This change
+  corrects them. Findings in the code are the `A24-*` rows in
+  [`BACKLOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md).
+
+| Priority | Location | Finding and resolution |
+|---|---|---|
+| P1 | `deploy/evidence/README.md` | The validation steps ran the verifier as root. The files it left behind stopped the service. Run it through the unit. |
+| P2 | `docs/deployment.md` §2, §3, §5, §6, §10 | Missing package and checkout prerequisites, and commands without the service account. Corrected. |
+| P2 | `docs/architecture.md`, `docs/tools.md`, `README.md`, `SECURITY.md` | The text promised that a cancel stops a call and ends its processes. State what happens over HTTP and to a process that outlives its shell. |
+| P2 | `docs/runbook.md` §6.6 | A dispatch was the only recovery for a failed release run. Re-running the failed jobs keeps the tag, the commit and the built files. |
+| P2 | `deploy/monitoring/README.md` | The steps never enabled the timer or restarted the exporter. Added. |
+| P2 | `CONTRIBUTING.md` | The merge rules of `main` were not written down. Added. |
+| P3 | `docs/deployment.md` §8c | `AUTH_REQUESTS_PER_MINUTE` was missing from the settings reference. Added, with a test that compares the table to `Settings`. |
+| P3 | `docs/adr/0001-runtime-and-sdk.md`, `0004`, `0012`, `0016`, `0017`, `0020` | Dated notes for the SDK class name, the edge validation command and four limits. |
 
 ## Consequences
 

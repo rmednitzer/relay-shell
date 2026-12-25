@@ -33,7 +33,8 @@ The result grammar is in docs/tools.md (Errors). -->
 
 ## Environment
 
-- `relay-shell` version (`server_info` `version`, or `pip show relay-shell`):
+- `relay-shell` version (`server_info` `version`, `relay-shell --version` after v0.6.0, or
+  `pip show relay-shell`):
 - Python version (`python --version`):
 - OS / distro:
 - Transport (`RELAY_SHELL_TRANSPORT`: `stdio` / `http`):

@@ -34,7 +34,6 @@ __all__ = [
     "CURL_COOKIE_OPTION",
     "CURL_VALUE_OPTION",
     "HTPASSWD_OPTION",
-    "LINE_CONTINUATION_PATTERN",
     "MYSQL_COMPACT_PASSWORD_PATTERN",
     "MYSQL_FAMILY_CLI_PATTERN",
     "OPAQUE_PATTERNS",
@@ -274,7 +273,14 @@ __all__ = [
 # input. Only the displayed arguments change. Command classification is unchanged.
 # v21: Interpret curl option arguments before deciding whether a word sets a
 # cookie. Keep the destination visible and mask a later inline cookie.
-PATTERNS_VERSION = "21"
+# v22: Line continuations are removed by the shell's lexical rules before the text is
+# classified: a comment no longer swallows the next line, and the scripts read for a
+# command are joined too. In shell text the redactor takes a value only from the line of its
+# keyword, finds an option on a continued line, and does not take the command behind
+# `TOKEN=` or a redirect for a value. In text typed into a session a control character (an
+# editing key) ends a value. In `env_json` a value ends with its JSON string.
+# `${ command; }` of bash 5.3 starts a command like `$(`, here and in the redactor.
+PATTERNS_VERSION = "22"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -297,7 +303,12 @@ REDACTION_PLACEHOLDER = "[REDACTED]"
 # the record. Its alternatives start with disjoint characters, so it is linear. A `$(` or
 # backtick inside a double-quoted segment is cut off by `redaction.redact`, which lexes the
 # text; so is anything the quote-closed alternative takes that is live syntax in context.
-_WORD = r"""(?:\\.|\$(?!\()|'[^'\r\n]*'|"(?:\\.|[^"\\\r\n])*"|[^\s"'\\$;&|<>()`])+"""
+# v22: a word has at most eight quoted segments. A match that starts at a closing quote pairs
+# the quotes wrongly and runs on over the next words; the redactor cuts it and searches again
+# from there, which must not read the rest of the line each time.
+_BARE = r"""(?:\\.|\$(?!\()|[^\s"'\\$;&|<>()`])"""
+_QUOTED = r"""(?:'[^'\r\n]*'|"(?:\\.|[^"\\\r\n])*")"""
+_WORD = rf"(?:{_BARE}|{_QUOTED}){_BARE}*+(?:{_QUOTED}{_BARE}*+){{0,7}}+"
 _VALUE_RUN = r"""(?:[^\s"'\r\n]{1,256}+(?=["'])|""" + _WORD + ")"
 
 # Header value (Authorization, Proxy-Authorization, Cookie, Set-Cookie), in three shapes:
@@ -322,12 +333,18 @@ _VALUE_RUN = r"""(?:[^\s"'\r\n]{1,256}+(?=["'])|""" + _WORD + ")"
 #      its scheme and credential.
 _HEADER_TOKEN = r"""(?:\\.|\$(?!\()|[^\s"',\\$;&|<>()`])++"""
 _HEADER_QUOTED_BEFORE = r"(?:(?<=[\"'])(?P<hq>)|)"
+_HEADER_WORDS = (
+    r"(?:(?<=[\s\"'])" + _HEADER_TOKEN + r"(?:[ ]+(?!-)" + _HEADER_TOKEN + r")?"
+    r"|(?<![\s\"'])" + _HEADER_TOKEN + r")"
+    r"(?:[ ]*,[ ]*" + _HEADER_TOKEN + r")*+"
+)
+# Shape 3 alone (v22): what is left of shape 1 or 2 where the quote they stop at does not
+# close the value, as in `Authorization: Bearer X http://h/ -d 'a=1'`.
+HEADER_WORDS = re.compile(_HEADER_WORDS)
 _HEADER_VALUE = (
     r"(?:(?(hq)[^\"'\r\n]++(?=[\"'])"
     r"|(?(vq)[^\"'\r\n]++(?=[\"'])|[^\"'\r\n]{1,4096}+(?=[\"'])))"
-    r"|(?:(?<=[\s\"'])" + _HEADER_TOKEN + r"(?:[ ]+(?!-)" + _HEADER_TOKEN + r")?"
-    r"|(?<![\s\"'])" + _HEADER_TOKEN + r")"
-    r"(?:[ ]*,[ ]*" + _HEADER_TOKEN + r")*+)"
+    r"|" + _HEADER_WORDS + ")"
 )
 
 REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -534,8 +551,10 @@ _SUDO_ARG = (
     r"|-(?!-[ \t])[^\s;&|<>()`]++)[ \t]++"
 )
 _SUDO = _BIN + r"sudo[ \t]++(?:" + _SUDO_ARG + r"){0,8}+(?:--[ \t]++)?+"
+# Words behind which a command starts, as in `for h in a b; do curl ...`.
+_KEYWORDS = r"(?:(?:do|then|else|elif|if|while|until|time|!|\{)[ \t]++){0,3}+"
 _PROGRAM = (
-    r"[ \t]*+(?:" + _SUDO + r")?+(?:(?:env|command)[ \t]++)?+"
+    r"[ \t]*+" + _KEYWORDS + r"(?:" + _SUDO + r")?+(?:(?:env|command)[ \t]++)?+"
     r"(?:\w+=[^\s;&|<>()`]*+[ \t]++){0,6}+" + _BIN
 )
 POSITIONAL_COMMAND = re.compile(
@@ -903,7 +922,7 @@ _ARG = r"(?:[^\s;&|]+" + _SP + r")"
 # keywords and assignment words. Every pattern that uses `_CMD` is compiled with
 # MULTILINE, so `^` already matches after each newline; a newline in the class as well
 # made every line two starting points, each scanning the same assignments (v19 review, C4).
-_START = r"(?:^|[;&|(`]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
+_START = r"(?:^|[;&|(`]|\$\(|\$\{(?=[^\S\n]))[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
 # Commands whose words are data when they lead a segment (`echo ssh host reboot`, `grep -n
 # 'ssh host reboot' notes.md`), as in PRIV_ESC_READER_SEGMENT; see `_LEAD_WORDS`. Not when
 # the reader's output is piped into something that runs it (`echo 'ssh host reboot' | sh`,
@@ -1433,14 +1452,6 @@ def opaque_matches(text: str) -> list[str]:
     ]
 
 
-# Shell line continuation (v16): `\<newline>` is deleted before the shell parses a line, so
-# `rm \<newline>-rf /x` is `rm -rf /x` and `r\<newline>m` is `rm`. The classifier removes
-# it first; the whitespace-based patterns would otherwise miss the flag.
-# The scan is quote-aware: a single-quoted span (and a double-quoted span without a
-# continuation) is kept as written, because inside single quotes the pair is literal text.
-# An unbalanced quote simply is not a span, so the rest of the text is scanned as unquoted.
-LINE_CONTINUATION_PATTERN = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\\r?\n|\\.""")
-
 # A segment (up to the next `;`, `&`, `|`, newline, `(` or backtick) whose command only
 # reads or prints text (v16): `grep sudo /var/log/auth.log`, `man sudo`, `echo sudo`. A
 # privilege wrapper named there is data, not a command, so the privilege-escalation tier
@@ -1451,7 +1462,8 @@ LINE_CONTINUATION_PATTERN = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\\r?\n|\\.
 # runs what the reader printed, so the wrapper there is a command, not data.
 PRIV_ESC_EVAL_HINT = re.compile(
     r"(?i)\|\s*(?:\S*/)?(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|ruby|node|php|xargs"
-    r"|source|eval)(?![\w.-])|(?<![\w-])(?:eval|source|exec)(?![\w-])|[`]|\$\(|<\(|(?<![\w-])(?:ba|z|da|k)?sh\s+-\w*c(?![\w-])"
+    r"|source|eval)(?![\w.-])|(?<![\w-])(?:eval|source|exec)(?![\w-])|[`]|\$\(|\$\{[\s|]|<\("
+    r"|(?<![\w-])(?:ba|z|da|k)?sh\s+-\w*c(?![\w-])"
 )
 
 PRIV_ESC_READER_SEGMENT = re.compile(

@@ -78,6 +78,11 @@ class _LingeringConn:
     def is_closed(self) -> bool:
         return False
 
+    async def create_session(
+        self, _factory: object, *a: object, **k: object
+    ) -> tuple[None, _LingeringProc]:
+        return None, await self.create_process(*a, **k)
+
     async def create_process(self, *_a: object, **_k: object) -> _LingeringProc:
         return _LingeringProc()
 

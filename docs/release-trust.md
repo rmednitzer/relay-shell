@@ -1,11 +1,49 @@
+---
+description: "How release tags are verified, the signing evidence per release, and its limits."
+---
+
 # Release signing trust and historical verification
 
 The production release verifier loads authorized SSH signing keys from the
 protected main branch rather than the tagged checkout. Release commits must
 be ancestors of protected main. Tag creation is owner-restricted, updates
 and deletion are denied, and immutable GitHub releases are enabled. These
-repository settings were rechecked on 2026-11-07; they are external controls,
-not properties established by checking out the source.
+repository settings were [last rechecked on 2026-12-24](#verification-update-2026-12-24);
+they are external controls, not properties established by checking out the source.
+
+## Verify a release yourself
+
+These checks need a clone of the repository and an authenticated
+[GitHub CLI](https://cli.github.com/). Replace `vX.Y.Z` with the release tag. They apply from
+v0.3.0: the tags v0.1.0 and v0.2.0 are signed with a previous key, so step 1 rejects them, and
+v0.1.0 has no build attestation. Step 2 refuses the source distribution of v0.5.0
+([reason](#verification-update-2026-12-24)).
+
+1. Verify the tag signature against the signing key on `main`, not against a file from the tag:
+
+    ```bash
+    git switch main && git pull --ff-only --tags
+    git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=deploy/release-signing.pub tag -v vX.Y.Z
+    git merge-base --is-ancestor 'vX.Y.Z^{}' origin/main && echo "on main"
+    ```
+
+2. Verify the build attestation of a wheel or source distribution downloaded from PyPI:
+
+    ```bash
+    gh attestation verify relay_shell-X.Y.Z-py3-none-any.whl \
+      --repo rmednitzer/relay-shell \
+      --signer-workflow rmednitzer/relay-shell/.github/workflows/release.yml \
+      --source-ref refs/tags/vX.Y.Z
+    ```
+
+3. For an SBOM file (`.cdx.json` or `.cdx.xml`) use the same command with `sbom.yml` as the
+   signer workflow.
+4. Compare the SHA-256 digest with the one PyPI shows and, for a release recorded below, with
+   its table.
+
+`--source-ref` matters: without it, an attestation from another tag or from `main` is accepted
+too. A valid attestation says which workflow run and commit built the file. It does not say that
+the source is free of defects.
 
 ## Signing evidence
 
@@ -131,6 +169,34 @@ whose tree is identical to the release commit's. Its wheel and source distributi
 have the same SHA-256 digests as the published files above. That is one rebuild in
 one other environment with the same locked tooling, not a general reproducibility
 claim. SBOM files contain generation-specific fields and were not compared.
+
+## Verification update: 2026-12-24
+
+No new release. These points were checked through the GitHub API:
+
+- **Settings.** `main-protection` and `release-tag-integrity` (no update or deletion of
+  `refs/tags/v*`) are active with no bypass actor. `release-tag-creators` limits tag creation to
+  one user account. Immutable releases are enabled, and every release except v0.3.0 is marked
+  immutable. The deployment policy of the `pypi` environment could not be read from this session
+  and is unchecked.
+- **v0.6.0 SBOM.** `gh attestation verify` accepted `relay-shell-v0.6.0.cdx.json` for `sbom.yml`
+  and `refs/tags/v0.6.0`, and refused the same file for `refs/tags/v0.5.3`.
+- **v0.5.0 was published by a dispatch from `main`, not by its tag run.** The
+  [tag run](https://github.com/rmednitzer/relay-shell/actions/runs/39822359735) at
+  `7e790ca633dad0b8c1632796104fe40d55866277` was cancelled in its publish job. A
+  [dispatch](https://github.com/rmednitzer/relay-shell/actions/runs/39823862653) at
+  `bb9128f02d2c7b32eee155abe6fc247528108f01` published. Both runs attested the same wheel but
+  different source distributions:
+
+| v0.5.0 artifact | Run | SHA-256 |
+| --- | --- | --- |
+| Wheel | both | `bb4605ca991f2e85fd3cdd08ba21ef00f0b71df75694999ecc1e4e752e31f9a2` |
+| Source distribution | dispatch, published | `1dc5013910d6141f8c640d56549f011acf5630b13480d96109d0bd2d9e92096d` |
+| Source distribution | tag, not published | `75bfeae4b1e8b8e156c59c6d0af1e437c29d8af5426279bcddfbf43f21f452d5` |
+
+Expect the check with `--source-ref refs/tags/v0.5.0` to refuse the published v0.5.0 source
+distribution; its attestation names `refs/heads/main`. The digests come from the attestations.
+The files on PyPI were not downloaded for this update.
 
 ## Policy
 

@@ -52,6 +52,21 @@ def test_assignments_before_a_command_still_count(command: str) -> None:
     assert tier(command) is Tier.IRREVERSIBLE
 
 
+@pytest.mark.parametrize("opening", ["${ ", "${\t", "${\n", "${|", "${ A=1 ", "${ if true; then "])
+def test_a_command_in_braces_counts(opening: str) -> None:
+    # bash 5.3 runs `${ command; }` as every shell runs `$(command)`.
+    assert tier(f'echo "{opening}reboot; }}"') is Tier.IRREVERSIBLE
+    # without the tier that hidden code gets
+    assert assess("shell_exec", f"echo {opening}sudo id; }}").tier is Tier.STATEFUL
+
+
+@pytest.mark.parametrize(
+    "command", ["echo ${reboot}", "echo ${x:-reboot now}", 'echo "${x} reboot"', "echo ${sudo} id"]
+)
+def test_the_name_or_the_value_of_a_variable_is_no_command(command: str) -> None:
+    assert tier(command) is Tier.REVERSIBLE
+
+
 # --- CL-2: rm with the r/f flag after another flag ------------------------------------
 
 
@@ -363,8 +378,8 @@ def test_new_rules_stay_linear(unit: str) -> None:
 
 
 def test_patterns_version_includes_v19_classification() -> None:
-    # v20 and v21 extend redaction only. The classification corpus above still applies.
-    assert patterns.PATTERNS_VERSION == "21"
+    # v20 and v21 extend redaction only, v22 joins lines. The corpus above still applies.
+    assert patterns.PATTERNS_VERSION == "22"
 
 
 # --- review: the HTTP rules match anywhere; no fix lowers a tier v18 caught ------------

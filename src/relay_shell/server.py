@@ -39,6 +39,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
@@ -96,7 +98,7 @@ from .sessions import (
 )
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import EXIT_UNKNOWN, SshPool
-from .util import CapturedText, clamp, sha256_hex, truncate, truncate_keep_tail
+from .util import CapturedText, clamp, quoted_name, sha256_hex, truncate, truncate_keep_tail
 
 __all__ = ["Relay", "build_server"]
 
@@ -300,10 +302,10 @@ def _binding_lines(binding: ContentBinding) -> str:
         lines.append(
             "Bound files (checked again before the call runs; a change needs a new confirmation):"
         )
-        lines.extend(f"  {r.path} {r.digest[:19]}" for r in bound)
+        lines.extend(f"  {quoted_name(r.path)} {r.digest[:19]}" for r in bound)
     if unbound or not binding.parsed:
         lines.append("Not bound (their content can change after this confirmation):")
-        lines.extend(f"  {r.ref}: {r.reason}" for r in unbound)
+        lines.extend(f"  {quoted_name(r.ref)}: {r.reason}" for r in unbound)
         if not binding.parsed:
             lines.append("  (part of the command could not be parsed for file references)")
     return "\n" + "\n".join(lines)
@@ -385,9 +387,14 @@ def _challenge_args(
     other argument only up to ``CHALLENGE_DATA_CHARS``, the audit record's cap.
     """
     effect = {k: v for k, v in audit_args.items() if k in CHALLENGE_EFFECT_FIELDS}
+    if effect.get("line", "") is None:
+        raise ChallengeTooLarge  # a session line longer than what is kept of it
     data = {k: v for k, v in audit_args.items() if k not in CHALLENGE_EFFECT_FIELDS}
     shown, replaced = redact_args_counted(
-        effect, max_len=CHALLENGE_ARGS_CHARS, shell_fields=shell_fields, require_full_scan=True
+        effect,
+        max_len=CHALLENGE_ARGS_CHARS,
+        shell_fields=shell_fields | {"line"},
+        require_full_scan=True,
     )
     shown_data, replaced_data = redact_args_counted(
         data, max_len=CHALLENGE_DATA_CHARS, shell_fields=shell_fields
@@ -513,8 +520,10 @@ def _binding_args(tool: str, audit_args: dict[str, Any], policy_text: str) -> di
     """The arguments the content binding reads (ADR 0020).
 
     ``session_send`` input is listed (never hashed: the session's cwd is unknown) from the
-    line it submits, and only when the audit record holds the input itself: a hashed or
-    secret-prompt input must not reach the plan or the record through the listing (CF-4).
+    line it submits (``policy_text``; the caller passes the input alone when the line typed
+    before may hold withheld input), and only when the audit record holds the input itself:
+    a hashed or secret-prompt input must not reach the plan or the record through the
+    listing (CF-4).
     """
     if tool != "session_send":
         return audit_args
@@ -670,6 +679,10 @@ def _policy_text_ssh_keyscan(hosts: str) -> str:
 # Audit output of a call whose caller went away while it waited for an execution
 # slot (ADR 0017): it never started, so it has no effects.
 _CANCELLED_QUEUED = "[CANCELLED - not started: queued for an execution slot]"
+# The same, for a caller that went away while the call was still being admitted.
+_CANCELLED_UNSTARTED = "[CANCELLED - not started]"
+# Shown in place of session input that may be a secret.
+_WITHHELD = "[REDACTED: secret prompt]"
 
 
 def _queue_full_text(max_queued: int, *, confirm_consumed: bool = False) -> str:
@@ -687,6 +700,29 @@ def _queue_full_text(max_queued: int, *, confirm_consumed: bool = False) -> str:
         f"[REFUSED - not started: every execution slot is busy and {max_queued} calls "
         f"already wait (RELAY_SHELL_MAX_QUEUED_CALLS); {retry}]"
     )
+
+
+async def _finish_in_thread[*Ts, T](
+    func: Callable[[*Ts], T], *args: *Ts
+) -> tuple[T, asyncio.CancelledError | None]:
+    """Run ``func`` in a worker thread and keep its result if the caller cancels.
+
+    A cancellation, however often it is repeated, is held back until ``func`` returns
+    and then handed over for the caller to raise once it has acted on the result.
+    """
+    pending = asyncio.get_running_loop().run_in_executor(None, func, *args)
+    cancelled: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+    try:
+        await checkpoint_if_cancelled()
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    return pending.result(), cancelled
 
 
 class Relay:
@@ -724,11 +760,17 @@ class Relay:
             if settings.confirm_tier3
             else None
         )
+        # A policy or a confirmation has to see all of the line that a session will run, and
+        # no call may type into it in between. With default settings nothing depends on it, so
+        # only the end of a long line that several calls type is kept.
+        self.checks_lines = self.broker is not None or self.policy.restricts
+        lines = {"line_max": settings.max_input} if self.checks_lines else {}
         self.inventory = Inventory(settings.ssh_config, settings.inventory).load()
         self.sessions = SessionRegistry(
             settings.max_sessions,
             settings.session_idle_timeout,
             settings.session_buffer_bytes,
+            **lines,
         )
         self.ssh = SshPool(settings=settings, inventory=self.inventory)
         self.sudo_binary = _find_sudo_binary()
@@ -814,15 +856,21 @@ class Relay:
         extra_notices: Sequence[str] = (),
         json_notices: bool = False,
         opaque: tuple[str, ...] = (),
+        listing_text: str | None = None,
+        approval_args: dict[str, Any] | None = None,
     ) -> str:
         """Admit, run and audit one call. ``extra_notices`` are tool-specific unsafe facts;
         ``json_notices`` puts the notices inside a JSON-object result instead of after it;
-        ``opaque`` says why the tool's input is code the classifier cannot read."""
+        ``opaque`` says why the tool's input is code the classifier cannot read;
+        ``listing_text`` replaces ``policy_text`` where the content binding lists it;
+        ``approval_args`` are shown next to ``audit_args`` to an operator who signs."""
         started = time.monotonic()  # call duration for /metrics (ADR 0021)
         request_id, client_id = _ctx_ids(ctx)
         shell_fields = _shell_fields(tool, audit_args)
         red = redact_args(audit_args, shell_fields=shell_fields)
         mode = self.settings.policy_mode
+        confirm_action = ""
+        binding = ContentBinding()
 
         async def record(
             *,
@@ -861,6 +909,20 @@ class Relay:
                         outcome=outcome,
                     )
 
+        async def record_cancelled(
+            tier: int, *, output: str = "[CANCELLED]", action: str = "cancelled"
+        ) -> None:
+            # A cancelled call keeps its record wherever it stops, and one that had
+            # used a confirmation token says so.
+            await record(
+                output=output,
+                tier=tier,
+                action=action,
+                content=binding.audit_view() if confirm_action else None,
+                confirm_consumed=bool(confirm_action),
+                outcome=action,
+            )
+
         if len(policy_text) > self.settings.max_input:
             # Bound classification work even when it runs in a worker. The audit
             # view above is shortened for display and cannot stand in for policy text.
@@ -875,8 +937,11 @@ class Relay:
         # The local scripts a command runs are classified with it (ADR 0022). Reading them
         # touches the filesystem and a large input takes a while to scan, so both run off
         # the event loop; a short command for another tool is classified in place.
+        interrupted: asyncio.CancelledError | None = None
         if tool in _SCRIPT_TOOLS or len(policy_text) > _INLINE_CLASSIFY_LIMIT:
-            decision = await asyncio.to_thread(
+            # A caller that goes away must not take a refusal with it: the decision is
+            # reached and recorded either way. ``max_input`` bounds the work.
+            decision, interrupted = await _finish_in_thread(
                 self._classify, tool, policy_text, min_tier, audit_args, opaque
             )
         else:
@@ -885,7 +950,12 @@ class Relay:
             body = f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): {decision.reason}]"
             await record(output=body, tier=int(decision.tier), denied=True, outcome="denied")
             mark_failed()
+            if interrupted is not None:
+                raise interrupted
             return body
+        if interrupted is not None:
+            await record_cancelled(int(decision.tier), output=_CANCELLED_UNSTARTED)
+            raise interrupted
 
         # Tier-3 confirmation gate (ADR 0009). Opt-in: skipped when `self.broker`
         # is None (the default). When enabled, an IRREVERSIBLE op that already
@@ -895,16 +965,20 @@ class Relay:
         # `operation_confirm`, then re-issue the exact same call. A retry whose
         # armed token is found is executed and tagged `confirm_execute`. An added
         # safeguard, never a bypass: deny list and mode policy ran above.
-        confirm_action = ""
-        binding = ContentBinding()
         bind_args: dict[str, Any] = {}
         if self.broker is not None and decision.tier == Tier.IRREVERSIBLE:
             # The local files the command runs or reads are part of what is confirmed
             # (ADR 0020): their hashes join the operation key, so a file changed after
             # the plan needs a new confirmation. Hashing reads files: off the loop.
-            bind_args = _binding_args(tool, audit_args, policy_text)
-            binding = await asyncio.to_thread(bind_content, tool, bind_args)
-            op_key = _confirm_op_key(policy_text, audit_args)
+            listed = policy_text if listing_text is None else listing_text
+            bind_args = _binding_args(tool, audit_args, listed)
+            try:
+                binding = await asyncio.to_thread(bind_content, tool, bind_args)
+            except asyncio.CancelledError:
+                await record_cancelled(int(decision.tier), output=_CANCELLED_UNSTARTED)
+                raise
+            signed_args = audit_args | (approval_args or {})
+            op_key = _confirm_op_key(policy_text, signed_args)
             if binding:
                 op_key = f"{op_key}\x00{binding.key()}"
             if self.broker.consume(tool, op_key, client_id):
@@ -922,15 +996,23 @@ class Relay:
                     # cap and are what the line's bound cuts. When what runs does not
                     # fit, refuse: a challenge is never signed with it cut.
                     try:
-                        shown, replaced = _challenge_args(audit_args, shell_fields)
+                        shown, replaced = _challenge_args(signed_args, shell_fields)
                         render_challenge_args(shown)
                     except (IncompleteScan, ChallengeTooLarge) as exc:
+                        shorter = "Split the work into shorter calls"
+                        if approval_args:
+                            # Shorter calls would only add to the line, and a key that
+                            # should discard it can leave it there for the next Enter.
+                            shorter = (
+                                "Earlier calls typed a part of this line. Close the session "
+                                "with session_kill, start a new one and send a shorter line"
+                            )
                         body = (
                             f"[REFUSED tier {int(decision.tier)} ({decision.tier.name}): "
                             f"{exc}, so the operator could not read all of what they "
-                            "would approve. Nothing ran. Split the work into shorter "
-                            "calls, or run a local script file by path (its content is "
-                            "then bound by hash and listed in the challenge, ADR 0020)]"
+                            f"would approve. Nothing ran. {shorter}, or run a local "
+                            "script file by path (its content is then bound by hash and "
+                            "listed in the challenge, ADR 0020)]"
                         )
                         await record(
                             output=body,
@@ -1036,46 +1118,43 @@ class Relay:
             except asyncio.CancelledError:
                 # The caller went away before the call started: nothing ran. A
                 # confirmation token consumed above stays consumed (fails closed).
-                await record(
-                    output=_CANCELLED_QUEUED,
-                    tier=int(decision.tier),
-                    action="cancelled_queued",
-                    content=binding.audit_view() if confirm_action else None,
-                    confirm_consumed=bool(confirm_action),
-                    outcome="cancelled_queued",
+                await record_cancelled(
+                    int(decision.tier), output=_CANCELLED_QUEUED, action="cancelled_queued"
                 )
                 raise
             self.metrics.observe_execution_wait(waited)
+
+        def release_slot() -> None:
+            nonlocal lane
+            if lane is not None:
+                lane.release()
+                lane = None
+
         try:
             # Recheck after the execution lane (ADR 0020). Either writer
             # can wait on a lock during intent, so check again after it.
             bound = bool(confirm_action and binding.refs)
             current = binding
             changed: list[str] = []
-            if bound:
-                current = await asyncio.to_thread(bind_content, tool, bind_args)
-                changed = binding.changed(current)
-            if not changed and self.settings.audit_intent:
-                try:
+            try:
+                if bound:
+                    current = await asyncio.to_thread(bind_content, tool, bind_args)
+                    changed = binding.changed(current)
+                if not changed and self.settings.audit_intent:
                     await record(output="", tier=int(decision.tier), action="intent", outcome=None)
                     if bound:
                         current = await asyncio.to_thread(bind_content, tool, bind_args)
                         changed = binding.changed(current)
-                except asyncio.CancelledError:
-                    # The intent append finished but work never started.
-                    await record(
-                        output="[CANCELLED]",
-                        tier=int(decision.tier),
-                        outcome="cancelled",
-                        action="cancelled",
-                        content=binding.audit_view() if confirm_action else None,
-                        confirm_consumed=bool(confirm_action),
-                    )
-                    raise
+            except asyncio.CancelledError:
+                # Work never started, whether or not an intent record was written.
+                release_slot()
+                await record_cancelled(int(decision.tier))
+                raise
             if changed:
+                names = ", ".join(map(quoted_name, changed))
                 body = (
                     f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
-                    f"{', '.join(changed)} changed after the confirmation; plan the call "
+                    f"{names} changed after the confirmation; plan the call "
                     "again to confirm the current content]"
                 )
                 await record(
@@ -1104,13 +1183,10 @@ class Relay:
                 # A client disconnect, an MCP cancellation or a transport timeout
                 # cancels the call mid-flight. The executors tear their child down
                 # on cancellation, but the call must still leave an audit record
-                # (the work may already have had effects), then propagate.
-                await record(
-                    output="[CANCELLED]",
-                    tier=int(decision.tier),
-                    action="cancelled",
-                    outcome="cancelled",
-                )
+                # (the work may already have had effects), then propagate. The slot is
+                # freed first: the append can wait on a slow sink or the chain lock.
+                release_slot()
+                await record_cancelled(int(decision.tier))
                 raise
             except RelayError as exc:
                 body, exit_code = fmt_exc(exc), None
@@ -1123,8 +1199,7 @@ class Relay:
         finally:
             # Keep the slot through preflight and work. A normal completion
             # is truncated and audited after the slot is released.
-            if lane is not None:
-                lane.release()
+            release_slot()
 
         # A contained failure or a timeout reaches the client with the protocol's
         # isError flag as well as its documented text (ADR 0016). The check runs on
@@ -1309,12 +1384,24 @@ def http_transport_kwargs(settings: Settings) -> dict[str, Any]:
     are no longer constructor arguments; they are passed per transport at
     run time. Kept here beside the server so the serve entrypoint does not
     have to know which options the HTTP transport takes.
+
+    ``json_cancel_on_disconnect``: without it the SDK does not watch for a
+    disconnect while it builds a JSON response, so a call whose client is gone
+    runs on and keeps its execution slot. The SDK applies it to protocol
+    revision 2026-07-28 requests only, where closing the connection is how a
+    client cancels. Under earlier revisions a disconnect is not a cancellation:
+    those calls run to their end.
+
+    The server notices a close only while it reads the connection. Bytes that
+    arrive while the call runs, such as a pipelined second request, stop that
+    reading: a later close goes unnoticed and the call runs to its end.
     """
     return {
         "host": settings.http_host,
         "port": settings.http_port,
         "stateless_http": True,
         "json_response": True,
+        "json_cancel_on_disconnect": True,
     }
 
 
@@ -1639,16 +1726,18 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
         async def _work() -> tuple[str, int | None]:
             payload = (data + ("\n" if enter else "")).encode("utf-8")
-            await app.sessions.send(session_id, payload)
+            line = typed if app.checks_lines else None
+            await app.sessions.send(session_id, payload, secret=withheld, line=line)
             return (f"sent {len(payload)} bytes to {session_id}", None)
 
         # What reaches the audit record is decided here, before the send clears the
         # session's prompt tail. The executor and the policy still see the real text.
         audit_args: dict[str, Any] = {"session_id": session_id, "enter": enter}
-        if await app.sessions.awaiting_secret(session_id):
+        withheld = await app.sessions.awaiting_secret(session_id)
+        if withheld:
             # Withhold the digest too: an unsalted SHA-256 of a typed password is
             # brute-forceable offline, so `hash` mode must not record one here.
-            audit_args["data"] = "[REDACTED: secret prompt]"
+            audit_args["data"] = _WITHHELD
             audit_args["data_len"] = len(data)
         elif cfg.audit_session_input == "hash":
             audit_args["data_len"] = len(data)
@@ -1656,15 +1745,29 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         else:
             audit_args["data"] = data
 
-        pending = await app.sessions.pending_input(session_id)
+        typed = await app.sessions.pending_line(session_id)
+        # An operator who signs has to see what earlier calls typed of the line as well, and
+        # as it was sent: what an editing key does is up to the program that reads it (ADR
+        # 0015). Those calls have records of their own, so this one's stays as it is.
+        approval_args: dict[str, Any] = {}
+        if typed.keys != "" and not withheld:
+            line = None if typed.keys is None else typed.keys + data
+            if typed.secret:
+                approval_args["line"] = _WITHHELD
+            elif line is not None and cfg.audit_session_input == "hash":
+                approval_args["line_sha256"] = sha256_hex(line)
+            else:
+                approval_args["line"] = line
         return await app.run(
             tool="session_send",
             ctx=ctx,
             audit_args=audit_args,
-            policy_text=_policy_text_session_send(data, pending),
+            policy_text=_policy_text_session_send(data, typed.pending),
             max_output=2048,
             work=_work,
-            opaque=_session_send_opaque(data, pending),
+            opaque=_session_send_opaque(data, typed.pending),
+            listing_text=_policy_text_session_send(data) if typed.secret else None,
+            approval_args=approval_args,
         )
 
     @mcp.tool(annotations=_tool_annotations("session_recv"))

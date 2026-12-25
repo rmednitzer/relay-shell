@@ -40,6 +40,7 @@ SCRIPT_NAME="$(basename "$0")"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 CADDYFILE_SRC="$SRC_DIR/Caddyfile"
 CADDYFILE_DST="/etc/caddy/Caddyfile"
+ACCESS_LOG="/var/log/caddy/relay-shell-access.log"  # as in the Caddyfile
 ENV_DROPIN_DIR="/etc/systemd/system/caddy.service.d"
 ENV_DROPIN="$ENV_DROPIN_DIR/relay-shell-edge.conf"
 EDGE_ENV_FILE="/etc/relay-shell/relay-shell-edge.env"
@@ -351,11 +352,31 @@ chmod 0644 "$CADDYFILE_DST.tmp"
 
 # Validate the candidate BEFORE it replaces the live file: a bad value must not
 # leave a broken Caddyfile behind for the next restart. `caddy validate` reads the
-# same env Caddy will see at start, so export it here.
-log "Validating Caddyfile syntax"
+# same env Caddy will see at start, so export it here. It also opens the access log, so
+# it runs as the service's account: a log that root creates is not writable for the service,
+# which then does not start.
 export RELAY_SHELL_EDGE_DOMAIN RELAY_SHELL_EDGE_ACME_EMAIL RELAY_SHELL_EDGE_ACME_CA \
        RELAY_SHELL_EDGE_UPSTREAM RELAY_SHELL_EDGE_CLIENT_CIDRS
-if ! caddy validate --config "$CADDYFILE_DST.tmp" --adapter caddyfile; then
+validate_caddyfile() (
+    command=(caddy validate --config "$CADDYFILE_DST.tmp" --adapter caddyfile)
+    if IFS=: read -r _ _ uid gid _ home _ < <(getent passwd caddy); then
+        # Give back a log that root created earlier, as this installer did up to v0.6.0. The
+        # directory belongs to caddy: follow no symbolic link and take no hard-linked file.
+        if [ -e "$ACCESS_LOG" ]; then
+            find "$ACCESS_LOG" -type f ! -uid "$uid" -links 1 -exec chown -h caddy: {} + \
+                || warn "could not give $ACCESS_LOG to caddy"
+        fi
+        # The account sees what the service will see, not root's other variables or terminal.
+        while IFS= read -r name; do
+            case "$name" in RELAY_SHELL_EDGE_*|PATH) ;; *) export -n "${name?}" ;; esac
+        done < <(compgen -e)
+        export HOME="$home"
+        command=(setsid -w setpriv "--reuid=$uid" "--regid=$gid" --init-groups "${command[@]}")
+    fi
+    "${command[@]}" </dev/null
+)
+log "Validating Caddyfile syntax"
+if ! validate_caddyfile; then
     rm -f "$CADDYFILE_DST.tmp"
     die "Caddyfile failed validation; $CADDYFILE_DST left untouched"
 fi

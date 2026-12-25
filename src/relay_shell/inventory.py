@@ -9,9 +9,13 @@ inventory file augment or override config-defined aliases.
 
 from __future__ import annotations
 
+import getpass
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from asyncssh.config import SSHClientConfig
 
 __all__ = ["HostSpec", "Inventory"]
 
@@ -53,6 +57,20 @@ def _proxyjump(value: str | None) -> str | None:
     return None if value is None or value.strip().lower() == "none" else value
 
 
+class _HostKeyAliasReader(SSHClientConfig):
+    """asyncssh's ``ssh_config`` reader, limited to what decides the ``HostKeyAlias``.
+
+    A block can hold a line that ``ssh`` accepts and asyncssh rejects, such as
+    ``ConnectTimeout 10s``. It must not stop a login that does not depend on it.
+    """
+
+    _handlers = {  # noqa: RUF012 - overrides an attribute of the base class
+        name: handler
+        for name, handler in SSHClientConfig._handlers.items()
+        if name in {"host", "match", "include", "hostname", "user", "tag", "hostkeyalias"}
+    }
+
+
 def _parse_ssh_config(path: Path) -> dict[str, HostSpec]:
     """A deliberately small ssh_config reader for *listing/resolving*.
 
@@ -86,7 +104,8 @@ def _parse_ssh_config(path: Path) -> dict[str, HostSpec]:
         return {}
 
     for raw in lines:
-        line = raw.strip()
+        # A comment can follow the value. Its words are neither aliases nor part of a port.
+        line = re.split(r"\s#", raw, maxsplit=1)[0].strip()
         if not line or line.startswith("#"):
             continue
         if "=" in line and " " not in line.split("=", 1)[0].strip():
@@ -101,9 +120,10 @@ def _parse_ssh_config(path: Path) -> dict[str, HostSpec]:
             _flush()
             aliases = val.split()
             cur = {}
-        elif key == "match":
-            # A Match block is conditional and is not part of the preceding Host, so
-            # stop attributing its keywords to that Host.
+        elif key == "match" or line.split(None, 1)[0].lower() in {"host", "match"}:
+            # A Match block is conditional, and a Host line written with a tab is left to
+            # asyncssh. Neither is part of the preceding Host, so stop attributing its
+            # keywords to that Host.
             _flush()
             aliases = []
             cur = {}
@@ -189,6 +209,22 @@ class Inventory:
             user, _, host = alias.partition("@")
             return HostSpec(name=alias, hostname=host, user=user or None)
         return HostSpec(name=alias, hostname=alias)
+
+    def host_key_alias(self, alias: str, user: str = "") -> str | None:
+        """The ``HostKeyAlias`` that ``ssh_config`` gives an alias, read by asyncssh's rules.
+
+        Empty for ``HostKeyAlias none``, None if no such line applies. asyncssh matches
+        ``Host`` lines against the name it connects to. For an alias that is the
+        ``HostName``, so it does not see the option itself. Reads files and runs
+        ``Match exec`` commands: call it off the event loop.
+        """
+        if self.ssh_config_file is None:
+            return None
+        config = _HostKeyAliasReader.load(
+            None, self.ssh_config_file, False, False, True, getpass.getuser(), user or (), alias, ()
+        )
+        value = config.get("HostKeyAlias", ())
+        return None if value == () else str(value or "")
 
     def knows(self, target: str) -> bool:
         """True if ``target`` is an inventory alias or the hostname of an entry."""

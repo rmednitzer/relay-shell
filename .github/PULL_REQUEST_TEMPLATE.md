@@ -12,8 +12,9 @@ Reference: docs/runbook.md
 
 ## Summary
 
-<!-- What changes and why, in one or two sentences. Link the backlog item
-if applicable: "Closes F-6 from docs/runbook.md". -->
+<!-- What changes and why, in one or two sentences. Name the backlog item
+if applicable: "Closes A24-S4 (BACKLOG.md)". Move its row to the table of its
+audit pass and name this pull request there. -->
 
 ## Type of change
 
@@ -26,8 +27,8 @@ if applicable: "Closes F-6 from docs/runbook.md". -->
 
 ## Runbook §3.1 checklist
 
-- [ ] CI is green on the PR head commit (lint, type-check, tests,
-      CodeQL, dependency-review, pip-audit, gitleaks).
+- [ ] CI is green on the PR head commit (lint, type-check, tests, documentation
+      build, release rehearsal, CodeQL, dependency-review, pip-audit, gitleaks).
 - [ ] No new file is undocumented in `docs/architecture.md` module
       table.
 - [ ] No new tool is missing from `docs/tools.md`,
@@ -36,7 +37,7 @@ if applicable: "Closes F-6 from docs/runbook.md". -->
       `EXECUTION_LANE_TOOLS` (ADR 0017).
 - [ ] No new MCP resource is missing from `docs/tools.md` §Resources and the README.
 - [ ] No new env var is missing from `.env.example`, `Settings`, and
-      `docs/deployment.md`.
+      `docs/deployment.md` §8c (`auth_*` also in `docs/auth.md` and `SECURITY.md`).
 - [ ] No new metric is missing from `docs/deployment.md` §9a and the README.
 - [ ] A new permissive setting has a matching entry in `notices.config_warnings`, and the
       default configuration still refuses no command (ADR 0013).
@@ -49,8 +50,9 @@ if applicable: "Closes F-6 from docs/runbook.md". -->
 
 Tick if this PR touches any of: `patterns.py`, `audit.py`, `redaction.py`,
 `policy.py`, the `Relay.run()` body or a resource handler in `server.py`,
-`auth/oauth.py`, `metrics.py`, `seccomp.py`, `broker.py`, `binding.py`, `approval.py`,
-`sshpool.py`, `verifier.py`, `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`,
+`auth/oauth.py`, `auth/admin.py`, `auth/resource.py`, `metrics.py`, `seccomp.py`,
+`broker.py`, `binding.py`, `shellsyntax.py`, `approval.py`, `sshpool.py`, `verifier.py`,
+`deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`,
 or the release/SBOM workflows and their tooling locks. (Full list with rationale:
 runbook §3.3.)
 
@@ -76,3 +78,13 @@ test(s); for other server changes the full local loop is usually enough. -->
 - [ ] `ruff check . && ruff format --check . && mypy && pytest -q`
       passes locally.
 - [ ] New behavior has a paired test (under `tests/`).
+- [ ] Classifier or redactor change: `pytest -m fuzz -v` passes.
+- [ ] Docs change: the strict site build and `scripts/check_docs_site.py` pass.
+- [ ] A user-visible change is under `[Unreleased]` in `CHANGELOG.md`.
+- [ ] Every commit is signed.
+
+## Risk and rollback
+
+<!-- Skipped checks, remaining risks and how to roll back. For a change to
+control, authority, recovery or isolation, link the STPA and threat analysis.
+Otherwise say in one line why it does not apply. See AGENTS.md. -->

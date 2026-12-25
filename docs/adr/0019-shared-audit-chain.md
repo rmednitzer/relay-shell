@@ -92,66 +92,66 @@ Controlled process: the audit trail's integrity evidence. Controllers: each rela
   noise (→ L-1). H-2: an audit write blocks or fails because of the coordination (→ L-2).
   H-3: a record that was never written leaves no trace in the chain (→ L-1).
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): a process appends a record linked to a stale anchor while
-    another process has appended (H-1).
-  - UCA-2 (too late / too long): a process waits indefinitely for the lock, stalling tool
-    calls (H-2).
-  - UCA-3 (provided unsafely): the lock file is taken for a log segment and shipped or
-    verified as one (H-1).
-  - UCA-4 (provided unsafely): the logger follows a planted symlink at the lock path and
-    creates or locks a file elsewhere (H-2).
-  - UCA-5 (provided unsafely): after a failed append, the next append re-reads the anchor
-    from a tail another writer or a rotation produced, so the chain closes over the lost
-    record (H-3).
-  - UCA-6 (not provided): every discarded logger keeps its lock descriptor open until the
-    process runs out of descriptors and audit writes fail (H-2).
-  - UCA-7 (provided unsafely, 2026-12-15): after the log was truncated, or lost a record in a
-    copytruncate window, the next append re-reads the anchor from the shorter tail and
-    reuses the lost records' `seq` values, so the chain verifies without them (H-3).
-  - UCA-8 (provided unsafely, 2026-12-15): an append is written onto the partial last line
-    an interrupted append left, so both records are lost to a parser and a restart begins a
-    genesis seam that cannot be approved (H-1, H-3). When the torn append was the first
-    record of a fresh log, the repair has no complete record to continue from and the next
-    record starts at genesis after the fragment; a verifier that skips the fragment as
-    legacy history passes the log as complete (H-3).
+    - UCA-1 (provided unsafely): a process appends a record linked to a stale anchor while
+      another process has appended (H-1).
+    - UCA-2 (too late / too long): a process waits indefinitely for the lock, stalling tool
+      calls (H-2).
+    - UCA-3 (provided unsafely): the lock file is taken for a log segment and shipped or
+      verified as one (H-1).
+    - UCA-4 (provided unsafely): the logger follows a planted symlink at the lock path and
+      creates or locks a file elsewhere (H-2).
+    - UCA-5 (provided unsafely): after a failed append, the next append re-reads the anchor
+      from a tail another writer or a rotation produced, so the chain closes over the lost
+      record (H-3).
+    - UCA-6 (not provided): every discarded logger keeps its lock descriptor open until the
+      process runs out of descriptors and audit writes fail (H-2).
+    - UCA-7 (provided unsafely, 2026-12-15): after the log was truncated, or lost a record in a
+      copytruncate window, the next append re-reads the anchor from the shorter tail and
+      reuses the lost records' `seq` values, so the chain verifies without them (H-3).
+    - UCA-8 (provided unsafely, 2026-12-15): an append is written onto the partial last line
+      an interrupted append left, so both records are lost to a parser and a restart begins a
+      genesis seam that cannot be approved (H-1, H-3). When the torn append was the first
+      record of a fresh log, the repair has no complete record to continue from and the next
+      record starts at genesis after the fragment; a verifier that skips the fragment as
+      legacy history passes the log as complete (H-3).
 - **Constraints.**
-  - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
-    Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
-    (four processes, 600 records, one genesis-anchored chain, repeated runs) and
-    `test_a_restarted_process_continues_another_writers_chain`, and across rotation by
-    `test_rotation_between_writers_keeps_the_chain_continuous` (create and copytruncate).
-  - SC-2 (UCA-2): the lock is held only around one formatted write; the kernel releases it when a
-    holder dies; a failed `flock` writes anyway. Lock failure is covered by
-    `test_unopenable_lock_keeps_logging`.
-  - SC-3 (UCA-3): the lock file name starts with a dot. Verified by
-    `test_lock_file_never_matches_the_audit_glob`.
-  - SC-4 (UCA-4): `O_NOFOLLOW` and a regular-file check. Verified by
-    `test_symlinked_lock_is_not_followed` and `test_lock_file_is_private_and_beside_the_log`.
-  - SC-5 (UCA-5): the handler flags a failed write and the next append keeps the in-memory
-    anchor. Verified by `test_failed_append_is_not_covered_by_another_writer`,
-    `test_failed_append_is_not_covered_by_a_rotation` and
-    `test_chain_resyncs_again_after_a_successful_append`.
-  - SC-6 (UCA-6): a finalizer and `close()` release the descriptor. Verified by
-    `test_discarded_loggers_release_the_lock_descriptor` and
-    `test_close_releases_the_lock_descriptor`.
-  - SC-7 (UCA-7): `_sync_chain` never moves the anchor backwards or onto a diverging tail,
-    and marks the sink degraded when it keeps it. Verified in
-    `tests/test_audit_integrity.py` by `test_truncation_under_a_running_logger_leaves_a_seam`,
-    `test_truncation_to_empty_without_a_rotated_file_leaves_a_seam` and
-    `test_a_record_lost_in_a_copytruncate_window_leaves_a_seam`, and off-host by
-    `tests/test_evidence_deploy.py::test_verifier_rejects_a_record_lost_in_a_copytruncate_window`.
-    Writers and rotation are unaffected: `test_other_writers_and_rotation_do_not_degrade`,
-    `test_a_clean_copytruncate_continues_and_does_not_degrade` and the SC-1 tests.
-  - SC-8 (UCA-8): under both locks, an append first ends a partial last line with a newline
-    and marks the sink degraded; a restart continues from the last complete record before
-    such a fragment (ADR 0007, "Lone surrogates, truncation and torn appends"). Both
-    verifiers report a line that is not JSON wherever it is, before the first chained record
-    too, so a fragment with no complete record before it still fails verification. Verified
-    by `test_a_torn_append_is_terminated_after_a_restart`,
-    `test_a_torn_append_in_a_running_logger_stays_one_invalid_line`,
-    `test_a_complete_last_record_without_a_newline_is_continued`,
-    `test_a_torn_first_append_is_reported_by_both_verifiers` and
-    `tests/test_evidence_deploy.py::test_verifier_reports_a_torn_line_once`.
+    - SC-1 (UCA-1): every chained append happens under the file lock and after `_sync_chain`.
+      Verified by `tests/test_audit_chain_processes.py::test_concurrent_processes_keep_one_chain`
+      (four processes, 600 records, one genesis-anchored chain, repeated runs) and
+      `test_a_restarted_process_continues_another_writers_chain`, and across rotation by
+      `test_rotation_between_writers_keeps_the_chain_continuous` (create and copytruncate).
+    - SC-2 (UCA-2): the lock is held only around one formatted write; the kernel releases it when a
+      holder dies; a failed `flock` writes anyway. Lock failure is covered by
+      `test_unopenable_lock_keeps_logging`.
+    - SC-3 (UCA-3): the lock file name starts with a dot. Verified by
+      `test_lock_file_never_matches_the_audit_glob`.
+    - SC-4 (UCA-4): `O_NOFOLLOW` and a regular-file check. Verified by
+      `test_symlinked_lock_is_not_followed` and `test_lock_file_is_private_and_beside_the_log`.
+    - SC-5 (UCA-5): the handler flags a failed write and the next append keeps the in-memory
+      anchor. Verified by `test_failed_append_is_not_covered_by_another_writer`,
+      `test_failed_append_is_not_covered_by_a_rotation` and
+      `test_chain_resyncs_again_after_a_successful_append`.
+    - SC-6 (UCA-6): a finalizer and `close()` release the descriptor. Verified by
+      `test_discarded_loggers_release_the_lock_descriptor` and
+      `test_close_releases_the_lock_descriptor`.
+    - SC-7 (UCA-7): `_sync_chain` never moves the anchor backwards or onto a diverging tail,
+      and marks the sink degraded when it keeps it. Verified in
+      `tests/test_audit_integrity.py` by `test_truncation_under_a_running_logger_leaves_a_seam`,
+      `test_truncation_to_empty_without_a_rotated_file_leaves_a_seam` and
+      `test_a_record_lost_in_a_copytruncate_window_leaves_a_seam`, and off-host by
+      `tests/test_evidence_deploy.py::test_verifier_rejects_a_record_lost_in_a_copytruncate_window`.
+      Writers and rotation are unaffected: `test_other_writers_and_rotation_do_not_degrade`,
+      `test_a_clean_copytruncate_continues_and_does_not_degrade` and the SC-1 tests.
+    - SC-8 (UCA-8): under both locks, an append first ends a partial last line with a newline
+      and marks the sink degraded; a restart continues from the last complete record before
+      such a fragment (ADR 0007, "Lone surrogates, truncation and torn appends"). Both
+      verifiers report a line that is not JSON wherever it is, before the first chained record
+      too, so a fragment with no complete record before it still fails verification. Verified
+      by `test_a_torn_append_is_terminated_after_a_restart`,
+      `test_a_torn_append_in_a_running_logger_stays_one_invalid_line`,
+      `test_a_complete_last_record_without_a_newline_is_continued`,
+      `test_a_torn_first_append_is_reported_by_both_verifiers` and
+      `tests/test_evidence_deploy.py::test_verifier_reports_a_torn_line_once`.
 - **Causal scenarios.** CS-1: an operator runs two MCP clients against one host; both start
   relay-shell over stdio with the chain on; their interleaved records fork the chain, and the
   weekly verification report shows a break that is ignored, as is the next one, which is real

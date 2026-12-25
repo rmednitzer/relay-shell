@@ -97,52 +97,52 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
   command to see it (→ L-1). H-2: a call whose remote effect is unknown is reported as not
   having happened, so the caller retries it (→ L-1, L-2).
 - **Unsafe control actions.**
-  - UCA-1 (provided unsafely): re-running a failed state-changing command to read its error
-    (H-1 → L-1).
-  - UCA-2 (provided unsafely): retrying an SSH command after a connection loss that let it
-    run (H-2 → L-1).
-  - UCA-3 (provided unsafely): treating a fanout host whose connection dropped as untouched
-    (H-2 → L-2).
-  - UCA-4 (provided unsafely): reading a tail as the whole output and missing an earlier
-    error (→ L-2).
-  - UCA-5 (provided unsafely): acting on a result whose structure misreports it: an
-    `ssh_fanout` object cut mid-string that no longer parses, or remote output that starts
-    `[ERROR: ` read as the relay's own failure text when no exit status arrived (→ L-2).
+    - UCA-1 (provided unsafely): re-running a failed state-changing command to read its error
+      (H-1 → L-1).
+    - UCA-2 (provided unsafely): retrying an SSH command after a connection loss that let it
+      run (H-2 → L-1).
+    - UCA-3 (provided unsafely): treating a fanout host whose connection dropped as untouched
+      (H-2 → L-2).
+    - UCA-4 (provided unsafely): reading a tail as the whole output and missing an earlier
+      error (→ L-2).
+    - UCA-5 (provided unsafely): acting on a result whose structure misreports it: an
+      `ssh_fanout` object cut mid-string that no longer parses, or remote output that starts
+      `[ERROR: ` read as the relay's own failure text when no exit status arrived (→ L-2).
 - **Constraints.**
-  - SC-1 (UCA-1): a failed call and a non-zero exit keep a bounded tail and a timeout keeps its
-    partial output. Verified by `tests/test_failure_output.py` (runner, executors, fanout) and
-    `tests/test_shell.py::test_run_command_failure_keeps_the_last_lines`,
-    `test_run_command_timeout_returns_partial_output`.
-  - SC-2 (UCA-2): any SSH connection failure other than a refused channel is reported as
-    `OutcomeUnknownError` with the `outcome unknown` guidance. Verified by
-    `tests/test_failure_output.py::test_ssh_connection_loss_mid_command_is_outcome_unknown`,
-    `test_ssh_connection_loss_while_starting_is_outcome_unknown` and
-    `test_ssh_refused_channel_is_an_ordinary_error`.
-  - SC-3 (UCA-3): `ssh_fanout` never labels an unknown outcome `UNREACHABLE`. Verified by
-    `test_fanout_does_not_call_a_lost_outcome_unreachable`.
-  - SC-4 (UCA-4): the marker names the total and the head and tail sizes, and the capture names
-    the bytes not kept, so a partial view is always visibly partial. Verified by the
-    property tests in `tests/test_failure_output.py` (`test_keep_tail_bounds_and_names_both_parts`)
-    and `test_capture_failure_view_names_the_gap`. Amended 2026-12-15: output a capture cut
-    is marked with the true total even when the kept head fits the caller's limit, stderr it
-    left out is named, and `session_recv` consumes only the bytes whose text it returns.
-    Verified by `tests/test_partial_output.py` (`test_shell_exec_cut_by_the_capture_cap_is_marked`,
-    `test_shell_exec_marks_stderr_the_capture_left_out`,
-    `test_ssh_exec_cut_by_the_capture_cap_is_marked`,
-    `test_fanout_host_output_cut_by_the_capture_is_marked`,
-    `test_session_recv_returns_every_drained_byte`).
-  - SC-5 (decisions 2 and 3): success output is unchanged and memory stays bounded. Verified
-    by `tests/test_shell.py::test_run_command_success_over_cap_stays_head_only`,
-    `tests/test_failure_output.py::test_ssh_success_over_cap_is_unchanged`,
-    `test_runner_success_truncation_is_head_only` and
-    `test_capture_head_budget_is_shared_and_tails_are_bounded`.
-  - SC-6 (UCA-5, added 2026-12-15): `ssh_fanout` bounds each host's output by its encoded JSON
-    size, so the object fits `RELAY_SHELL_MAX_OUTPUT` and parses whatever the hosts print; an
-    SSH result with no exit status starts with the relay-written `[exit unknown]`, so its body
-    is never read as relay text. Verified by `tests/test_partial_output.py`
-    (`test_fanout_result_fits_the_limit_and_parses`,
-    `test_ssh_exec_without_exit_status_is_never_read_as_relay_text`,
-    `test_fanout_without_exit_status_says_so`).
+    - SC-1 (UCA-1): a failed call and a non-zero exit keep a bounded tail and a timeout keeps its
+      partial output. Verified by `tests/test_failure_output.py` (runner, executors, fanout) and
+      `tests/test_shell.py::test_run_command_failure_keeps_the_last_lines`,
+      `test_run_command_timeout_returns_partial_output`.
+    - SC-2 (UCA-2): any SSH connection failure other than a refused channel is reported as
+      `OutcomeUnknownError` with the `outcome unknown` guidance. Verified by
+      `tests/test_failure_output.py::test_ssh_connection_loss_mid_command_is_outcome_unknown`,
+      `test_ssh_connection_loss_while_starting_is_outcome_unknown` and
+      `test_ssh_refused_channel_is_an_ordinary_error`.
+    - SC-3 (UCA-3): `ssh_fanout` never labels an unknown outcome `UNREACHABLE`. Verified by
+      `test_fanout_does_not_call_a_lost_outcome_unreachable`.
+    - SC-4 (UCA-4): the marker names the total and the head and tail sizes, and the capture names
+      the bytes not kept, so a partial view is always visibly partial. Verified by the
+      property tests in `tests/test_failure_output.py` (`test_keep_tail_bounds_and_names_both_parts`)
+      and `test_capture_failure_view_names_the_gap`. Amended 2026-12-15: output a capture cut
+      is marked with the true total even when the kept head fits the caller's limit, stderr it
+      left out is named, and `session_recv` consumes only the bytes whose text it returns.
+      Verified by `tests/test_partial_output.py` (`test_shell_exec_cut_by_the_capture_cap_is_marked`,
+      `test_shell_exec_marks_stderr_the_capture_left_out`,
+      `test_ssh_exec_cut_by_the_capture_cap_is_marked`,
+      `test_fanout_host_output_cut_by_the_capture_is_marked`,
+      `test_session_recv_returns_every_drained_byte`).
+    - SC-5 (decisions 2 and 3): success output is unchanged and memory stays bounded. Verified
+      by `tests/test_shell.py::test_run_command_success_over_cap_stays_head_only`,
+      `tests/test_failure_output.py::test_ssh_success_over_cap_is_unchanged`,
+      `test_runner_success_truncation_is_head_only` and
+      `test_capture_head_budget_is_shared_and_tails_are_bounded`.
+    - SC-6 (UCA-5, added 2026-12-15): `ssh_fanout` bounds each host's output by its encoded JSON
+      size, so the object fits `RELAY_SHELL_MAX_OUTPUT` and parses whatever the hosts print; an
+      SSH result with no exit status starts with the relay-written `[exit unknown]`, so its body
+      is never read as relay text. Verified by `tests/test_partial_output.py`
+      (`test_fanout_result_fits_the_limit_and_parses`,
+      `test_ssh_exec_without_exit_status_is_never_read_as_relay_text`,
+      `test_fanout_without_exit_status_says_so`).
 - **Causal scenarios.** CS-1: a model sees `[exit 2]` and the first 64 KiB of a build log, and
   runs the build again with `| tail` to find the error (UCA-1, prevented by SC-1). CS-2: a
   deploy over SSH loses its connection after the remote side started; the client sees

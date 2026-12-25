@@ -4,8 +4,8 @@
 # Run on a single file: `pre-commit run --files <path>`
 # Run on the whole tree: `pre-commit run --all-files`
 #
-# These hooks mirror the CI loop. A green local run is the bar before
-# pushing; CI is the second line of defence, not the first. Banned-import
+# These hooks run the ruff and mypy gates plus file checks. They do not run
+# the tests, so run `pytest -q` before pushing. Banned-import
 # checks (no synchronous `requests` / `urllib3`) live inside the ruff
 # config (`[tool.ruff.lint.flake8-tidy-imports.banned-api]` in
 # `pyproject.toml`) so they fire identically here and in CI.

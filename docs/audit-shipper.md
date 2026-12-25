@@ -1,3 +1,7 @@
+---
+description: "Ship the audit log off-host with Vector, Fluent Bit or systemd-journal-remote, and check that records arrive."
+---
+
 # Shipping the audit log off-host
 
 `relay-shell` writes one JSON object per line to a local audit file
@@ -73,7 +77,8 @@ The relay's installer creates `/var/log/relay-shell/audit.jsonl` as
 `deploy/logrotate/relay-shell`). The shipper needs read access. Two
 documented approaches:
 
-- **Dedicated shipper user + POSIX ACL (recommended).** Keep the
+- **Dedicated shipper user + POSIX ACL (recommended).** Install the `acl`
+  package first (`sudo apt-get install -y acl`). Keep the
   shipper under its own service account and grant explicit
   read with `setfacl -m u:<shipper>:r /var/log/relay-shell/audit.jsonl`
   plus a `setfacl -m u:<shipper>:rx /var/log/relay-shell`. The audit
@@ -278,7 +283,7 @@ sudo journalctl -u vector -n 100 --no-pager | grep -iE "error|warn" || true
 # the service cannot open (docs/deployment.md section 6a).
 
 # Internal metrics: events received, retries, buffer usage.
-curl -s http://127.0.0.1:9598/metrics | grep -E '^vector_(events|errors|buffer)'
+curl -s http://127.0.0.1:9598/metrics | grep -E '^vector_(component_(received_events|errors|discarded_events)_total|buffer_)'
 ```
 
 ### Troubleshoot
@@ -356,9 +361,13 @@ sudo apt-get update && sudo apt-get install -y fluent-bit
     Rotate_Wait       30
     DB                /var/lib/fluent-bit/relay-shell-audit.db
     DB.Sync           normal
+    # Read a file with no stored offset from its start, not its end.
+    Read_from_Head    On
     Tag               relay_shell.audit
     Parser            relay_shell_audit
-    # Skip lines longer than Buffer_Max_Size instead of halting the file; alert on drops via the metrics endpoint.
+    # The default line limit is 32k, and one audit record can be longer.
+    Buffer_Max_Size   1M
+    # Skip lines longer than Buffer_Max_Size instead of halting the file; alert on drops via the agent log.
     Skip_Long_Lines   On
     storage.type      filesystem
 
@@ -377,7 +386,8 @@ sudo apt-get update && sudo apt-get install -y fluent-bit
     tls               On
     tls.verify        On
     tls.ca_file       /etc/fluent-bit/ca.pem
-    # Buffer to disk to survive upstream outages.
+    # Buffer to disk to survive upstream outages. At the limit Fluent Bit discards
+    # the oldest records, so size it for the longest outage you want to survive.
     storage.total_limit_size 256M
     Retry_Limit       False
     # Compression on the wire.
@@ -405,7 +415,7 @@ Keep Fluent Bit as its own user and grant read access with ACLs:
 
 ```bash
 sudo id -u fluent-bit >/dev/null 2>&1 || sudo useradd --system --home /var/lib/fluent-bit --shell /usr/sbin/nologin fluent-bit
-sudo install -d -m 0755 -o fluent-bit -g fluent-bit /var/lib/fluent-bit/storage
+sudo install -d -m 0755 -o fluent-bit -g fluent-bit /var/lib/fluent-bit /var/lib/fluent-bit/storage
 sudo setfacl -m u:fluent-bit:rx /var/log/relay-shell
 sudo chattr -a /var/log/relay-shell/audit.jsonl
 sudo setfacl -m u:fluent-bit:r /var/log/relay-shell/audit.jsonl
@@ -485,9 +495,12 @@ Wants=relay-shell.service
 Type=simple
 # tail -F follows rotation by name and reopens when logrotate's
 # `create` directive lands a new file. SyslogIdentifier sets a stable
-# tag in the journal; each MESSAGE is the original JSONL line verbatim
-# - the receiving SIEM is responsible for JSON-parsing it.
-ExecStart=/bin/sh -c 'exec /usr/bin/tail -n0 -F /var/log/relay-shell/audit.jsonl'
+# tag in the journal; each MESSAGE is the original JSONL line verbatim.
+# The receiving SIEM is responsible for JSON-parsing it.
+# -n +1 replays the current file on every start, so expect duplicates downstream.
+# Records rotated away while this unit was stopped are not sent.
+LogRateLimitIntervalSec=0
+ExecStart=/bin/sh -c 'exec /usr/bin/tail -n +1 -F /var/log/relay-shell/audit.jsonl'
 StandardOutput=journal
 SyslogIdentifier=relay-shell-audit
 User=relay-shell-audit-tail
@@ -507,6 +520,19 @@ sudo setfacl -m u:relay-shell-audit-tail:r /var/log/relay-shell/audit.jsonl
 sudo chattr +a /var/log/relay-shell/audit.jsonl
 sudo systemctl daemon-reload
 sudo systemctl enable --now relay-shell-audit-tail.service
+```
+
+journald splits a line longer than 48 KiB into several entries by default, and one audit record
+can be longer. Raise the limit. This setting applies to every service on the host.
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/relay-shell-audit.conf >/dev/null <<'EOF'
+[Journal]
+LineMax=1M
+EOF
+sudo systemctl restart systemd-journald
+sudo systemctl restart relay-shell-audit-tail.service
 ```
 
 Confirm in the journal:
@@ -529,13 +555,22 @@ sudo apt-get install -y systemd-journal-remote   # provides upload too
 ```ini
 [Upload]
 URL=https://journal-collector.example.org:19532
-# Mutual TLS - the upload side authenticates with a client cert.
-ServerKeyFile=/etc/ssl/private/journal-upload.key
+# Mutual TLS: the upload side authenticates with a client cert.
+ServerKeyFile=/run/credentials/systemd-journal-upload.service/journal-upload.key
 ServerCertificateFile=/etc/ssl/journal-upload.crt
 TrustedCertificateFile=/etc/ssl/journal-ca.crt
 ```
 
+The upload service runs under its own account, which cannot read `/etc/ssl/private`. A drop-in
+hands it the key as a systemd credential:
+
 ```bash
+sudo mkdir -p /etc/systemd/system/systemd-journal-upload.service.d
+sudo tee /etc/systemd/system/systemd-journal-upload.service.d/key.conf >/dev/null <<'EOF'
+[Service]
+LoadCredential=journal-upload.key:/etc/ssl/private/journal-upload.key
+EOF
+sudo systemctl daemon-reload
 sudo systemctl enable --now systemd-journal-upload.service
 ```
 
@@ -567,10 +602,10 @@ relay-shell` uses `create` (the new file is created at rotation),
 but it is **not** inode-safe in the strict sense Vector and Fluent Bit
 provide. A small race exists: if
 the relay writes the very last byte to the *old* inode after
-`tail -F` has switched to the *new* path, that byte ships when the
-rotated/compressed old file is ingested by your aggregator (it is
-still on disk under `audit.jsonl-YYYYMMDD[.gz]`), not through this
-forwarder. For an audit pipeline that is the documented price for
+`tail -F` has switched to the *new* path, this forwarder does not
+ship that byte. It stays on disk under `audit.jsonl-YYYYMMDD[.gz]`;
+the evidence mirror in `deploy/evidence/` copies rotated segments.
+For an audit pipeline that is the documented price for
 having no third-party agent on the host; if a zero-gap guarantee is
 required, prefer the Vector recipe.
 
@@ -582,9 +617,10 @@ required, prefer the Vector recipe.
   config (`create 0600 relay-shell relay-shell`) `tail -F` reopens
   the new file as soon as it appears.
 - **Upload backs off without recovering.** Check the collector cert
-  and that `19532/tcp` is reachable; `systemd-journal-upload`'s only
-  remediation on connection error is exponential back-off with no
-  on-disk spool.
+  and that `19532/tcp` is reachable. `systemd-journal-upload` saves the
+  cursor of the last uploaded entry and resumes from the journal after a
+  restart. The journal is the spool: entries removed by its retention
+  limits, or held only in a volatile journal across a reboot, are lost.
 
 ---
 
@@ -597,10 +633,15 @@ required, prefer the Vector recipe.
 | journald-centric ops org, no third-party agent on the host    | journal-remote      |
 | You want the audit record AND the journal both shipped        | journal-remote + a copy of the JSONL via Vector or Fluent Bit |
 
-Each preserves the same property: a remote copy of every audit
-record, written without modifying the on-host append-only file, with
-back-pressure that surfaces rather than silently dropping. The relay's
-audit guarantee ends at the filesystem; the shipper extends it to the
-rest of your stack. For chain verification and a verified rsync mirror
+Each makes a remote copy without modifying the on-host append-only file.
+They differ in what survives an outage. Vector and Fluent Bit store their
+position in the file and catch up while it is still named `audit.jsonl` and
+their buffer limits hold. Do not expect them to send records from a file that
+was rotated while they were stopped. Backfill those from the retained
+segments. The journal route can duplicate records after a
+restart, and loses those that are rotated away while it is stopped or
+removed from the journal before the upload. Alert on gaps on the receiving
+side, whichever you pick. With the [hash chain](deployment.md#6a-tamper-evident-chain-optional)
+on, a gap shows in `seq`. For chain verification and a verified rsync mirror
 of the rotated segments, see
 [`deploy/evidence/README.md`](https://github.com/rmednitzer/relay-shell/blob/main/deploy/evidence/README.md).

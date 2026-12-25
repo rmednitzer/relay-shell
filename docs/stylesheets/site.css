@@ -1,0 +1,231 @@
+/* Styles for the relay-shell documentation site.
+   Colours come from theme variables, so both schemes follow. Words, borders and
+   shapes carry the meaning, never colour alone. The wrappers in the Markdown are
+   plain <div>s that GitHub shows as ordinary lists, paragraphs and tables. */
+
+/* ---- Keyboard focus ---------------------------------------------------- */
+
+:focus-visible {
+  outline: 2px solid var(--md-typeset-a-color) !important;
+  outline-offset: 2px;
+}
+
+/* Keep a link that receives focus clear of the sticky header and tabs, and an entry
+   of the contents panel clear of the panel's sticky title. */
+.md-typeset :is(a, button, summary, input),
+.md-path__link {
+  scroll-margin-block: 3.2rem 1rem;
+}
+@media screen and (max-width: 59.984375em) {
+  /* Room for the floating "On this page" button. */
+  .md-typeset :is(a, button, summary, input) { scroll-margin-bottom: 3.8rem; }
+}
+@media screen and (min-width: 76.25em) {
+  .md-typeset :is(a, button, summary, input),
+  .md-path__link { scroll-margin-top: 5.6rem; }
+}
+.md-nav--secondary .md-nav__link { scroll-margin-block: 2.6rem .4rem; }
+
+/* On narrow screens the closed contents panel is transparent, but its links stay in
+   the tab order. Show the panel while keyboard focus is inside it. */
+@media screen and (max-width: 59.984375em) {
+  .md-sidebar--secondary .md-sidebar__inner:has(:focus-visible) {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+}
+
+/* The theme's accent colour is below 4.5:1 on the highlighted entry. */
+.md-nav .md-nav__item .md-nav__link--active,
+.md-nav .md-nav__item .md-nav__link--active code {
+  color: var(--md-default-fg-color);
+  font-weight: 700;
+}
+
+/* Targets of at least 24 by 24 px. */
+.md-typeset .headerlink { display: inline-block; min-width: 24px; text-align: center; }
+.md-typeset .md-code__button { min-width: 24px; min-height: 24px; }
+.md-path__link { min-height: 24px; }
+
+/* ---- Overview and Get started ------------------------------------------- */
+
+.md-typeset .rs-access {
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-inline-start: .3rem solid var(--md-typeset-a-color);
+  border-radius: .2rem;
+  padding: 0 .8rem;
+}
+
+.md-typeset .rs-tasks > ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
+  gap: .5rem;
+  margin-inline: 0;
+  padding: 0;
+  list-style: none;
+}
+.md-typeset .rs-tasks > ul > li {
+  margin: 0;
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-radius: .3rem;
+  padding: .4rem .7rem .6rem;
+  font-size: .7rem;
+}
+.md-typeset .rs-tasks li > strong:first-child {
+  display: block;
+  padding-block: .2rem;
+  font-size: .8rem;
+}
+/* The line break separates link and description on GitHub. */
+.md-typeset .rs-tasks li > strong:first-child + br { display: none; }
+
+/* ---- "Not in vX.Y.Z" label ----------------------------------------------- */
+
+.md-typeset .rs-unreleased {
+  border: 1px dashed currentcolor;
+  border-radius: .2rem;
+  padding: 0 .35em;
+  font-size: .85em;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* ---- Step lists: a vertical path. Step numbers are part of the text. ------ */
+
+.md-typeset .rs-flow > ul {
+  margin-inline: 0;
+  padding: 0;
+  list-style: none;
+}
+.md-typeset .rs-flow > ul > li {
+  position: relative;
+  margin: 0;
+  padding: 0 0 .8rem 1.4rem;
+}
+.md-typeset .rs-flow > ul > li::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: .4rem;
+  width: .4rem;
+  height: .4rem;
+  border: 2px solid var(--md-default-fg-color--light);
+  border-radius: 50%;
+}
+.md-typeset .rs-flow > ul > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(.2rem + 1px);
+  top: 1.1rem;
+  bottom: -.3rem;
+  border-inline-start: 2px solid var(--md-default-fg-color--lighter);
+}
+.md-typeset .rs-flow li > p { margin: 0; }
+/* The second paragraph of a step says how the call can end there. */
+.md-typeset .rs-flow li > p + p {
+  margin-top: .2rem;
+  border-inline-start: .15rem solid var(--md-default-fg-color--lighter);
+  padding-inline-start: .5rem;
+}
+
+/* ---- Checklists ----------------------------------------------------------- */
+
+/* A list to work through, not a form: draw an empty box, drop the unlabelled input. */
+.md-typeset .task-list-control input { display: none; }
+.md-typeset .task-list-indicator::before {
+  box-sizing: border-box;
+  width: .9em;
+  height: .9em;
+  border: 1px solid var(--md-default-fg-color--light);
+  border-radius: .1rem;
+  background-color: transparent;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+/* ---- Code ------------------------------------------------------------------ */
+
+/* Long lines wrap. Leave the line spans inline: as blocks, they make the copy button
+   add a blank line after every line, which breaks backslash continuations. */
+.md-typeset .highlight pre > code { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---- Tables ------------------------------------------------------------------ */
+
+/* Keep a name whole, except on phones: in the first column, and in the second of a table
+   with three when the cell holds nothing else. */
+@media screen and (min-width: 45em) {
+  .md-typeset table:not([class]) td:first-child code,
+  .md-typeset table:not([class]):has(th:nth-child(3)):not(:has(th:nth-child(4))) td:nth-child(2) > code:only-child {
+    white-space: nowrap;
+  }
+}
+
+/* ---- Tables on phones ------------------------------------------------------ */
+
+@media screen and (max-width: 44.984375em) {
+  .md-typeset table:not([class]) :is(th, td) { min-width: 0; padding: .6em .7em; }
+
+  /* Two columns fit the screen. */
+  .md-typeset table:not([class]):not(:has(th:nth-child(3))) :is(th, td) { overflow-wrap: anywhere; }
+  .md-typeset table:not([class]):not(:has(th:nth-child(3))) :is(th, td):first-child {
+    width: 40%;
+    min-width: 6.5rem;
+  }
+
+  /* Three columns fit a 360 px screen. Wider tables scroll sideways. Both keep the
+     naming column in view. */
+  .md-typeset table:not([class]):has(th:nth-child(3)) { overflow: visible; }
+  .md-typeset table:not([class]):has(th:nth-child(3)) :is(th, td) { min-width: 4.5rem; overflow-wrap: anywhere; }
+  .md-typeset table:not([class]):has(th:nth-child(3)):not(:has(th:nth-child(4))) :is(th, td):nth-child(3) { min-width: 5.5rem; }
+  .md-typeset table:not([class]):has(th:nth-child(4)) :is(th, td) { min-width: 7rem; overflow-wrap: normal; }
+  .md-typeset table:not([class]):has(th:nth-child(4)) :is(th, td):nth-child(n+3):last-child { min-width: 12rem; }
+  .md-typeset table:not([class]):has(th:nth-child(3)) :is(th, td):first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    min-width: 5.5rem;
+    max-width: 7rem;
+    overflow-wrap: anywhere;
+    border-inline-end: 1px solid var(--md-default-fg-color--lighter);
+    background: var(--md-default-bg-color);
+  }
+
+  /* The decision index becomes one block per record: ADR, title, status, date, subject. */
+  .md-typeset .rs-records .md-typeset__table,
+  .md-typeset .rs-records :is(table:not([class]), tbody, tr) { display: block; min-width: 0; }
+  .md-typeset .rs-records thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .md-typeset .rs-records tr {
+    border-top: 1px solid var(--md-default-fg-color--lighter);
+    padding: .6em .7em;
+  }
+  .md-typeset .rs-records table:not([class]):has(th:nth-child(3)) td:nth-child(n) {
+    position: static;
+    display: inline;
+    min-width: 0;
+    max-width: none;
+    border: 0;
+    padding: 0 .4em 0 0;
+    background: none;
+  }
+  .md-typeset .rs-records table:not([class]):has(th:nth-child(3)) td:nth-child(5) { display: block; margin-top: .3em; }
+  .md-typeset .rs-records td:nth-child(2) { font-weight: 700; }
+  .md-typeset .rs-records td:nth-child(3)::before { content: "\A Status: "; white-space: pre; }
+  .md-typeset .rs-records td:nth-child(4)::before { content: "Date: "; }
+}
+
+/* ---- Print and forced colours ---------------------------------------------- */
+
+@media print {
+  .md-typeset .rs-tasks > ul { display: block; }
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight !important; }
+  .md-path__item:not(:first-child)::before { background-color: CanvasText; }
+}

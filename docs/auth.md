@@ -1,3 +1,7 @@
+---
+description: "The OAuth 2.1 lifecycle: registration, operator approval, tokens, refresh, revocation and request limits."
+---
+
 # Authentication (OAuth 2.1)
 
 > **Opt-in; disabled by default.** `relay-shell` runs with **no
@@ -110,18 +114,14 @@ refresh token. The client must persist the *latest* refresh token; if two
 requests race a refresh, one wins and the other gets `invalid_grant`
 (single-use is enforced by deleting the record before issuing).
 
-```
-register (once) ──> authorize+PKCE ──> code ──> exchange ──> access(1h) + refresh(30d)
-                                                                  │
-                              access expires (lazy 401)           │ every <30d
-                                                                  ▼
-                                              exchange_refresh_token (old refresh consumed)
-                                                                  │
-                                                                  ▼
-                                                    new access(1h) + new refresh(30d) ──┐
-                                                                  ▲                      │
-                                                                  └──────────────────────┘
-```
+In order, with the default lifetimes:
+
+1. **Once:** register, then authorize with PKCE and exchange the code for an access token
+   (1 hour) and a refresh token (30 days).
+2. **Every call:** send the access token, until a call answers 401 because it expired.
+3. **Refresh:** present the refresh token. It is consumed, and the client gets a new access
+   token (1 hour) and a new refresh token (30 days).
+4. **Repeat** steps 2 and 3. After 30 days without a refresh, start again at the authorization.
 
 #### Reuse of a rotated-out refresh token
 
@@ -149,7 +149,8 @@ UCA-3 provided unsafely, a replay by client B revokes client A
 (`test_a_replay_by_another_client_id_does_not_revoke_the_owner`). Scenario CS-1: the thief
 refreshes first and the real client's next refresh is the replay, so the thief's family is
 revoked together with the client's (the client re-authorizes, which is the intended outcome).
-Limits: reuse detection needs a retained marker and a replay outside the grace window.
+Limits: reuse detection needs a retained marker and a replay outside the grace window. The
+64-marker cap means that many later rotations can drop a marker.
 It cannot attribute a replay to a person. `client_secret` values are stored as the SDK compares them (raw) in
 `clients.json` (0600, state dir 0700).
 
@@ -177,6 +178,8 @@ expire or are separately revoked. [RFC 7009 §2.1](https://www.rfc-editor.org/rf
 permits revoking a related refresh token and recommends invalidating access
 tokens from the same grant when revoking a refresh token. The provider
 does not implement that recommendation. See the `test_revoke_*` cases.
+
+A public client can revoke its tokens without a client secret. <span class="rs-unreleased">Not in v0.6.0</span>
 
 To remove a registration and its grants, follow the
 [operator procedure](#operator-approval). During an incident,
@@ -240,6 +243,10 @@ The list does not verify token removal. After an error or interrupted
 removal, keep access contained and reconcile all four files privately
 before retrying or reopening access.
 
+`--auth-reject` can report success without removing codes or tokens if `codes.json` or
+`tokens.json` is damaged or unreadable. Check that both files hold valid JSON before you rely on
+a removal.
+
 - **Upgrading and restoring.** If `approvals.json` is absent on provider
   startup, existing registrations are carried over as approved. Restore
   the state files together. Review entries marked "carried over".
@@ -249,11 +256,16 @@ before retrying or reopening access.
 - **Opting out.** `RELAY_SHELL_AUTH_REQUIRE_APPROVAL=false` restores the previous
   behavior. Do that only where the edge itself authenticates the caller (a client
   certificate or an identity-aware proxy in front of `/register` and `/authorize`).
+  `server_info.warnings` does not report this setting, nor
+  `RELAY_SHELL_AUTH_SINGLE_CLIENT=false`, so check the environment file itself.
 
 ### Residual: approval gates the client, not each authorization
 
 Approval is a one-time decision about a *client*. For an approved client the
-authorization endpoint still has no login step, and the Caddy template leaves `/authorize`,
+authorization endpoint still has no login step. The
+[OAuth 2.1 draft](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1) requires the
+authorization server to authenticate the resource owner first (section 3.1). The built-in
+provider does not meet that requirement. In addition, the Caddy template leaves `/authorize`,
 `/register`, `/token` and `/revoke` public (EDGE-1) so remote connectors can onboard. Anyone
 who can reach `/authorize` and presents the `client_id`, a PKCE challenge and the exact
 registered `redirect_uri` receives a code, and `/token` redeems it. A confidential client
@@ -262,7 +274,8 @@ registered `redirect_uri` receives a code, and `/token` redeems it. A confidenti
 `http://localhost:PORT/cb` is the weak case: whoever holds its `client_id` can run their own
 listener on that port and obtain a token. A `client_id` is not a secret; it appears in
 authorize URLs and in the edge access log (the access log does not record the redirect's
-`Location` header, which carries the authorization code).
+`Location` header, which carries the authorization code). The provider also accepts redirect
+URIs with `http://` on hosts other than loopback. Reject such a client.
 
 What bounds this (accepted, 2026-10-14, A14-A2): the MCP endpoint and every other operational
 path stay behind the edge CIDR gate (`RELAY_SHELL_EDGE_CLIENT_CIDRS`), so a token minted from
@@ -304,9 +317,14 @@ once the first client registers:
   existing `client_id` as a no-op.
 
 Set it to `false` for a multi-client deployment, where ordinary DCR (including
-metadata updates) applies.
+metadata updates) applies. Pending registrations then have no cap and no expiry,
+and the shipped edge template leaves `/register` public. Before you turn the
+lockdown off, restrict `/register` at the edge to the sources you trust. An
+optional request limit only slows the growth.
 
 ## Optional request limits
+
+<span class="rs-unreleased">Not in v0.6.0</span>
 
 Set `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` to an integer from 1 to 60,000
 to cap each of `/register`, `/authorize`, `/token` and `/revoke` separately.
@@ -338,7 +356,7 @@ See [deployment checks](deployment.md#public-oauth-request-limits) and
 | Enabled | `RELAY_SHELL_AUTH_ENABLED` | `false` | Master switch (HTTP transport only). |
 | Single client | `RELAY_SHELL_AUTH_SINGLE_CLIENT` | `true` | Freeze DCR after the first client. |
 | Require approval | `RELAY_SHELL_AUTH_REQUIRE_APPROVAL` | `true` | A new client is pending until `relay-shell --auth-approve`. |
-| Requests per minute | `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` | `0` (off) | Per route and process, shared by all clients. |
+| Requests per minute | `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` | `0` (off) | Per route and process, shared by all clients. <span class="rs-unreleased">Not in v0.6.0</span> |
 | Access TTL | `RELAY_SHELL_AUTH_ACCESS_TTL` | `3600` (1 h) | Bearer access-token lifetime. |
 | Refresh TTL | `RELAY_SHELL_AUTH_REFRESH_TTL` | `2592000` (30 d) | Refresh-token lifetime (resets on each rotation). |
 | Code TTL | `RELAY_SHELL_AUTH_CODE_TTL` | `300` (5 min) | Authorization-code lifetime (single-use). |

@@ -51,6 +51,9 @@ theme:
     - navigation.tabs
     - navigation.tabs.sticky
     - navigation.sections
+    # Breadcrumbs, and previous/next links at the end of a page.
+    - navigation.path
+    - navigation.footer
     - navigation.top
     # Full page loads keep legacy bookmarks in view after navigation (DOC-7).
     - navigation.tracking
@@ -60,6 +63,10 @@ theme:
     - search.share
     - content.code.copy
     - content.action.edit
+
+# Local styles only. The build refuses any script besides the theme's own bundle.
+extra_css:
+  - stylesheets/site.css
 
 markdown_extensions:
   - abbr
@@ -73,49 +80,67 @@ markdown_extensions:
       permalink: true
   - pymdownx.details
   - pymdownx.highlight:
-      anchor_linenums: true
+      # Line anchors would put one empty link per code line into the tab order.
+      anchor_linenums: false
       line_spans: __span
       pygments_lang_class: true
   - pymdownx.inlinehilite
   - pymdownx.superfences
+  # Shows "- [ ]" checklists as boxes, as GitHub does.
+  - pymdownx.tasklist:
+      custom_checkbox: true
   - pymdownx.tabbed:
       alternate_style: true
 
 plugins:
   - search
 
+# Grouped by what the reader came to do. File paths, and so page addresses, are unchanged.
 nav:
   - Overview: index.md
-  - Guides:
-      - Architecture: architecture.md
-      - Tool reference: tools.md
+  - Get started: getting-started.md
+  - Deploy and operate:
       - Deployment: deployment.md
       - Authentication: auth.md
       - Audit shipping: audit-shipper.md
-      - Release trust: release-trust.md
+  - Reference:
+      - Tool reference: tools.md
+      - Architecture: architecture.md
+  - Maintain:
       - Maintenance runbook: runbook.md
+      - Release trust: release-trust.md
+      - Changelog: https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md
+      - Backlog: https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md
+      - Security policy: https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md
+  # A new record goes into one subject group here and in adr/README.md.
   - Decision records:
-      - Overview: adr/README.md
-      - 0001 · Runtime, SDK and SSH library: adr/0001-runtime-and-sdk.md
-      - 0002 · Unsandboxed, full-access posture: adr/0002-no-sandbox-full-access.md
-      - 0003 · Tiered authority: adr/0003-tiered-authority.md
-      - 0004 · Automated TLS at the edge: adr/0004-edge-tls-automation.md
-      - 0005 · Codebase validation against known-good sources: adr/0005-codebase-validation.md
-      - 0006 · Syscall audit channel (seccomp notify): adr/0006-seccomp-notify-audit-channel.md
-      - 0007 · Tamper-evident audit hash chain: adr/0007-audit-hash-chain.md
-      - 0008 · Operating-guidance prompt: adr/0008-operating-guidance-prompt.md
-      - 0009 · Tier-3 confirmation broker: adr/0009-tier3-confirmation-broker.md
-      - 0010 · Rollback / verify pairing (proposed): adr/0010-rollback-verify-broker.md
-      - 0011 · Windows targets over OpenSSH + PowerShell 7: adr/0011-windows-openssh-powershell.md
-      - 0012 · Cancel-safe session teardown: adr/0012-cancel-safe-session-teardown.md
-      - 0013 · Open by default, with unsafe notices: adr/0013-open-by-default-with-unsafe-notices.md
-      - 0014 · Fresh-process syscall auditing and installer recovery: adr/0014-seccomp-launch-and-install-recovery.md
-      - 0015 · Signed operator approval: adr/0015-signed-operator-approval.md
-      - 0016 · isError flag on failed calls: adr/0016-protocol-error-flag.md
-      - 0017 · Bounded execution lane: adr/0017-bounded-execution-lane.md
-      - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md
-      - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md
-      - 0020 · Confirmation content binding: adr/0020-confirmation-content-binding.md
-      - 0021 · Readiness and call latency: adr/0021-readiness-and-call-latency.md
-      - 0022 · Classifier modern surface: adr/0022-classifier-modern-surface.md
-      - 0023 · OAuth request limits: adr/0023-oauth-request-limits.md
+      - All decision records: adr/README.md
+      - Posture and foundations:
+          - 0001 · Runtime, SDK and SSH library: adr/0001-runtime-and-sdk.md
+          - 0002 · Unsandboxed, full-access posture: adr/0002-no-sandbox-full-access.md
+          - 0005 · Codebase validation against known-good sources: adr/0005-codebase-validation.md
+          - 0013 · Open by default, with unsafe notices: adr/0013-open-by-default-with-unsafe-notices.md
+      - Tiers and confirmation:
+          - 0003 · Tiered authority: adr/0003-tiered-authority.md
+          - 0009 · Tier-3 confirmation broker: adr/0009-tier3-confirmation-broker.md
+          - 0010 · Rollback / verify pairing (proposed): adr/0010-rollback-verify-broker.md
+          - 0015 · Signed operator approval: adr/0015-signed-operator-approval.md
+          - 0020 · Confirmation content binding: adr/0020-confirmation-content-binding.md
+          - 0022 · Classifier modern surface: adr/0022-classifier-modern-surface.md
+      - Audit:
+          - 0006 · Syscall audit channel (seccomp notify): adr/0006-seccomp-notify-audit-channel.md
+          - 0007 · Tamper-evident audit hash chain: adr/0007-audit-hash-chain.md
+          - 0014 · Fresh-process syscall auditing and installer recovery: adr/0014-seccomp-launch-and-install-recovery.md
+          - 0019 · Shared audit chain: adr/0019-shared-audit-chain.md
+      - Calls and sessions:
+          - 0012 · Cancel-safe session teardown: adr/0012-cancel-safe-session-teardown.md
+          - 0016 · isError flag on failed calls: adr/0016-protocol-error-flag.md
+          - 0017 · Bounded execution lane: adr/0017-bounded-execution-lane.md
+          - 0018 · Failure output and unknown outcomes: adr/0018-failure-output-and-unknown-outcomes.md
+      - Edge, targets and operations:
+          - 0004 · Automated TLS at the edge: adr/0004-edge-tls-automation.md
+          - 0008 · Operating-guidance prompt: adr/0008-operating-guidance-prompt.md
+          - 0011 · Windows targets over OpenSSH + PowerShell 7: adr/0011-windows-openssh-powershell.md
+          - 0021 · Readiness and call latency: adr/0021-readiness-and-call-latency.md
+          - 0023 · OAuth request limits: adr/0023-oauth-request-limits.md
+          - 0024 · Host identity on first contact: adr/0024-first-contact-host-identity.md

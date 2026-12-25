@@ -10,6 +10,8 @@
   an opaque floor (`RELAY_SHELL_POLICY_OPAQUE_TIER`, default Tier 2) for a command whose
   effect its text does not show; local scripts a command runs are read and classified.
 - 2026-12-15: audit corrections (patterns version 19), see the note at the end.
+- Amended 2026-12-24 (patterns version 22): the reader of ADR 0020 decides which continued lines
+  are joined before the patterns see them, see the last section of ADR 0022.
 - See also ADR 0009, ADR 0015 and ADR 0020 (the opt-in Tier-3 confirmation that acts on
   Tier 3) and ADR 0016 (a `[DENIED ...]` result also sets the MCP `isError` flag).
 

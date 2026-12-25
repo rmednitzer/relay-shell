@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import asyncssh
+import pytest
+
 from relay_shell.inventory import Inventory
 
 
@@ -76,6 +79,44 @@ def test_match_block_is_not_merged_into_the_preceding_host(tmp_path: Path) -> No
     hosts = {h.name: h for h in Inventory(str(cfg), "").load().hosts()}
     assert set(hosts) == {"web", "app"}
     assert hosts["web"].user is None and hosts["web"].identity_file is None
+
+
+@pytest.mark.parametrize(
+    ("config", "hostname", "port"),
+    [
+        (
+            "Host box\n  HostName 192.0.2.1\nHost db  # replaced box\n  HostName 192.0.2.2\n",
+            "192.0.2.1",
+            22,
+        ),
+        (
+            "Host box\n  HostName 192.0.2.1 # was 192.0.2.2\n  Port 2222 # container\n",
+            "192.0.2.1",
+            2222,
+        ),
+        ("Host box\n  HostName 192.0.2.1\t# was 192.0.2.2\n", "192.0.2.1", 22),
+        ("Host box\n  HostName box#1\n", "box#1", 22),
+        ("Host box\n  User u\nHost\tdb\n  HostName 192.0.2.2\n  Port 2222\n", "box", 22),
+        ("Host box\n  User u\nMatch=host db\n  HostName 192.0.2.2\n  Port 2222\n", "box", 22),
+    ],
+    ids=[
+        "comment-names-another-alias",
+        "comment-after-a-value",
+        "comment-after-a-tab",
+        "hash-inside-a-value",
+        "tab-after-host",
+        "equals-after-match",
+    ],
+)
+def test_an_alias_reaches_the_host_that_asyncssh_would_reach(
+    tmp_path: Path, config: str, hostname: str, port: int
+) -> None:
+    cfg = tmp_path / "config"
+    cfg.write_text(config, encoding="utf-8")
+    options = asyncssh.SSHClientConnectionOptions(config=[str(cfg)], host="box", client_keys=None)
+    assert (options.host, options.port) == (hostname, port)
+    spec = Inventory(str(cfg), "").load().resolve("box")
+    assert (spec.hostname, spec.port or 22) == (hostname, port)
 
 
 def test_non_ascii_digit_port_is_ignored_not_a_crash(tmp_path: Path) -> None:

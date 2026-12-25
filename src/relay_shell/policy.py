@@ -32,6 +32,8 @@ from enum import IntEnum
 
 from . import patterns
 from .binding import REFERENCE_PARSE_LIMIT, ScriptSources, scan_code
+from .shellsyntax import logical_text as _strip_line_continuations
+from .util import quoted_name
 
 __all__ = [
     "BASIS_OPAQUE",
@@ -111,23 +113,6 @@ _COMMAND_TOOLS = frozenset(
 )
 
 
-_CONTINUATIONS = frozenset({"\\\n", "\\\r\n"})
-
-
-def _strip_line_continuations(text: str) -> str:
-    """Delete shell line continuations (``\\<newline>``) outside single quotes.
-
-    The shell removes them before parsing, so ``rm \\<nl>-rf /x`` is ``rm -rf /x`` and
-    ``r\\<nl>m`` is ``rm``; inside single quotes the pair is literal text and is kept
-    (``printf 'r\\<nl>m'`` prints it). Here-document bodies are not tracked.
-    """
-    if "\\\n" not in text and "\\\r\n" not in text:
-        return text
-    return patterns.LINE_CONTINUATION_PATTERN.sub(
-        lambda m: "" if m.group(0) in _CONTINUATIONS else m.group(0), text
-    )
-
-
 # Why a call got its tier. Stable short strings: they are shown to the caller in a notice
 # and keyed on by tests, so change them deliberately.
 BASIS_READ_ONLY = "read-only tool"
@@ -154,7 +139,7 @@ class Assessment:
 
 
 def _named(what: str, names: list[str]) -> str:
-    shown = ", ".join(names[:_MAX_NAMED])
+    shown = ", ".join(map(quoted_name, names[:_MAX_NAMED]))
     more = f" and {len(names) - _MAX_NAMED} more" if len(names) > _MAX_NAMED else ""
     return f"{what} ({shown}{more})"
 
@@ -168,12 +153,13 @@ def opaque_reasons(
 ) -> list[str]:
     """Why ``text`` runs code its words do not show, or ``[]``.
 
+    The patterns see its logical lines (continuations removed), the parser the text itself.
     ``references`` also parses it: the scripts and local programs it runs are named,
     except those in ``resolved`` (their text was read and is classified with the command),
     and so is a program it reads from standard input or a variable it sets that loads code.
     ``also`` names more scripts it runs (found once a program was resolved).
     """
-    reasons = patterns.opaque_matches(text)
+    reasons = patterns.opaque_matches(_strip_line_continuations(text))
     if references:
         try:
             found = scan_code(text)
@@ -199,7 +185,7 @@ def _script_reasons(texts: tuple[str, ...]) -> list[str]:
     nested: list[str] = []
     budget = _NESTED_PARSE_BUDGET
     for text in texts:
-        reasons += patterns.opaque_matches(text)
+        reasons += patterns.opaque_matches(_strip_line_continuations(text))
         if len(text) > min(budget, REFERENCE_PARSE_LIMIT):
             reasons.append("a script too long to check for the programs it runs")
             continue
@@ -227,15 +213,16 @@ def assess(tool: str, command: str = "", *, scripts: ScriptSources | None = None
     """
     if tool in _READ_ONLY_TOOLS:
         return Assessment(Tier.READ_ONLY, BASIS_READ_ONLY)
-    command_text = _strip_line_continuations(command or "")
+    command = command or ""
     scripts = scripts or ScriptSources()
     opaque: tuple[str, ...] = ()
     if tool in _COMMAND_TOOLS:
-        reasons = opaque_reasons(command_text, resolved=scripts.resolved, also=scripts.unread)
+        reasons = opaque_reasons(command, resolved=scripts.resolved, also=scripts.unread)
         reasons += scripts.reasons
         reasons += _script_reasons(scripts.texts)
         opaque = tuple(dict.fromkeys(reasons))
-    text = "\n".join((command_text, *scripts.texts)) if scripts.texts else command_text
+    # Each text on its own: a quote left open in one must not change how the next reads.
+    text = "\n".join(_strip_line_continuations(part) for part in (command, *scripts.texts))
     tier, basis = _assess_text(tool, text)
     return Assessment(tier, basis, opaque)
 
@@ -293,6 +280,11 @@ class Policy:
         self._deny = re.compile(deny) if deny else None
         self._allow = re.compile(allow) if allow else None
         self.opaque_tier = opaque_tier
+
+    @property
+    def restricts(self) -> bool:
+        """Whether any call can be refused for its text (ADR 0013: by default none is)."""
+        return self.mode != "open" or self._deny is not None
 
     def check(
         self,
