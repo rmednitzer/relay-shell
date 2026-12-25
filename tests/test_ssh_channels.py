@@ -267,6 +267,7 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         0,
         server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
         line_editor=False,  # the program reads the terminal itself
+        max_sessions=100,  # `slots` limits them where a test needs it
     )
     proxy = _Proxy()
     await proxy.start(server.sockets[0].getsockname()[1])
@@ -464,15 +465,14 @@ async def _abandon(env: _Env, count: int) -> asyncio.Event:
 
 @pytest.fixture
 def three_abandoned(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fewer than the ten sessions at which the test server refuses one, like OpenSSH."""
+    """A smaller limit, for the tests that do not depend on its value."""
     monkeypatch.setattr(sshpool, "_MAX_ABANDONED", 3, raising=False)
 
 
-@pytest.mark.usefixtures("three_abandoned")
 async def test_unanswered_channels_do_not_pile_up_on_a_connection(env: _Env) -> None:
-    gate = await _abandon(env, 2)
+    gate = await _abandon(env, 9)  # ADR 0012 and the changelog name ten
     assert (await env.run("ok"))[1] == 0
-    assert len(env.state.connections) == 1 and len(env.pool._opening) == 2
+    assert len(env.state.connections) == 1 and len(env.pool._opening) == 9
     gates = [gate, await _abandon(env, 1)]
     # The next call gets a new connection. The old one closes, and with it what waited there.
     assert (await env.run("ok"))[1] == 0

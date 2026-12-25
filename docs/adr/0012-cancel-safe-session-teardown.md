@@ -258,8 +258,16 @@ Limits of the second connection:
   forward or call, so the limits on those also bound the number of such connections. The exception
   is a connection that only serves what still runs through a closed local or SOCKS forward.
 
-A channel that the server never confirms stays until the connection closes. Calls that wait on it at
-the same time can exceed the ten, by at most the number of calls that may run at once. The `timeout` of a
+Limits of the count of unanswered requests:
+
+- It is checked when a call starts. Calls that already run at the same time can all be abandoned on one
+  connection, and one `ssh_fanout` can hold several places on it. The next call then replaces it.
+- While ten wait, new calls to the host need a new login. If that fails, they fail, although the server
+  might still answer on the old connection. Using it anyway would remove the limit.
+- Each replaced connection keeps its own ten until it closes. The number of such connections is limited
+  as described above, with the same exception.
+
+A channel that the server never confirms stays until the connection closes. The `timeout` of a
 transfer does not cover the start of the SFTP client (A24-S5). If the server closes the channel after
 it received the command but before it answered, the call reports a refused session, although the
 command may have run (A24-S10). Aborting an SFTP channel uses an internal attribute of asyncssh
