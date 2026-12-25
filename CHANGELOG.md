@@ -302,6 +302,14 @@ Decisions in this release:
   [JSON validation](https://github.com/pydantic/pydantic/security/advisories/GHSA-qpmf-fgh3-ff25)
   and [TLS hostnames](https://github.com/agronholm/anyio/security/advisories/GHSA-82r6-8w77-94w6).
   Both tested profiles already meet these requirements.
+- Both profiles pin `httpx2` and `httpcore2` 2.18.2. This brings the `httpx2` fixes for
+  [trailing data after a compressed body](https://github.com/pydantic/httpx2/security/advisories/GHSA-wwwj-544w-g5v6)
+  and [UTF-7 in streamed lines](https://github.com/pydantic/httpx2/security/advisories/GHSA-h5wf-h55x-73m2),
+  published on 2026-12-24. The MCP SDK brings the package in, and the relay sends no
+  request with it.
+- `anyio` 4.16.0 has an advisory without a fixed version
+  ([GHSA-g36m-r6gw-cj73](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73)).
+  The relay does not start programs through `anyio` (A24-D17).
 - The v0.6.0 locks and SBOM pin versions with advisories that were published after that
   release: `starlette` 1.10.0, `python-multipart` 0.0.34
   ([boundary scanning](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8))
