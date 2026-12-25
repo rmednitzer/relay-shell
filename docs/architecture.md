@@ -90,8 +90,8 @@ The broker checks client identity and consumes the token before queueing
 Signature approval also requires that the redacted operation fits the display
 limit. Otherwise the runner records `action=confirm_too_large` and issues no
 token ([ADR 0015](adr/0015-signed-operator-approval.md)). The same refusal
-applies when the command, input or target fields are too long to scan in full
-<span class="rs-unreleased">Not in v0.6.0</span>. Both controls are off by default.
+applies when the command, input or target fields are too long to scan in full.
+Both controls are off by default.
 
 ### 2b. Queue
 
@@ -114,7 +114,7 @@ After any wait, the runner hashes bound files again. A change results in
 `RELAY_SHELL_AUDIT_INTENT=true` adds a
 [write-ahead record](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
 before work starts. When confirmation binds files, the runner rechecks them
-after the intent append too <span class="rs-unreleased">Not in v0.6.0</span>. A surviving
+after the intent append too. A surviving
 `action=intent` alone cannot establish whether the operation ran. The runner
 converts ordinary work exceptions to bounded errors. If the connection drops
 after an SSH command may have been sent, the outcome is unknown. Reconcile
@@ -126,8 +126,8 @@ propagates cancellation to the SDK. Cancellation does not prove that a remote
 process stopped, and a background process can outlive its shell.
 
 A client can cancel a call over stdio. Over HTTP, a client of protocol revision
-`2026-07-28` cancels a call when it closes the connection
-(<span class="rs-unreleased">Not in v0.6.0</span>). A call from a client of an older
+`2026-07-28` cancels a call when it closes the connection.
+A call from a client of an older
 revision runs to its end or to its `timeout`
 ([cancelled calls](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)).
 
@@ -149,8 +149,8 @@ output body stays out of the log. Optional fields include `request_id`,
 before execution. `RELAY_SHELL_AUDIT_CHAIN=true` adds `seq`, `prev` and
 `chain` for [tamper evidence](adr/0007-audit-hash-chain.md).
 
-Tool audit writes are synchronous by default. With `RELAY_SHELL_AUDIT_OFFLOAD=true`
-<span class="rs-unreleased">Not in v0.6.0</span>, each caller waits its turn on the
+Tool audit writes are synchronous by default. With `RELAY_SHELL_AUDIT_OFFLOAD=true`,
+each caller waits its turn on the
 server loop. The current caller submits one redacted entry to the loop's executor and
 waits for completion before the next submission ([ADR 0019](adr/0019-shared-audit-chain.md)). The same
 handler and chain locks protect the append. Resources, prompts and syscall
@@ -244,11 +244,11 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `notices` | The `[NOTICE ...]` text for risky admitted calls and the standing `server_info.warnings` list (ADR 0013). |
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
 | `binding` | Finds the local files a Tier-3 command runs or reads, hashes them within bounds and lists the references it cannot bind; the runner folds the result into the confirmation and re-checks it before the call runs ([ADR 0020](adr/0020-confirmation-content-binding.md)). |
-| `shellsyntax` | Reads a shell text once and returns its logical lines of words: quotes, comments, line continuations, here-documents and command substitutions. `binding` finds files in them, and `policy` joins continued lines by the same rules (<span class="rs-unreleased">Not in v0.6.0</span>). |
+| `shellsyntax` | Reads a shell text once and returns its logical lines of words: quotes, comments, line continuations, here-documents and command substitutions. `binding` finds files in them, and `policy` joins continued lines by the same rules. |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter, gauge and histogram registry rendered at `GET /metrics` (HTTP only); call duration and execution-slot wait histograms ([ADR 0021](adr/0021-readiness-and-call-latency.md)). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
-| `seccomp` | Optional syscall auditing for local commands and PTY sessions on native `x86_64` Linux with `CAP_SYS_ADMIN`, and on `aarch64` (<span class="rs-unreleased">Not in v0.6.0</span>). The kernel waits for the supervisor to answer CONTINUE. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
+| `seccomp` | Optional syscall auditing for local commands and PTY sessions on native `x86_64` Linux with `CAP_SYS_ADMIN`, and on `aarch64`. The kernel waits for the supervisor to answer CONTINUE. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
 | `errors` | Error types, including `OutcomeUnknownError` for an SSH command whose result was lost ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)), and the uniform `[ERROR: ...]` formatter. |
 | `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
 | `sessions` | Local PTY transport + transport-agnostic session registry. |
@@ -257,7 +257,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `sshpool` | asyncssh connection cache, exec, SFTP, forwarding, PTY adapter. |
 | `auth` | Package for the optional OAuth 2.1 surface (HTTP only); re-exports the provider and its builders. |
 | `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). |
-| `auth/resource` | Checks the token `resource` parameter against the exact RFC 8707 binding. Applies the [optional per-route request limits](adr/0023-oauth-request-limits.md) before reading bodies (<span class="rs-unreleased">Not in v0.6.0</span>). |
+| `auth/resource` | Checks the token `resource` parameter against the exact RFC 8707 binding. Applies the [optional per-route request limits](adr/0023-oauth-request-limits.md) before reading bodies. |
 | `auth/admin` | Operator commands over the OAuth state: list, approve, reject clients (`--auth-*`). |
 | `verifier` | Drift-detection comparator powering `relay-shell --verify-deploy`. |
 | `server` | `MCPServer` assembly with the package version, audited runner, `call_tool` override for `isError`, health and metrics routes, tools, resources and prompts. |
@@ -319,7 +319,7 @@ produced.
   SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of its process group
   ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)). Closing an SSH session asks the server
   to send TERM, waits up to 5 s and closes the SSH channel
-  (<span class="rs-unreleased">Not in v0.6.0</span>, which leaves the channel open when the
+  (v0.6.0 leaves the channel open when the
   program ignores TERM). The relay also closes the channel of every `ssh_exec` that ends early.
   A remote program can outlive its channel, and OpenSSH counts its session until it ends.
 - On insertion, the SSH pool evicts the least recently used unpinned connections to meet
@@ -327,7 +327,7 @@ produced.
   enough connections to exceed this target. Releasing a pin makes the entry eligible for
   eviction on a later insertion or [idle sweep](deployment.md#7-ssh-credential-scoping).
   If the server opens no more channels on a connection, a new one replaces it, and the refused call
-  runs there (<span class="rs-unreleased">Not in v0.6.0</span>). The old one leaves the pool and
+  runs there. The old one leaves the pool and
   closes after its last session, forward or call.
   `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
 - `Relay.run()` admits run-to-completion calls through one FIFO execution lane of

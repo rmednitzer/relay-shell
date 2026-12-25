@@ -28,8 +28,7 @@ protocol flow your client supports.
   `2025-03-26` and `2024-11-05` work the same way.
 
 Both flows expose `tools/list` and `tools/call`. Discovery metadata and `initialize` report the
-same version as the `server_info` tool. That match is
-<span class="rs-unreleased">Not in v0.6.0</span>, where you read the version from `server_info`.
+same version as the `server_info` tool.
 It is the package version and cannot distinguish two builds of the same release.
 
 A tool result holds its text twice, in `content` and in `structuredContent.result`, so a
@@ -61,7 +60,7 @@ shell) counts as at least `RELAY_SHELL_POLICY_OPAQUE_TIER`, Tier 2 by default; i
 starts `runs code the classifier cannot see` and names the reason
 ([ADR 0022](adr/0022-classifier-modern-surface.md)). Text that the relay leaves out, because it
 is nested too deeply or stands in a `${ command; }` of `bash` 5.3, has the reason
-`shell syntax not read in full` (<span class="rs-unreleased">Not in v0.6.0</span>). For the local
+`shell syntax not read in full`. For the local
 shell tools the relay
 reads the shell scripts a command runs and classifies what they hold; a script for
 another interpreter is not read.
@@ -70,7 +69,7 @@ Most command-name rules (power commands, account and firewall changes, cloud and
 CLIs) count only where a command runs:
 
 - at the start of a line or after `;`, `&`, `|`, `(`, `$(` or a backtick;
-- after the `${ ` that starts a command in `bash` 5.3 (<span class="rs-unreleased">Not in v0.6.0</span>);
+- after the `${ ` that starts a command in `bash` 5.3;
 - after `then`/`do`/`else`/`!`/`{` and after `VAR=value` words;
 - after a wrapper (`sudo`, `doas`, `pkexec`, `run0`, `runuser`, `env`, `xargs`, `nice`,
   `timeout`, `watch`, `nsenter`, `systemd-run`, `chroot DIR`, `flock FILE`, ...);
@@ -116,7 +115,7 @@ text differs per tool and often carries lines after the command:
 | `ssh_check` / `ssh_keyscan` | the host list, canonical IP spellings |
 | `ssh_upload` / `ssh_download` | `upload <local> <host>:<remote>` / `download <host>:<remote> <local>`, jump chain, canonical IPs |
 | `ssh_forward` | `forward <spec>`, jump chain, host, canonical IPs |
-| `session_send` | each line the input submits and the line left pending, as the relay models them (a program can act differently on a key): Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. With default settings only the last 4096 characters of a pending line are kept, behind a NUL marker. With a policy or the confirmation the line is whole (<span class="rs-unreleased">Not in v0.6.0</span>, which always cuts it) |
+| `session_send` | each line the input submits and the line left pending, as the relay models them (a program can act differently on a key): Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. With default settings only the last 4096 characters of a pending line are kept, behind a NUL marker. With a policy or the confirmation the line is whole (v0.6.0 always cuts it) |
 
 Anchor the start only (`(?s)^shell_exec systemctl restart nginx\b`) and never end-anchor an
 SSH or transfer pattern with `$`: the host, jump and IP lines follow the command, so the
@@ -134,8 +133,8 @@ Conventions:
   asyncssh substitutes these values into the operator's `ProxyCommand` and the `known_hosts`
   file.
 - When the `Host` block of an `ssh_config` alias sets `HostName`, the relay uses only its
-  `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump` and `HostKeyAlias`
-  (`HostKeyAlias`: <span class="rs-unreleased">Not in v0.6.0</span>). To apply the other options
+  `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump` and `HostKeyAlias`.
+  To apply the other options
   that asyncssh supports, for example `ProxyCommand` or `Ciphers`, name the address on the `Host`
   line as well: `Host web1 192.0.2.10`
   ([`A24-S4`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)).
@@ -149,7 +148,7 @@ Conventions:
   an entry is accepted and recorded, and a changed or revoked key is refused. The entry
   under the name and port that asyncssh resolves from `ssh_config`, for example the
   `HostKeyAlias`, decides, not one for the address
-  (<span class="rs-unreleased">Not in v0.6.0</span>, where `accept-new`
+  (in v0.6.0, `accept-new`
   [can accept a changed or revoked key](deployment.md#7-ssh-credential-scoping)).
   `ignore` never verifies. With
   `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` a mode weaker than the server default is
@@ -327,11 +326,11 @@ recursive=false, timeout=0, ...)`. `timeout` caps the transfer in seconds
 the connection keepalive. A transfer that exceeds the cap returns a
 `[TIMEOUT after Ns] ...` string whose text says the outcome is unknown (see Errors).
 If the server no longer answers, this can take up to 10 seconds longer
-(<span class="rs-unreleased">Not in v0.6.0</span>, where such a call never returned).
+(in v0.6.0 such a call never returned).
 Tier 2 (mutating).
 
 A recursive transfer copies at most 128 directory levels, counting the top directory
-(an asyncssh limit since 2.25.0, <span class="rs-unreleased">Not in v0.6.0</span>). A deeper
+(an asyncssh limit since 2.25.0). A deeper
 tree fails with an error when the copy reaches the limit, and what was copied until then stays
 at the destination. For such a tree, transfer an archive instead.
 
@@ -357,7 +356,7 @@ Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 List active forwards (`ssh_forward_list`, Tier 0) / close one by id
 (`ssh_forward_close`, Tier 1). A closed forward accepts no new connections. Those that already run
 through a local or SOCKS forward go on, and they keep the SSH connection open until the last of them
-ends (<span class="rs-unreleased">Not in v0.6.0</span>, where the call waits until then). A client
+ends (in v0.6.0 the call waits until then). A client
 that is connected to a closed SOCKS forward can still name its destination. Connections through a
 remote forward do not keep the SSH connection open. They end when the relay closes it, which can
 happen as soon as no session, call or other forward uses it.
@@ -433,7 +432,7 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 
 | tool | params | notes |
 |------|--------|-------|
-| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter` (<span class="rs-unreleased">Not in v0.6.0</span>, which counts characters). At a recognized secret prompt the audit record replaces the input with a fixed marker and withholds its digest. In v0.6.0 this also hides commands typed at the prompt of an interactive `bash` or `python3`. If earlier calls typed the beginning of the line, a plan to be signed also shows what they sent (<span class="rs-unreleased">Not in v0.6.0</span>). See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
+| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter` (v0.6.0 counts characters). At a recognized secret prompt the audit record replaces the input with a fixed marker and withholds its digest. In v0.6.0 this also hides commands typed at the prompt of an interactive `bash` or `python3`. If earlier calls typed the beginning of the line, a plan to be signed also shows what they sent. See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
 | `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]` and bounds the returned text in UTF-8 bytes (an undecodable byte becomes a three-byte U+FFFD); only the bytes returned leave the buffer, the rest wait for the next call; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
 | `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
 | `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; see below |
@@ -466,21 +465,21 @@ If the policy mode is not `open`, or if a deny pattern or the confirmation is se
 checked, also when several calls type it. A line over `RELAY_SHELL_MAX_INPUT` is refused, and closing
 the session is the way out. If the unfinished line of the session is no longer the one that a call was
 checked behind, `session_send` returns an error that says `nothing was sent`. Issue the call again
-(<span class="rs-unreleased">Not in v0.6.0</span>, which checks only the last 4,096 characters and
+(v0.6.0 checks only the last 4,096 characters and
 can mix two texts that are sent at the same time).
 
 `session_send` to a local program waits until the terminal has taken the whole text. If the program
 does not read, the call waits until the session is closed or no process has the terminal open any
 more, and then returns an error. A background job can keep the terminal open after its program has
 ended. A text for a session that has ended is an error too
-(<span class="rs-unreleased">Not in v0.6.0</span>, which can wait for ever or report such a text as
+(v0.6.0 can wait for ever or report such a text as
 sent).
 
 Over SSH the relay queues the text and sends it as fast as the remote program reads. If more than
 64 KiB are waiting, the call gives the program up to 5 s to read. It returns an error if the session
 ends in that time, because a part of the text may be lost. What is still waiting when the call
 returns is lost without an error if the session ends later. While more than 1 MiB is waiting, a further call is
-refused and says that `nothing was sent` (<span class="rs-unreleased">Not in v0.6.0</span>, where
+refused and says that `nothing was sent` (in v0.6.0
 this limit has no effect and a lost text counts as sent).
 
 Sessions are not owned by the client that opened them: under multi-client OAuth every
@@ -503,7 +502,7 @@ Report the version, the effective configuration and the health of the audit log 
 | `runtime` | `uid`, `euid`, `user`, `is_root`, `sudo_binary` |
 | `limits` | The configured limits, including `max_conns`, `max_input`, `max_concurrent_calls` and `max_queued_calls` |
 | `execution` | Execution-lane occupancy: `limit`, `max_queued`, `in_flight`, `queued`, `queued_total`, `refused_total`, `queue_wait_max_s` ([ADR 0017](adr/0017-bounded-execution-lane.md)) |
-| `audit` | `path`, `session_input` mode, `degraded` (the log could not be opened or written, was found truncated or with a partial last record, the `offload` worker was unavailable, or a syscall-audit channel failed), `format`, `chain` (the hash chain, [ADR 0007](adr/0007-audit-hash-chain.md)), `chain_lock` (whether chained writers in other relay processes are serialized, [ADR 0019](adr/0019-shared-audit-chain.md)), `intent` (write-ahead records), `offload` (writes in a worker, <span class="rs-unreleased">Not in v0.6.0</span>) |
+| `audit` | `path`, `session_input` mode, `degraded` (the log could not be opened or written, was found truncated or with a partial last record, the `offload` worker was unavailable, or a syscall-audit channel failed), `format`, `chain` (the hash chain, [ADR 0007](adr/0007-audit-hash-chain.md)), `chain_lock` (whether chained writers in other relay processes are serialized, [ADR 0019](adr/0019-shared-audit-chain.md)), `intent` (write-ahead records), `offload` (writes in a worker) |
 | `confirm` | The Tier-3 confirmation: `tier3` enabled, `ttl`, live `pending` tokens, `approval` mode (`client` or `signature`, empty when off) and the allowed `signers` with key fingerprints ([ADR 0009](adr/0009-tier3-confirmation-broker.md), [ADR 0015](adr/0015-signed-operator-approval.md)) |
 | `seccomp` | Syscall auditing: `notify` enabled, `supported` and `reason`, the per-call `cap`, `filter_version` ([ADR 0006](adr/0006-seccomp-notify-audit-channel.md)) |
 | `ssh` | `known_hosts_default`, `allow_weaker_known_hosts`, `inventory_hosts`, the active `ssh_config` path, and the connect, keepalive and idle timeouts |
@@ -571,7 +570,7 @@ it sets one; the slash-less file of `source`/`.` is searched on the effective `P
 then in the working directory.
 
 The scan reads the command as the shell does: quotes, continued lines, comments, here-documents
-and command substitutions (<span class="rs-unreleased">Not in v0.6.0</span>, which can miss a file
+and command substitutions (v0.6.0 can miss a file
 without a note). The plan says that part of the command could not be parsed (`parsed: false` in
 `content`) when:
 
@@ -629,7 +628,7 @@ A command that names its files directly is bound most reliably.
 
 Names in the plan and the `content` field are capped at 512 characters with a `(+N)` count of what
 was cut; the token key keeps the full name. The plan quotes a name that holds a line break or
-another character that does not print (<span class="rs-unreleased">Not in v0.6.0</span>).
+another character that does not print.
 Binding never fails a call: an unexpected error is planned as `parsed: false`. A bound file
 that changes before the re-issue needs a new confirmation; one that changes while the confirmed call waits for an execution slot refuses
 it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; ...]`
@@ -647,8 +646,8 @@ what the key does to the text before it.
 
 The arguments that say what runs and where (`host`, `hosts`, `command`,
 `script`, `interpreter`, `stdin`, session `data` and `line`, `cwd`, `local`,
-`remote`, `spec`) take priority. Each must fit the 20,480-character input scan
-(<span class="rs-unreleased">Not in v0.6.0</span>), and the redacted group must fit 4,096
+`remote`, `spec`) take priority. Each must fit the 20,480-character input scan,
+and the redacted group must fit 4,096
 characters when rendered as JSON. Otherwise
 the response carries `isError`, the audit action is `confirm_too_large` and
 nothing runs. No token is issued. Split the work or use a reviewed local
@@ -728,7 +727,7 @@ Tests: `tests/test_prompts.py`.
 ## Syscall-notify audit events (ADR 0006)
 
 When `RELAY_SHELL_SECCOMP_NOTIFY=true` and the host supports it (Linux ≥ 5.5,
-`CAP_SYS_ADMIN`, and native `x86_64` or, <span class="rs-unreleased">Not in v0.6.0</span>,
+`CAP_SYS_ADMIN`, and native `x86_64` or
 `aarch64`), a locally-spawned child is observed by a seccomp
 user-notify supervisor that appends *additional* audit lines to the same
 JSONL stream. The child is a one-shot (`shell_exec` / `shell_script` / `ssh_keyscan`) or a
@@ -801,7 +800,7 @@ returned.
   be running, or may have finished. A refused channel (the server declined the session or the
   exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`: that command did not start.
   If the server refuses a channel on a connection that has worked before, the relay first tries the
-  call once more on a new connection (<span class="rs-unreleased">Not in v0.6.0</span>). The login
+  call once more on a new connection. The login
   for it can take up to `RELAY_SHELL_SSH_CONNECT_TIMEOUT` on top of the `timeout`.
 - **Missing hosts.** `ssh_check` and `ssh_fanout` with no hosts (none passed and no inventory)
   and `ssh_keyscan` with an empty `hosts` return `[ERROR: no hosts ...]`.

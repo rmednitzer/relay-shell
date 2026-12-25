@@ -73,7 +73,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   before the call runs needs a new confirmation. References the relay cannot hash (on a remote
   host, behind an expansion such as `$VAR`, over a size bound) are listed in the plan as
   unbound. The relay finds file names by reading the command text. The plan says when it could not
-  read all of it (for most causes not in v0.6.0), but the relay does not know every program that
+  read all of it, but the relay does not know every program that
   starts another one, so it can still miss a file. A file the plan does not list is not bound. A
   script that the relay misses is also not classified by its content, so the call can be rated
   too low and run without a confirmation. The broker runs after
@@ -129,7 +129,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   other lone surrogates are written as backslash escapes, so every record is valid UTF-8 and
   its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without
   a completion record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
-  With `RELAY_SHELL_AUDIT_OFFLOAD=true` (not in v0.6.0), each tool waits for its append
+  With `RELAY_SHELL_AUDIT_OFFLOAD=true`, each tool waits for its append
   attempt even on cancellation. A slow sink can still delay replies. After a disconnect,
   reconcile effects before retrying. Neither mode guarantees crash durability.
 - **Syscall audit channel (optional).** With `RELAY_SHELL_SECCOMP_NOTIFY=true` and
@@ -149,7 +149,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
 - **SSH host identity.** Host keys are verified: `RELAY_SHELL_SSH_KNOWN_HOSTS` is `strict`
   (known hosts only), `accept-new` (trust on first use) or `ignore` (never verifies).
   `accept-new` trusts the key that a new host shows on first contact and refuses a changed or
-  revoked key after that (ADR 0024, not in v0.6.0). v0.6.0 can accept a changed key when
+  revoked key after that (ADR 0024). v0.6.0 can accept a changed key when
   `ssh_config` sets the name or port in a way the relay does not read, and accepts a key that an
   entry only revokes. Use `strict` for every host whose identity matters. A caller may pass a
   weaker `known_hosts` per call
@@ -174,11 +174,11 @@ server instructions and `operating_guide`, and the MCP tool annotations
   server to signal the program, and leave the channel open. A remote command that ignores SIGTERM
   can keep running, and so can a session program that ignores SIGTERM and SIGHUP. OpenSSH 9.6 sends
   no signal in a root login. If such programs use up the sessions that the server allows on one
-  connection, the relay opens another one (not in v0.6.0, where every later call to that host
+  connection, the relay opens another one (in v0.6.0 every later call to that host
   fails). It does not limit how many of them collect on a host, so check the host after timeouts
   and cancellations. Over HTTP a
   disconnect cancels
-  a call of protocol revision `2026-07-28` (not in v0.6.0). A call of an older revision runs to
+  a call of protocol revision `2026-07-28`. A call of an older revision runs to
   its end or to its timeout. The relay stops waiting for a command at its timeout, but a remote
   command can keep running after it. An
   SFTP transfer has no deadline unless the call passes `timeout`, and that deadline does not
@@ -211,9 +211,9 @@ specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
 |---|---|
 | Credentials in text | Bearer tokens, authorization and cookie headers, URL user information, secret assignments, JSON keys, long CLI flags, private-key blocks and recognizable provider tokens. A slash in a URL password can look like a path boundary. |
 | Program-specific flags | Examples include MySQL's compact `-p`, `curl -u`, `sshpass -p`, `docker login -p`, `redis-cli -a`, `openssl -pass`, `ssh-keygen -N`, `ldapsearch -w`, `nmcli` credentials and PowerShell `-Credential` and `ConvertTo-SecureString -AsPlainText`. The same short flag can mean something else on another command. |
-| Positional passwords (patterns version 20, not in v0.6.0) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
-| Password input (version 20, not in v0.6.0) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. This row and the two around it also apply behind `do`, `then`, `{`, `!` and similar shell words. |
-| Curl cookies (versions 20 and 21, not in v0.6.0) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
+| Positional passwords (patterns version 20) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
+| Password input (version 20) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. This row and the two around it also apply behind `do`, `then`, `{`, `!` and similar shell words. |
+| Curl cookies (versions 20 and 21) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
 
 Version 21 checks which options take an argument against
 [curl 8.14.1](https://github.com/curl/curl/blob/curl-8_14_1/src/tool_getparam.c).
@@ -234,14 +234,13 @@ For shell text (`command`, shell `script`, `stdin` and session `data`), the
 lexer preserves live operators, redirects and substitutions so a following
 command stays visible. Quoted and escaped characters can be data. Unquoted
 `;`, `&`, `|`, `<`, `>`, parentheses, tabs or newlines can end a match.
-`$(`, backticks and the `${ ` that starts a command in `bash` 5.3 (not in
-v0.6.0) can also end it inside double quotes. The remaining text can include
-part of a secret. This trade-off applies to stdin because a shell can execute
-it. The exception is `${ `: in `stdin` it does not end a match, because `stdin`
+`$(`, backticks and the `${ ` that starts a command in `bash` 5.3 can also end
+it inside double quotes. The remaining text can include part of a secret. This
+trade-off applies to stdin because a shell can execute it. The exception is `${ `: in `stdin` it does not end a match, because `stdin`
 can also be a file for another program. A private-key block split over live lines
 is redacted line by line.
 
-Three more rules keep a command visible (not in v0.6.0, which can hide it):
+Three more rules keep a command visible (v0.6.0 can hide it):
 
 - In session input and `stdin`, a match ends at a control character other than
   tab, newline and carriage return, in any quotes. Typed into a session it is a
@@ -266,7 +265,7 @@ The cost is that these secrets stay visible:
   inside other quotes or a here-document a quoted one that begins with a blank;
 - a quoted secret from its first blank or shell operator on, and a quoted header
   such as `X-Api-Key: value` whole, behind a place where shells do not agree on
-  which quotes are a pair (not in v0.6.0, which can hide a command there).
+  which quotes are a pair (v0.6.0 can hide a command there).
   Examples are a `${ command; }` that is more than plain words and strings, a
   `case` in `$( )`, a comment in a `$( )` of a here-document, and a string in
   `(( ))` or `"${x#...}"` that is more than plain text and variables. The

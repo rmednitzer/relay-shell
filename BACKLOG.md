@@ -40,7 +40,7 @@ rows, one pull request each, with a regression test that fails on the old code.
 
 | ID | Area | Finding | Next step | Effort | Owner |
 |----|------|---------|-----------|--------|-------|
-| A24-D1 | Release | The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | Publish v0.6.1 from `main`, which pins fixed versions. Until then, install from a reviewed `main` checkout to get them. | S | repo owner |
+| A24-D1 | Release | The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | Publish v0.7.0 from `main`, which pins fixed versions. Until then, install from a reviewed `main` checkout to get them. | S | repo owner |
 
 ### Medium
 
@@ -102,6 +102,7 @@ rows, one pull request each, with a regression test that fails on the old code.
 | A24-D12 | Repository settings | Three settings need a decision: limit the `pypi` environment to `main` and `v*`, let code scanning alerts block a merge, and require code owner review (rest of A14-D12) `[R]`. | Owner decision. | S | repo owner |
 | A24-D14 | Dependencies | An installation without a lock can resolve versions below the fixed `python-multipart` 0.0.35 and PyJWT 2.13.0 `[R]`. The locks pin fixed versions. | Decide whether to declare minimum versions. | XS | maintainer |
 | A24-D15 | Supply chain | SBOMs use CycloneDX 1.5 and name no root component. Pre-commit hooks are pinned to tags `[R]`. | Move to a current CycloneDX version, add the root component, and freeze the hook revisions. | S | maintainer |
+| A24-D17 | Dependencies | The locks pin `anyio` 4.16.0, the newest version. An [advisory of 2026-11-19](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) covers it and names no fixed version: a command given as a `PathLike` object runs through the shell. The relay and the server part of the MCP SDK do not start programs through `anyio`. Only the SDK's stdio client does, which the relay does not use `[R]`. | Update when a fixed version exists. Do not start programs through `anyio` until then. | XS | maintainer |
 | A24-T1 | Tests | `asyncio_default_fixture_loop_scope` is not set, so `pytest -W error::DeprecationWarning tests/test_metrics.py` ends with an internal error `[V]`. | Set it in `pyproject.toml`. | XS | maintainer |
 | A24-T2 | Tests | The logrotate test with append-only files needs root and `chattr`, so it skips on an unprivileged CI runner (rest of A14-D15) `[R]`. | Run it once under `sudo`, like the syscall audit tests. | S | maintainer |
 | A24-T3 | Tests | Not qualified by any test: recovery on a live host, power loss, a full rebuild, automatic rollback, edge TLS and a real OAuth client. The upgrade test starts at v0.3.0 `[R]`. | Qualify them in a disposable environment and move the baseline to a newer release. | L | maintainer |
@@ -138,7 +139,7 @@ documentation, instruction files and tests of the documentation. The high findin
 and the edge installer were then fixed, together with A24-S8, A24-S11 to A24-S21 and A24-C10. No
 workflow or repository setting changed. The open findings of the pass are the `A24-*` rows above.
 
-Closed in the pass:
+Closed in the pass (#340, and #342 for A24-S21):
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|

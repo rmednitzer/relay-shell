@@ -179,7 +179,7 @@ permits revoking a related refresh token and recommends invalidating access
 tokens from the same grant when revoking a refresh token. The provider
 does not implement that recommendation. See the `test_revoke_*` cases.
 
-A public client can revoke its tokens without a client secret. <span class="rs-unreleased">Not in v0.6.0</span>
+A public client can revoke its tokens without a client secret.
 
 To remove a registration and its grants, follow the
 [operator procedure](#operator-approval). During an incident,
@@ -324,8 +324,6 @@ optional request limit only slows the growth.
 
 ## Optional request limits
 
-<span class="rs-unreleased">Not in v0.6.0</span>
-
 Set `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` to an integer from 1 to 60,000
 to cap each of `/register`, `/authorize`, `/token` and `/revoke` separately.
 For example, with a value of 30, the relay admits up to 30 token requests
@@ -356,7 +354,7 @@ See [deployment checks](deployment.md#public-oauth-request-limits) and
 | Enabled | `RELAY_SHELL_AUTH_ENABLED` | `false` | Master switch (HTTP transport only). |
 | Single client | `RELAY_SHELL_AUTH_SINGLE_CLIENT` | `true` | Freeze DCR after the first client. |
 | Require approval | `RELAY_SHELL_AUTH_REQUIRE_APPROVAL` | `true` | A new client is pending until `relay-shell --auth-approve`. |
-| Requests per minute | `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` | `0` (off) | Per route and process, shared by all clients. <span class="rs-unreleased">Not in v0.6.0</span> |
+| Requests per minute | `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` | `0` (off) | Per route and process, shared by all clients. |
 | Access TTL | `RELAY_SHELL_AUTH_ACCESS_TTL` | `3600` (1 h) | Bearer access-token lifetime. |
 | Refresh TTL | `RELAY_SHELL_AUTH_REFRESH_TTL` | `2592000` (30 d) | Refresh-token lifetime (resets on each rotation). |
 | Code TTL | `RELAY_SHELL_AUTH_CODE_TTL` | `300` (5 min) | Authorization-code lifetime (single-use). |

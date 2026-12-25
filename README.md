@@ -1,6 +1,6 @@
 # Relay Shell
 
-v0.6.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
+v0.7.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
 `mcp>=2.4.0,<3` · Apache-2.0
 
 [Documentation](https://rmednitzer.github.io/relay-shell/) ·
@@ -49,7 +49,7 @@ it does.
 - **Resource bounds:** input and output caps, session and forward limits, a cap on
   concurrently running one-shot calls (further calls wait, up to a bounded queue past which a
   call is refused without running) and one-shot command timeouts. A client can cancel a call,
-  over HTTP only with protocol revision `2026-07-28` (not in v0.6.0). A cancel or a
+  over HTTP only with protocol revision `2026-07-28`. A cancel or a
   command's timeout ends the wait for it, but a remote command or a
   background process can keep running. An SFTP transfer has no deadline unless you pass
   `timeout`, and that deadline does not cover opening the SFTP channel. See
@@ -63,7 +63,7 @@ it does.
 Audit records describe completed, denied and cancelled calls; a process crash can leave an
 execution without a completion record, and opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an
 intent record before each execution. For slow storage, [optional audit offloading](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
-(not in v0.6.0) lets the event loop serve other requests while each tool waits for its write.
+lets the event loop serve other requests while each tool waits for its write.
 A failing audit sink marks the relay degraded while calls continue.
 The hash chain is keyless and cannot stop a writer from recomputing it. Integrity
 needs independently retained off-host evidence. See the
@@ -139,7 +139,7 @@ The example uses Ubuntu 24.04 / CPython 3.12. On Ubuntu 26.04, use
 installation using the runtime-only lock and an isolated builder, follow the
 [deployment guide](docs/deployment.md#2-install).
 
-`--version` (not in v0.6.0) prints the version of the selected executable without loading
+`--version` prints the version of the selected executable without loading
 settings. Run `--check-config` separately to validate the configuration.
 For a running service, check `server_info` through the intended MCP client.
 

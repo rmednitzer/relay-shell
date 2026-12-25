@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+A pre-1.0 minor release with behaviour changes (see Changed and Security). It updates
+dependencies with published advisories, so upgrade from every older version. It contains the
+fixes of the 2026-12-24 audit ([audit pack](audit/2026-12-24-engagement.md)): the plan of a
+confirmation follows the shell more closely, `accept-new` refuses changed host keys, SSH channels
+are closed, HTTP clients can cancel a call, and commands typed into a session are recorded.
+`guarded` refuses more calls. 0.6.x receives no further fixes. Before an upgrade, read these points:
+
+- A client or proxy timeout over HTTP now stops the command (protocol revision 2026-07-28).
+- A host with another key under its name in `known_hosts` is refused in `strict` and `accept-new`.
+- The audit record shows some secrets that v0.6.0 masked, where the text could as well be a command
+  ([list](SECURITY.md#what-redaction-covers)).
+- On `aarch64`, an existing `RELAY_SHELL_SECCOMP_NOTIFY=true` takes effect
+  ([deployment](docs/deployment.md#6b-syscall-level-audit-channel-optional)).
+
+Decisions in this release:
+
+- [ADR 0023](docs/adr/0023-oauth-request-limits.md): optional OAuth request limits
+- [ADR 0024](docs/adr/0024-first-contact-host-identity.md): host identity on first contact
+- Dated sections in ADR [0012](docs/adr/0012-cancel-safe-session-teardown.md),
+  [0015](docs/adr/0015-signed-operator-approval.md),
+  [0017](docs/adr/0017-bounded-execution-lane.md),
+  [0019](docs/adr/0019-shared-audit-chain.md),
+  [0020](docs/adr/0020-confirmation-content-binding.md) and
+  [0022](docs/adr/0022-classifier-modern-surface.md)
+
 ### Added
 
 - [Get started](docs/getting-started.md): install the relay on one machine, connect a
@@ -278,10 +305,18 @@ All notable changes to this project are documented here. The format follows
   [JSON validation](https://github.com/pydantic/pydantic/security/advisories/GHSA-qpmf-fgh3-ff25)
   and [TLS hostnames](https://github.com/agronholm/anyio/security/advisories/GHSA-82r6-8w77-94w6).
   Both tested profiles already meet these requirements.
+- Both profiles pin `httpx2` and `httpcore2` 2.18.2. This brings the `httpx2` fixes for
+  [trailing data after a compressed body](https://github.com/pydantic/httpx2/security/advisories/GHSA-wwwj-544w-g5v6)
+  and [UTF-7 in streamed lines](https://github.com/pydantic/httpx2/security/advisories/GHSA-h5wf-h55x-73m2),
+  published on 2026-12-24. The MCP SDK brings the package in, and the relay sends no
+  request with it.
+- `anyio` 4.16.0 has an advisory without a fixed version
+  ([GHSA-g36m-r6gw-cj73](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73)).
+  The relay does not start programs through `anyio` (A24-D17).
 - The v0.6.0 locks and SBOM pin versions with advisories that were published after that
   release: `starlette` 1.10.0, `python-multipart` 0.0.34
   ([boundary scanning](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8))
-  and `asyncssh` 2.24.2. The locks on `main` pin fixed versions. See the Starlette
+  and `asyncssh` 2.24.2. The locks of this release pin fixed versions. See the Starlette
   and asyncssh entries below.
 - The package now requires Starlette `>=1.11.2,<2` (SEC-3), and both tested
   profiles pin 1.11.2. This brings the fixes for
@@ -2546,7 +2581,8 @@ Decisions in this release:
   bundled logrotate config drops and restores the append-only attribute
   across rotation. See `docs/deployment.md` §6.
 
-[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/rmednitzer/relay-shell/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rmednitzer/relay-shell/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/rmednitzer/relay-shell/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rmednitzer/relay-shell/compare/v0.5.1...v0.5.2

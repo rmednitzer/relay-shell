@@ -57,9 +57,9 @@ and confirmation features do not isolate an account from its host privileges.
 
 ## 2. Install
 
-Use a trusted, reviewed checkout on a qualified host. The dependency locks of v0.6.0 pin
-versions that have published security advisories. Until a newer release exists, install from
-a reviewed `main` checkout ([`A24-D1`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)).
+Use a trusted, reviewed checkout on a qualified host. Do not
+install v0.6.0 or older: their locks pin versions with published security advisories
+([changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md)).
 
 The `relay-shell` account must be able to read the checkout, because the installer builds as
 that account. Ubuntu home directories are mode 0750, so do not keep the checkout in one. Use
@@ -172,7 +172,7 @@ systemctl show relay-shell --property=MainPID,User,Group,FragmentPath,DropInPath
    `/proc` executable link may resolve to the base interpreter. In the
    standard layout,
    `sudo -u relay-shell /var/lib/relay-shell/venv/bin/relay-shell --version`
-   (<span class="rs-unreleased">Not in v0.6.0</span>) identifies the installed code
+   identifies the installed code
    without loading settings. Compare it with `server_info`. A running process can still
    have an older version loaded. Check the distribution metadata against the reviewed lock and
    deployment receipt, then recheck the PID.
@@ -304,7 +304,7 @@ The rule does not cover `/mcp`. The relay checks `RELAY_SHELL_MAX_INPUT`
 **after parsing**, counting characters in a tool call's policy text.
 It cannot bound the HTTP body or the number of requests.
 
-**Optional OAuth request limits (A14-D10).** <span class="rs-unreleased">Not in v0.6.0</span>
+**Optional OAuth request limits (A14-D10).**
 With HTTP and OAuth enabled, `RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE` sets a separate
 rolling limit on each of the four [OAuth routes](auth.md#optional-request-limits). The
 default is `0` (off). Choose a rate from observed bursts, including sign-in and
@@ -438,8 +438,8 @@ sudo deploy/install-edge.sh
 | `RELAY_SHELL_EDGE_FORCE` | Set to `1` to overwrite an existing `/etc/caddy/Caddyfile` that this installer did not write. Without it, the installer refuses to clobber a Caddyfile that may serve other sites on the host. |
 | `RELAY_SHELL_EDGE_CADDY_GPG_FPR` | Pin the Caddy apt repo signing key: the installer fails closed if the fetched key's fingerprint does not match (DEP-1). The key is fetched over TLS but otherwise trust-on-first-use; the installer always logs the observed fingerprint, so set this to that value (after confirming it at <https://caddyserver.com/docs/install>) to enforce it. Unset = unpinned, with a warning. Only used when the installer provisions Caddy via apt. The key is dearmored non-interactively, so the installer also works without a terminal (cloud-init, CI, `ssh` without `-t`); a failed download, an empty or unreadable key stops it with a `FATAL` message and no temporary key is left behind. |
 
-The installer validates the Caddyfile as the `caddy` account that runs the service
-(<span class="rs-unreleased">Not in v0.6.0</span>). A Caddyfile or an access log that this
+The installer validates the Caddyfile as the `caddy` account that runs the service.
+A Caddyfile or an access log that this
 account cannot use stops the installation before the live file changes.
 
 **If Caddy does not start after an installation with v0.6.0 or older**, look for
@@ -637,7 +637,7 @@ depends on how it is connected:
 | Client | How it cancels a call |
 |---|---|
 | stdio | `notifications/cancelled`, or by closing the input |
-| HTTP, protocol revision `2026-07-28` | By closing the connection (<span class="rs-unreleased">Not in v0.6.0</span>) |
+| HTTP, protocol revision `2026-07-28` | By closing the connection |
 | HTTP, an older revision | It cannot |
 
 A call cancelled during execution is audited with `action=cancelled` (output hash of
@@ -684,10 +684,10 @@ follows. Default off keeps one record per call and every record byte-identical.
 `server_info.audit.intent` reports the live state. Count the terminal record
 once per call. An intent alone cannot tell you whether the command started.
 When confirmation binds files, the relay checks them again after the intent
-append (<span class="rs-unreleased">Not in v0.6.0</span>). A change produces `confirm_stale`
+append. A change produces `confirm_stale`
 and requires fresh confirmation.
 
-**Slow audit writes.** <span class="rs-unreleased">Not in v0.6.0</span>
+**Slow audit writes.**
 Set `RELAY_SHELL_AUDIT_OFFLOAD=true` to let the event
 loop handle unrelated work during a tool append. The default is `false`.
 Check `server_info.audit.offload` for the configured mode. At most one tool
@@ -718,14 +718,14 @@ The relay recognizes a secret prompt by either sign:
   settings are those of a program that reads a password.
 
 Input typed at the prompt of an interactive `bash`, `zsh`, `fish` or `python3` is
-recorded (<span class="rs-unreleased">Not in v0.6.0</span>). These programs also turn echo off, because they show the typed
+recorded. These programs also turn echo off, because they show the typed
 characters themselves, so v0.6.0 withholds every command typed there. With v0.6.0, use
 `shell_exec` or `shell_script` where the record must name each command, or start the
 session with `/bin/sh`.
 
 A line can be typed in several calls, and only the last one sends Enter. If that call needs a
 signature, the plan shows its text as `data` and everything sent since the last Enter as `line`
-(<span class="rs-unreleased">Not in v0.6.0</span>, which shows only the text of the last call).
+(v0.6.0 shows only the text of the last call).
 Keys that edit the line are shown as they were sent, for example `\u0017` for Ctrl-W, because their
 effect depends on the program that reads them. An Enter directly behind a control character that the
 relay does not model, for example Tab or Esc, or behind an unfinished escape sequence, may not have
@@ -737,11 +737,11 @@ and send a shorter line. Do not clear the line with a key such as Ctrl-U: the pr
 line, and the next Enter then runs it.
 
 If the policy mode is not `open`, or if a deny pattern or the confirmation is set, the relay checks
-the whole line, however many calls type it (<span class="rs-unreleased">Not in v0.6.0</span>, which
-checks only the last 4,096 characters). It refuses a line over `RELAY_SHELL_MAX_INPUT`. Closing the
+the whole line, however many calls type it (v0.6.0 checks
+only the last 4,096 characters). It refuses a line over `RELAY_SHELL_MAX_INPUT`. Closing the
 session is the way out there too.
 
-Texts for one session are sent one after the other (<span class="rs-unreleased">Not in v0.6.0</span>).
+Texts for one session are sent one after the other.
 With a policy or the confirmation, a call also fails with `nothing was sent` if the unfinished line
 of the session is no longer the one that it was checked behind. Look at the output of the session,
 then issue the call again.
@@ -751,8 +751,8 @@ secret, `line` is the marker. Of a loop or another command typed over several li
 only the last one. Use `shell_script` for such a command.
 
 At a prompt that only its text identifies, as over SSH, the rest of a secret that arrives in
-several calls stays withheld until Enter submits the line or other output follows
-(<span class="rs-unreleased">Not in v0.6.0</span>). A line break alone does not count as other
+several calls stays withheld until Enter submits the line or other output follows.
+A line break alone does not count as other
 output, because the masked echo of a long secret can wrap.
 
 **Commands the log does not name.** Some local programs pass the terminal through: `ssh` with
@@ -777,10 +777,9 @@ recorded when the relay sees neither sign:
 - The secret is sent before the prompt appears, for example in the same call as the command.
 
 A password on a command line is masked only up to a correction such as Backspace. What follows the
-key is recorded, because it could be a command (<span class="rs-unreleased">Not in v0.6.0</span>,
-which masks it). On the rest of that line, and behind a typed comment that the redactor cannot close,
-such as `# don't`, a quoted password is masked only up to its first blank or shell operator. The
-security policy lists
+key is recorded, because it could be a command (v0.6.0 masks it). On the rest of that
+line, and behind a typed comment that the redactor cannot close, such as `# don't`, a quoted
+password is masked only up to its first blank or shell operator. The security policy lists
 [every secret that stays visible](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md#what-redaction-covers).
 
 Send a secret in a call of its own, after the prompt is on the screen.
@@ -791,8 +790,7 @@ for other input. Protect hashes too, especially for short or predictable values.
 
 `data_len` counts characters in the supplied text, before `enter` adds a
 newline. The reply counts the UTF-8 bytes sent to the terminal, including
-the optional newline (<span class="rs-unreleased">Not in v0.6.0</span>, which
-counts characters).
+the optional newline (v0.6.0 counts characters).
 
 ### 6a. Tamper-evident chain (optional)
 
@@ -898,7 +896,7 @@ off the event loop. Since filter version 3, the channel observes every
 not establish write intent.
 See [ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md).
 
-**Upgrading an AArch64 host.** <span class="rs-unreleased">Not in v0.6.0</span>
+**Upgrading an AArch64 host.**
 Filter version 4 can activate an existing
 `RELAY_SHELL_SECCOMP_NOTIFY=true` setting that previously had no effect.
 To keep the previous behavior, set it to `false` before upgrading. The
@@ -911,7 +909,7 @@ disable set-uid escalation in the child (`sudo` would break). To preserve the
 privileged-admin posture verbatim, the channel installs **only** with
 `CAP_SYS_ADMIN` (e.g. running as root) and never latches `no_new_privs`. It
 also requires Linux ≥ 5.5, a native little-endian 64-bit process on
-`x86_64` or `aarch64` (`aarch64`: <span class="rs-unreleased">Not in v0.6.0</span>) and a
+`x86_64` or `aarch64` and a
 matching notify ABI. If a prerequisite is missing, local spawns
 are byte-identical to the off path, and `server_info.seccomp.supported` is
 `false` with a `reason` (also logged once at startup). There is no system
@@ -978,8 +976,8 @@ it, including after a key rotation. See the
 
 **Use `strict` for every host whose identity matters.** `strict` refuses every key that is not
 already trusted. `accept-new` trusts the key that a new host shows on first contact, and refuses
-a changed or revoked key after that (<span class="rs-unreleased">Not in v0.6.0</span>,
-[ADR 0024](adr/0024-first-contact-host-identity.md)).
+a changed or revoked key after that
+([ADR 0024](adr/0024-first-contact-host-identity.md)).
 
 With v0.6.0, `accept-new` can accept a changed key. It looks for an entry only under the host name
 and port that the relay resolved itself, and these can differ from what asyncssh uses. That
@@ -990,7 +988,7 @@ that `known_hosts` lists only for the address of a host, although the name has a
 entries for addresses that now belong to another host.
 
 **`HostKeyAlias`.** For an `ssh_config` alias with this option, the `known_hosts` entry under that
-name decides, as in `ssh` (<span class="rs-unreleased">Not in v0.6.0</span>). The relay and `ssh`
+name decides, as in `ssh`. The relay and `ssh`
 write the entry the same way, without a port, so one entry covers every port of the host. While
 there is none, an entry under the name that v0.6.0 used still counts, so nothing has to be recorded
 again after an upgrade. That name is the `HostName` if the relay reads it from the alias's own
@@ -1035,14 +1033,14 @@ disable idle eviction. Keep it enabled for large inventories.
 OpenSSH allows [10 sessions per connection](https://man.openbsd.org/sshd_config#MaxSessions) by
 default. A program that outlives its call, for example because it ignores the signal, uses one of
 them until it ends. If the server refuses another one, the relay opens a new connection and runs the
-call there (<span class="rs-unreleased">Not in v0.6.0</span>, where every later call to the host
+call there (in v0.6.0 every later call to the host
 fails until the old connection closes). The old connection closes after its last session, forward or
 call. The relay does not limit how many such programs collect on a host, so check the host after
 timeouts and cancellations.
 
 A lookup for a new key checks the entire pool. Repeated hits also check
 the entire pool on the first lookup after one second or an earlier idle
-deadline (<span class="rs-unreleased">Not in v0.6.0</span>, which checks it on every
+deadline (v0.6.0 checks it on every
 lookup). An unrelated closed entry can stay cached until that check.
 Requesting its key discards it immediately, even with idle eviction off.
 There is no background reaper.
@@ -1144,11 +1142,10 @@ exact same call (audited `action=confirm_execute`). Tokens are bound to the
 exact operation, including the content of the local scripts and input files that the plan
 lists ([ADR 0020](adr/0020-confirmation-content-binding.md)), and expire after
 `RELAY_SHELL_CONFIRM_TTL` seconds (default 120, range 5..3600). The relay finds file names by
-reading the command text. The plan says when it could not read all of it (for most causes
-<span class="rs-unreleased">Not in v0.6.0</span>), but the relay does not know every program that
-starts another one, so it can still miss a file. A missed file is not bound. A missed script is
-also not classified by its content, so the call can run without a confirmation. Check that the
-plan lists every file the command uses ([what the scan covers](tools.md#operation_confirm)).
+reading the command text. The plan says when it could not read all of it, but
+the relay does not know every program that starts another one, so it can still miss a file. A
+missed file is not bound. A missed script is also not classified by its content, so the call can
+run without a confirmation. Check that the plan lists every file the command uses ([what the scan covers](tools.md#operation_confirm)).
 
 A confirmed run-to-completion call then waits for an execution slot like any other (§8c); the
 bound files are hashed again just before the work starts, and a change refuses the call (audited
@@ -1190,7 +1187,7 @@ cut, marked), signs it with
 line private. If a masked value affects the decision, decline and re-plan.
 A redacted operation too large to display produces `action=confirm_too_large`
 without issuing a token. So does a command or target that is longer than the
-redaction scan (<span class="rs-unreleased">Not in v0.6.0</span>).
+redaction scan.
 See the [challenge limits](tools.md#operation_confirm). Split the work or use a
 reviewed local script bound by hash (ADR 0020). For a line typed into a session, shorter calls add to
 the same line: close the session with `session_kill`
@@ -1295,7 +1292,7 @@ annotated template. Every setting, with its default:
 | `AUDIT_SESSION_INPUT` | `redacted` | `redacted`, `hash` | §6a-ii |
 | `AUDIT_CHAIN` | `false` | bool (needs `jsonl`) | §6a |
 | `AUDIT_INTENT` | `false` | bool | §6a-i |
-| `AUDIT_OFFLOAD` | `false` | bool | §6a-i, <span class="rs-unreleased">Not in v0.6.0</span> |
+| `AUDIT_OFFLOAD` | `false` | bool | §6a-i |
 | `SECCOMP_NOTIFY` | `false` | bool | §6b |
 | `SECCOMP_NOTIFY_CAP` | `256` | 1..65536 | §6b |
 | `SSH_CONFIG` | `~/.ssh/config` | path | below |
@@ -1311,7 +1308,7 @@ annotated template. Every setting, with its default:
 | `AUTH_STATE_DIR` | `/var/lib/relay-shell/oauth` | path | §5 |
 | `AUTH_SINGLE_CLIENT` | `true` | bool | §5 |
 | `AUTH_REQUIRE_APPROVAL` | `true` | bool | §5 |
-| `AUTH_REQUESTS_PER_MINUTE` | `0` (off) | 0..60000 | [`auth.md`](auth.md#optional-request-limits), <span class="rs-unreleased">Not in v0.6.0</span> |
+| `AUTH_REQUESTS_PER_MINUTE` | `0` (off) | 0..60000 | [`auth.md`](auth.md#optional-request-limits) |
 | `AUTH_ACCESS_TTL` | `3600` | at least 60 s | [`auth.md`](auth.md#defaults-at-a-glance) |
 | `AUTH_REFRESH_TTL` | `2592000` | at least 300 s | [`auth.md`](auth.md#defaults-at-a-glance) |
 | `AUTH_CODE_TTL` | `300` | at least 30 s | [`auth.md`](auth.md#defaults-at-a-glance) |
@@ -1463,7 +1460,7 @@ It compares each shipped template against the file the installer placed:
 The comparison preserves line endings. Only the exact optional marker line
 written by `install-edge.sh` is ignored, including its single trailing LF.
 Extra blank lines after it and changes from LF to CRLF are drift
-(<span class="rs-unreleased">Not in v0.6.0</span>, which accepts both).
+(v0.6.0 accepts both).
 
 Exit 0 means every managed pair matched. Exit 2 reports at least one
 `DRIFT`, `MISSING` or `ABSENT_TEMPLATE`. With `--json`, inspect each row.
