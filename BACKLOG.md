@@ -40,7 +40,7 @@ rows, one pull request each, with a regression test that fails on the old code.
 
 | ID | Area | Finding | Next step | Effort | Owner |
 |----|------|---------|-----------|--------|-------|
-| A24-D1 | Release | The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | Publish v0.6.1 from `main`, which pins fixed versions. Until then, install from a reviewed `main` checkout to get them. | S | repo owner |
+| A24-D1 | Release | The v0.6.0 dependency profiles and SBOM pin `starlette` 1.10.0, `asyncssh` 2.24.2 and `python-multipart` 0.0.34. Advisories for all three appeared from 2026-12-17 to 2026-12-19, after the release: [Starlette](https://github.com/Kludex/starlette/security/advisories/GHSA-g2cf-gvmv-xqv6), [python-multipart](https://github.com/Kludex/python-multipart/security/advisories/GHSA-qj86-fwff-p8c8), [asyncssh](https://github.com/ronf/asyncssh/security/advisories) `[R]`. `pip-audit` does not report them (A24-D16). | Publish v0.7.0 from `main`, which pins fixed versions. Until then, install from a reviewed `main` checkout to get them. | S | repo owner |
 
 ### Medium
 
@@ -138,7 +138,7 @@ documentation, instruction files and tests of the documentation. The high findin
 and the edge installer were then fixed, together with A24-S8, A24-S11 to A24-S20 and A24-C10. No
 workflow or repository setting changed. The open findings of the pass are the `A24-*` rows above.
 
-Closed in the pass:
+Closed in the pass (#340):
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|

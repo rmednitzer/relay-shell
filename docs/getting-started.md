@@ -28,9 +28,8 @@ none is refused for what it does. Connect only clients you trust with that accou
 The commands use Ubuntu 24.04 and CPython 3.12. On Ubuntu 26.04, use `python3.14` and
 `requirements/development-py3.14.txt` instead.
 
-`git clone` gives you the `main` branch, which has changes that are not in v0.6.0. To run the
-release, add `git checkout v0.6.0` after the first line. The v0.6.0 dependency lock predates
-security fixes that `main` has. Read the
+`git clone` gives you the `main` branch, which can have changes that no release
+contains yet. To run the release, add `git checkout v0.7.0` after the first line. Read the
 [changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md) before you choose.
 
 ```bash
@@ -60,7 +59,6 @@ relay-shell --check-config
 trusted working directory and keep real settings out of version control.
 
 `relay-shell --version` prints the version without loading settings.
-<span class="rs-unreleased">Not in v0.6.0</span>
 
 ## 3. Connect a client
 

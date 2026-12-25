@@ -8,7 +8,7 @@ description: "relay-shell is an MCP server that gives an authorized client a she
 relay-shell is a [Model Context Protocol](https://modelcontextprotocol.io) server for
 **complete shell and SSH operation**: local commands and scripts, interactive terminals,
 one command across a fleet, SFTP transfers and port forwards.
-Current release: **[v0.6.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.6.0)** (2026-12-15).
+Current release: **[v0.7.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.7.0)** (2026-12-25).
 
 <div class="rs-access" markdown>
 
@@ -85,9 +85,9 @@ needs independently retained [off-host evidence](audit-shipper.md).
 ## Released and unreleased
 
 This site is built from the `main` branch, so it can describe changes that no release contains
-yet. Such text carries the label <span class="rs-unreleased">Not in v0.6.0</span>. The
+yet. Such text carries a label that names the latest release without the change. The
 [changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md) lists every
-unreleased change, including the dependency fixes that came after v0.6.0.
+unreleased change.
 
 ## Guides
 
