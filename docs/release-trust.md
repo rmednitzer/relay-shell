@@ -198,6 +198,41 @@ Expect the check with `--source-ref refs/tags/v0.5.0` to refuse the published v0
 distribution; its attestation names `refs/heads/main`. The digests come from the attestations.
 The files on PyPI were not downloaded for this update.
 
+## Verification update: 2026-12-25 — v0.7.0 { #verification-update-2026-12-25-v070 }
+
+The annotated tag `v0.7.0` has object ID
+`67afbffe57e6f5109561837b2d02aaedc71932c6` and targets release commit
+`746e8a4fc57134e301b7499ec812fe5bfc1198e0`, merged through
+[PR #341](https://github.com/rmednitzer/relay-shell/pull/341).
+Before the push, `git tag -v` with the allowlist from `main` accepted signer
+`SHA256:toiPb4c4HuVxGNLbPkfHOnRDO5k7ZvzownZfvmVQ7Lk`. GitHub also reports
+`verified: true`, reason `valid`. Tag creation used the owner's configured exception to
+restricted creation. No trust anchor or repository rule was changed.
+
+One [release workflow run](https://github.com/rmednitzer/relay-shell/actions/runs/51820866445)
+verified the tag, built and attested the package, and generated and attested the SBOM. The
+publish job waited for the `pypi` environment approval and finished at 17:51:00 UTC. The immutable
+GitHub release with both SBOM files was published at 17:51:13 UTC.
+
+The wheel and source distribution downloaded from PyPI match the digests that PyPI shows and the
+files that the workflow built. The same holds for the SBOM files of the GitHub release.
+`gh attestation verify` accepted the two packages for `release.yml` and the two SBOM files for
+`sbom.yml`, each for this repository, the exact release commit and `refs/tags/v0.7.0`. It refused
+the wheel for `refs/tags/v0.6.0`. An installation from PyPI without a lock, on CPython 3.13,
+passed `pip check` and started `relay-shell --help`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `relay_shell-0.7.0-py3-none-any.whl` | `105e1fec62940857a664f8b2ac445ebc6a4d7822f327c1d51d80ec54855ebfa3` |
+| `relay_shell-0.7.0.tar.gz` | `765a2d692d092cffd090010fe2aeb71a5f538e88357dc8b48bb40f861d36a002` |
+| `relay-shell-v0.7.0.cdx.json` | `e6cdf39c46a260950eca1cd0201d9726736fa11dc1d27d92e0126660feb2a428` |
+| `relay-shell-v0.7.0.cdx.xml` | `355ded55e6c92b305317258d223eaea264baa22ddc4e42dc905cdf1de40ab43a` |
+
+The release rehearsal ran outside CI on the PR #341 head
+`f57b8d75c87af60eb1a196f6a9e23ff4baa6dfd5`, whose tree is identical to the release commit's. All
+four files have the digests above. That is one rebuild in one other environment with the same
+locked tooling, not a general reproducibility claim.
+
 ## Policy
 
 - Do not add historical signing keys to the production release allowlist.
