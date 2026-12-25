@@ -125,10 +125,11 @@ group cleanup or requests remote termination, records `action=cancelled` and
 propagates cancellation to the SDK. Cancellation does not prove that a remote
 process stopped, and a background process can outlive its shell.
 
-A client can cancel a call over stdio. **Over HTTP it cannot:** neither a
-disconnect nor `notifications/cancelled` stops a running or queued call. The
-call finishes and is recorded as completed. Set a `timeout` that you can wait
-for ([cancelled calls](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)).
+A client can cancel a call over stdio. Over HTTP, a client of protocol revision
+`2026-07-28` cancels a call when it closes the connection
+(<span class="rs-unreleased">Not in v0.6.0</span>). A call from a client of an older
+revision runs to its end or to its `timeout`
+([cancelled calls](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)).
 
 ### 4. Flag failures and bound output
 
@@ -243,6 +244,7 @@ syscall and is default off, so the lifecycle above is otherwise unchanged.
 | `notices` | The `[NOTICE ...]` text for risky admitted calls and the standing `server_info.warnings` list (ADR 0013). |
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
 | `binding` | Finds the local files a Tier-3 command runs or reads, hashes them within bounds and lists the references it cannot bind; the runner folds the result into the confirmation and re-checks it before the call runs ([ADR 0020](adr/0020-confirmation-content-binding.md)). |
+| `shellsyntax` | Reads a shell text once and returns its logical lines of words: quotes, comments, line continuations, here-documents and command substitutions. `binding` finds files in them, and `policy` joins continued lines by the same rules (<span class="rs-unreleased">Not in v0.6.0</span>). |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter, gauge and histogram registry rendered at `GET /metrics` (HTTP only); call duration and execution-slot wait histograms ([ADR 0021](adr/0021-readiness-and-call-latency.md)). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
@@ -288,7 +290,7 @@ The main `Relay.run` steps above correspond to specific call sites in
 | 2c Re-check | a second `bind_content(...)` and `binding.changed(current)` when `confirm_action` is set and files were bound. |
 | 3 Execute | the optional `action="intent"` record, then `await work()` - the per-tool coroutine captured by the wrapper. |
 | 4 Flag and bound | `mark_failed()` for a work exception or a recognized tool failure. `truncate` or `truncate_keep_tail` in `util` enforce `self.clamp_output(max_output)`. |
-| 5 Audit | `self.audit.record(...)` from `audit.AuditLogger.record`, then `self.metrics.inc_tool_call(...)` from `metrics.Metrics`. |
+| 5 Audit | The runner's `record` helper awaits `self.audit.record_async(...)` from `audit.AuditLogger`, then `self.metrics.inc_tool_call(...)` from `metrics.Metrics`. |
 | 6 Notice | `call_notices(...)` and `attach_notices(...)` from `notices`. |
 | `isError` | `mark_failed()` at each refusal, confirmation request and failure in `Relay.run`; `RelayMCPServer.call_tool` copies the result with `is_error=True`. |
 
@@ -315,13 +317,18 @@ produced.
   their output is drained (there is no maximum lifetime), and sweeps opportunistically on
   create/list so there is no fragile always-on reaper task. Closing a local PTY sends
   SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of its process group
-  ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)). Closing an SSH session only asks the
-  remote side to send TERM. A program that ignores it, such as an interactive shell, can keep
-  running until the SSH connection closes. End the remote program yourself first.
+  ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)). Closing an SSH session asks the server
+  to send TERM, waits up to 5 s and closes the SSH channel
+  (<span class="rs-unreleased">Not in v0.6.0</span>, which leaves the channel open when the
+  program ignores TERM). The relay also closes the channel of every `ssh_exec` that ends early.
+  A remote program can outlive its channel, and OpenSSH counts its session until it ends.
 - On insertion, the SSH pool evicts the least recently used unpinned connections to meet
   `RELAY_SHELL_MAX_CONNS` (default 256). Sessions, forwards and in-flight calls can pin
   enough connections to exceed this target. Releasing a pin makes the entry eligible for
   eviction on a later insertion or [idle sweep](deployment.md#7-ssh-credential-scoping).
+  If the server opens no more channels on a connection, a new one replaces it, and the refused call
+  runs there (<span class="rs-unreleased">Not in v0.6.0</span>). The old one leaves the pool and
+  closes after its last session, forward or call.
   `RELAY_SHELL_MAX_FORWARDS` (default 64) caps active forwards.
 - `Relay.run()` admits run-to-completion calls through one FIFO execution lane of
   `RELAY_SHELL_MAX_CONCURRENT_CALLS` (default 32) slots after the policy and confirmation

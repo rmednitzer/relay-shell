@@ -4,9 +4,10 @@ This deployment adds host metrics without exposing the exporter publicly.
 
 - Restrict TCP/9100 in the host firewall to the monitoring scraper's source
   address on the relay's private interface (nftables.conf.snippet; replace its
-  placeholder interface and `192.0.2.20`). Do this first: the package starts
-  the exporter on all addresses, and it listens there until the drop-in below
-  is active. Binding to the private address remains mandatory defense in depth.
+  placeholder interface and `192.0.2.20`, and see "Firewall" below). Do this first:
+  the package starts the exporter on all addresses, and it listens there until the
+  drop-in below is active. Binding to the private address remains mandatory defense
+  in depth.
 - Install the distribution-signed prometheus-node-exporter package at an
   operator-pinned version.
 - Copy the exporter hardening drop-in to
@@ -58,7 +59,18 @@ Rollback: disable the health timer and exporter, restore the backed-up systemd
 and nftables files, reload systemd/nftables, and remove the distribution
 package only after confirming no other service depends on it.
 
-The persistent firewall line is in nftables.conf.snippet. Install it inside the
-input chain in /etc/nftables.conf after invalid-state rejection and before the
-final drop. Validate the complete file with
-nft -c -f /etc/nftables.conf before changing the live ruleset.
+**Firewall.** The persistent line is in nftables.conf.snippet. It only accepts the
+scraper, so it restricts nothing unless the input chain drops everything else. The
+/etc/nftables.conf that Ubuntu ships has no such drop, and its service is off.
+
+- If the input chain ends in a drop or has `policy drop`, install the line inside it, after
+  invalid-state rejection and before the final drop.
+- If it does not, add `tcp dport 9100 drop` directly after the line.
+
+Validate the complete file with nft -c -f /etc/nftables.conf before changing the live
+ruleset. The file starts with `flush ruleset`: loading it, or enabling nftables.service,
+removes rules that ufw or Docker have loaded. On such a host do not load this file. Add the
+accept and the drop with ufw, or in a way that keeps the rules of Docker. Only where no other
+program loads firewall rules, run systemctl enable nftables.service, which loads the file at
+every start, and systemctl reload-or-restart nftables.service, which loads it now. Then check
+that a connection from another address is refused, also after a restart.

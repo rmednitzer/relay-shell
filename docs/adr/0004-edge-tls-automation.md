@@ -14,8 +14,10 @@
 - Note (2026-12-24): the standalone validation command under "Operational notes" needs the
   edge settings, which the installed Caddyfile reads from its environment:
   `sudo caddy validate --envfile /etc/relay-shell/relay-shell-edge.env --config
-  /etc/caddy/Caddyfile --adapter caddyfile`. Run as root, it can create the access log with
-  root as its owner. [Deployment guide](../deployment.md) §4a has the repair.
+  /etc/caddy/Caddyfile --adapter caddyfile`. Run as root, it creates a missing access log with
+  root as its owner, and Caddy then does not start. [Deployment guide](../deployment.md) §4a
+  has the repair. `install-edge.sh` itself validates as the `caddy` account (A24-D2, not in
+  v0.6.0).
 - Note (2026-12-14): the shipped Caddyfile always sets `acme_ca` (Let's Encrypt unless
   `RELAY_SHELL_EDGE_ACME_CA` says otherwise), and a global `acme_ca` replaces Caddy's
   default issuer pair (Let's Encrypt with ZeroSSL fallback) with that one CA. The

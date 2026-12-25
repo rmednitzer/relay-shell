@@ -72,9 +72,11 @@ server instructions and `operating_guide`, and the MCP tool annotations
   content of the local files the plan lists (ADR 0020): a bound file that changes
   before the call runs needs a new confirmation. References the relay cannot hash (on a remote
   host, behind an expansion such as `$VAR`, over a size bound) are listed in the plan as
-  unbound. The relay finds file names by reading the command text, so it can miss one. A file the
-  plan does not list is not bound. A script that the relay misses is also not classified by its
-  content, so the call can be rated too low and run without a confirmation. The broker runs after
+  unbound. The relay finds file names by reading the command text. The plan says when it could not
+  read all of it (for most causes not in v0.6.0), but the relay does not know every program that
+  starts another one, so it can still miss a file. A file the plan does not list is not bound. A
+  script that the relay misses is also not classified by its content, so the call can be rated
+  too low and run without a confirmation. The broker runs after
   the deny list and mode check, so it adds a step and never admits a call they refuse. With the
   default `RELAY_SHELL_CONFIRM_APPROVAL=client` the client that received the token can arm it, so
   the approval is only as strong as that client's own prompt to its user; with `signature` only an
@@ -127,8 +129,8 @@ server instructions and `operating_guide`, and the MCP tool annotations
   other lone surrogates are written as backslash escapes, so every record is valid UTF-8 and
   its chain hash binds its exact text (ADR 0007). A process crash can leave an execution without
   a completion record. Opt-in `RELAY_SHELL_AUDIT_INTENT=true` writes an intent record first.
-  With `RELAY_SHELL_AUDIT_OFFLOAD=true`, each tool waits for its append attempt
-  even on cancellation. A slow sink can still delay replies. After a disconnect,
+  With `RELAY_SHELL_AUDIT_OFFLOAD=true` (not in v0.6.0), each tool waits for its append
+  attempt even on cancellation. A slow sink can still delay replies. After a disconnect,
   reconcile effects before retrying. Neither mode guarantees crash durability.
 - **Syscall audit channel (optional).** With `RELAY_SHELL_SECCOMP_NOTIFY=true` and
   `CAP_SYS_ADMIN`, a locally spawned child's `execve`, privilege, namespace, mount, write-`open`
@@ -146,9 +148,11 @@ server instructions and `operating_guide`, and the MCP tool annotations
   (Operator approval).
 - **SSH host identity.** Host keys are verified: `RELAY_SHELL_SSH_KNOWN_HOSTS` is `strict`
   (known hosts only), `accept-new` (trust on first use) or `ignore` (never verifies).
-  `accept-new` refuses a changed key only when the relay finds an entry for the host name and
-  port that it resolved itself. An entry that only revokes a key does not count. Use `strict`
-  for every host whose identity matters. A caller may pass a weaker `known_hosts` per call
+  `accept-new` trusts the key that a new host shows on first contact and refuses a changed or
+  revoked key after that (ADR 0024, not in v0.6.0). v0.6.0 can accept a changed key when
+  `ssh_config` sets the name or port in a way the relay does not read, and accepts a key that an
+  entry only revokes. Use `strict` for every host whose identity matters. A caller may pass a
+  weaker `known_hosts` per call
   unless `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`; the audit record states the mode
   actually used. Jump hosts are verified against `~/.ssh/known_hosts`. Local (`L`) and dynamic
   (`D`) forwards listen on loopback only.
@@ -165,11 +169,18 @@ server instructions and `operating_guide`, and the MCP tool annotations
   sessions and of exited sessions once drained (there is no maximum
   session lifetime). A timeout ends the command's shell and its process group. A background
   process can outlive its shell and then keeps running; under systemd it stays inside the
-  service's cgroup limits. Closing or reaping an SSH session, and cancelling an SSH command, only
-  asks the server to signal the remote program. A program that ignores the signal, such as an
-  interactive shell, can keep running after the relay has dropped the session, so check the
-  remote host. Over HTTP a client cannot cancel a running call. The relay stops waiting for a
-  command at its timeout, but a remote command can keep running after it. An
+  service's cgroup limits. When an SSH session, command or transfer ends, for whatever reason, the
+  relay closes its SSH channel. In v0.6.0 a closed session and a cancelled command only ask the
+  server to signal the program, and leave the channel open. A remote command that ignores SIGTERM
+  can keep running, and so can a session program that ignores SIGTERM and SIGHUP. OpenSSH 9.6 sends
+  no signal in a root login. If such programs use up the sessions that the server allows on one
+  connection, the relay opens another one (not in v0.6.0, where every later call to that host
+  fails). It does not limit how many of them collect on a host, so check the host after timeouts
+  and cancellations. Over HTTP a
+  disconnect cancels
+  a call of protocol revision `2026-07-28` (not in v0.6.0). A call of an older revision runs to
+  its end or to its timeout. The relay stops waiting for a command at its timeout, but a remote
+  command can keep running after it. An
   SFTP transfer has no deadline unless the call passes `timeout`, and that deadline does not
   cover opening the SFTP channel. The runner prepares a bounded audit view and refuses
   policy text over `RELAY_SHELL_MAX_INPUT` before scanning it for command
@@ -201,7 +212,7 @@ specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
 | Credentials in text | Bearer tokens, authorization and cookie headers, URL user information, secret assignments, JSON keys, long CLI flags, private-key blocks and recognizable provider tokens. A slash in a URL password can look like a path boundary. |
 | Program-specific flags | Examples include MySQL's compact `-p`, `curl -u`, `sshpass -p`, `docker login -p`, `redis-cli -a`, `openssl -pass`, `ssh-keygen -N`, `ldapsearch -w`, `nmcli` credentials and PowerShell `-Credential` and `ConvertTo-SecureString -AsPlainText`. The same short flag can mean something else on another command. |
 | Positional passwords (patterns version 20, not in v0.6.0) | `htpasswd -b` with a password file or `-n`, and the passphrase after the SSID in `wpa_passphrase`. |
-| Password input (version 20, not in v0.6.0) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. |
+| Password input (version 20, not in v0.6.0) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. This row and the two around it also apply behind `do`, `then`, `{`, `!` and similar shell words. |
 | Curl cookies (versions 20 and 21, not in v0.6.0) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
 
 Version 21 checks which options take an argument against
@@ -211,29 +222,88 @@ evaluating variables. Different option sets can make an argument ambiguous.
 Withhold approval if the command or destination is unclear.
 
 **Limits.** Patterns are heuristics. They do not evaluate aliases, arbitrary
-wrappers, format programs or computed words. The audit view scans a bounded
+wrappers, format programs, computed words or what an editing key does to the
+text before it. The audit view scans a bounded
 prefix of each string and normally shows up to 500 characters. The
 [signed view](docs/tools.md#operation_confirm) refuses a plan if it cannot
 scan and show the redacted operation in full. An operation hash covers the
-original values. Decline a plan when a hidden value affects the decision.
+original values. Decline a plan when a hidden value affects the decision, or
+when the line also holds an editing key.
 
 For shell text (`command`, shell `script`, `stdin` and session `data`), the
 lexer preserves live operators, redirects and substitutions so a following
 command stays visible. Quoted and escaped characters can be data. Unquoted
 `;`, `&`, `|`, `<`, `>`, parentheses, tabs or newlines can end a match.
-`$(` and backticks can also end it inside double quotes. The remaining text
-can include part of a secret. This trade-off applies to stdin because a shell
-can execute it. A private-key block split over live lines is redacted line by
-line. In other fields, including `env_json` and non-shell scripts, the
-redactor treats matched values as data. It also checks nested dictionary
-keys and decodes byte strings. See the [rules](src/relay_shell/patterns.py)
-and [redactor](src/relay_shell/redaction.py) for exact matching and limits.
+`$(`, backticks and the `${ ` that starts a command in `bash` 5.3 (not in
+v0.6.0) can also end it inside double quotes. The remaining text can include
+part of a secret. This trade-off applies to stdin because a shell can execute
+it. The exception is `${ `: in `stdin` it does not end a match, because `stdin`
+can also be a file for another program. A private-key block split over live lines
+is redacted line by line.
 
-**Interactive input.** At a recognized secret prompt or when terminal echo
-is off, `session_send` withholds input and its digest from the audit log.
-An interactive local `bash`, or another program that edits the line itself, turns
-echo off at its own prompt, so commands typed there are withheld as well. Use
-`shell_exec` or `shell_script` where the record must name each command.
+Three more rules keep a command visible (not in v0.6.0, which can hide it):
+
+- In session input and `stdin`, a match ends at a control character other than
+  tab, newline and carriage return, in any quotes. Typed into a session it is a
+  key such as Ctrl-U, and a command can follow it.
+- A value has to start on the line of its keyword. The next line can be a
+  command.
+- The word after `NAME=` and a blank, or after a redirect target, is a command
+  and not a value.
+
+The cost is that these secrets stay visible:
+
+- the rest of a secret typed with a correction, and the whole of one that
+  directly follows a control character;
+- a quoted secret later on such a line, or behind a typed comment that the
+  redactor cannot close (an open quote or backtick, `<<`, a trailing backslash,
+  a backslash inside quotes or backticks, or `$(` inside double quotes), from
+  its first blank or shell operator on;
+- a secret on the line after its keyword, in `stdin` or a here-document. A
+  manifest for `kubectl apply -f -` can have this form. Keep the value on the
+  line of its key;
+- a secret that a blank separates from `NAME=`, as in `export TOKEN= abc`, and
+  inside other quotes or a here-document a quoted one that begins with a blank;
+- a quoted secret from its first blank or shell operator on, and a quoted header
+  such as `X-Api-Key: value` whole, behind a place where shells do not agree on
+  which quotes are a pair (not in v0.6.0, which can hide a command there).
+  Examples are a `${ command; }` that is more than plain words and strings, a
+  `case` in `$( )`, a comment in a `$( )` of a here-document, and a string in
+  `(( ))` or `"${x#...}"` that is more than plain text and variables. The
+  [decision record](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24)
+  lists all of them (SC-16 and SC-17);
+- in a command for PowerShell, a double-quoted secret between two strings that
+  hold a backtick, from its first blank on;
+- in session input, and in `stdin` that holds a control character or a lone
+  carriage return, a quoted secret behind a single backtick inside double
+  quotes, as PowerShell writes `` `n ``, from its first blank or shell operator
+  on;
+- in session input whose lines end with a carriage return, a quoted secret with
+  a shell operator in a here-document, from the operator on.
+
+A masked value can still cover a part of a command in `stdin`, in a
+here-document, in an argument or a variable that another program runs, behind a
+syntax error after which the shell goes on, behind an alias, which the redactor
+does not expand, and in syntax that only one shell accepts (`A24-C8` in the
+[register](BACKLOG.md)).
+
+In other fields, including `env_json` and non-shell scripts, the redactor
+treats matched values as data. In `env_json` a value ends with its JSON string.
+The redactor also checks nested dictionary keys and decodes byte strings. See
+the [rules](src/relay_shell/patterns.py) and
+[redactor](src/relay_shell/redaction.py) for exact matching and limits.
+
+**Interactive input.** At a recognized secret prompt `session_send` withholds
+input and its digest from the audit log. The relay looks at the last output
+line and, in a local session, at the terminal settings. A secret typed at an
+unknown prompt is recorded in an SSH session, and in a local one if the program
+reads it like a line editor (`read -s` in `fish`). Input typed into a local
+`ssh` with a remote terminal, into `tmux` or `screen`, or into a shell that
+`sudo` started is withheld, commands included: the relay cannot see what reads
+it.
+v0.6.0 withholds all local input while echo is off. That includes commands
+typed at the prompt of an interactive `bash`, so use `shell_exec` or
+`shell_script` there if the record must name each command.
 `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records only the length and SHA-256
 of other input. The default redacted mode may record an unrecognized secret.
 See [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
@@ -290,7 +360,8 @@ and close the others' sessions (accepted 2026-10-14, A14-RS). Treat all approved
 one trust domain, or run one instance per domain.
 
 An `ssh_config` that uses `ProxyCommand` or `Match exec` makes the server start a local
-process (`Match exec` through a shell, at config evaluation) under the service account.
+process (`Match exec` through a shell, each time the file is evaluated, which can be more than
+once per connection) under the service account.
 That is operator-written configuration, so it is trusted, but it is not audited per call and
 carries no seccomp-notify observation; prefer `ProxyJump`.
 

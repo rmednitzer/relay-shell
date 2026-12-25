@@ -438,9 +438,14 @@ sudo deploy/install-edge.sh
 | `RELAY_SHELL_EDGE_FORCE` | Set to `1` to overwrite an existing `/etc/caddy/Caddyfile` that this installer did not write. Without it, the installer refuses to clobber a Caddyfile that may serve other sites on the host. |
 | `RELAY_SHELL_EDGE_CADDY_GPG_FPR` | Pin the Caddy apt repo signing key: the installer fails closed if the fetched key's fingerprint does not match (DEP-1). The key is fetched over TLS but otherwise trust-on-first-use; the installer always logs the observed fingerprint, so set this to that value (after confirming it at <https://caddyserver.com/docs/install>) to enforce it. Unset = unpinned, with a warning. Only used when the installer provisions Caddy via apt. The key is dearmored non-interactively, so the installer also works without a terminal (cloud-init, CI, `ssh` without `-t`); a failed download, an empty or unreadable key stops it with a `FATAL` message and no temporary key is left behind. |
 
-**If Caddy does not start after the first run**, look for `opening log writer` in
-`sudo journalctl -u caddy`. The installer validates the configuration as root, which can
-create the access log with root as its owner. Hand the file to Caddy and start it again:
+The installer validates the Caddyfile as the `caddy` account that runs the service
+(<span class="rs-unreleased">Not in v0.6.0</span>). A Caddyfile or an access log that this
+account cannot use stops the installation before the live file changes.
+
+**If Caddy does not start after an installation with v0.6.0 or older**, look for
+`opening log writer` in `sudo journalctl -u caddy`. That installer validated as root, which
+could create the access log with root as its owner. Run the current installer again to repair
+the owner, or do it by hand:
 
 ```bash
 sudo chown caddy:caddy /var/log/caddy/relay-shell-access.log
@@ -626,8 +631,16 @@ Vector, Fluent Bit, and `journalctl` → `systemd-journal-remote`.
 
 ### 6a-i. Cancelled calls and the write-ahead record
 
-A client can cancel a call over stdio, and a relay that shuts down cancels the calls it is
-running. A call cancelled during execution is audited with `action=cancelled` (output hash of
+A relay that shuts down cancels the calls it is running. Whether a client can cancel a call
+depends on how it is connected:
+
+| Client | How it cancels a call |
+|---|---|
+| stdio | `notifications/cancelled`, or by closing the input |
+| HTTP, protocol revision `2026-07-28` | By closing the connection (<span class="rs-unreleased">Not in v0.6.0</span>) |
+| HTTP, an older revision | It cannot |
+
+A call cancelled during execution is audited with `action=cancelled` (output hash of
 the fixed marker `[CANCELLED]`, `exit_code` null) and counted on `/metrics` as
 `outcome="cancelled"`. The relay kills the local command's process group and requests remote
 termination. A background process can survive if the shell that started it had already exited,
@@ -637,13 +650,25 @@ A call cancelled while it still waited for an execution slot never started: it i
 `action=cancelled_queued` and no `intent` record, and counted as `outcome="cancelled_queued"`
 ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 
-**Over HTTP a client cannot cancel a call.** Neither a disconnect nor
-`notifications/cancelled` stops a running or waiting call. It runs to the end or to its
-`timeout` and is audited as completed, although no client reads the result. Set a `timeout`
-that fits the work, and stop a command that must end now from a second call, for example with
-`kill`. `ssh_upload` and `ssh_download` have no deadline unless you pass `timeout`, and that
-deadline does not cover opening the SFTP channel. Such a call can hang until the connection
-drops or the relay restarts.
+**Over HTTP the protocol revision decides.** Under `2026-07-28` a closed connection
+[is the cancellation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation).
+A client that gives up, a proxy timeout and a network failure all look the same to the relay,
+and each one stops the call. Give the client and every proxy a timeout that covers the wait for
+an execution slot and the command, or run long work in a session or a `systemd` unit, which a
+disconnect does not stop. If the client disconnects while a session is starting, look for the
+session in `session_list`. A client that sends more data on the connection before it has the
+answer, such as a second request, hides a later disconnect: that call runs to its end.
+
+Under an older revision a disconnect
+[is not a cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+The call runs to its end or to its `timeout` and is audited as completed, although no client
+reads the result. The relay cannot use `notifications/cancelled` over HTTP: it keeps no HTTP
+session, so it cannot tell which client's call is meant. Set a `timeout` that fits the work,
+and stop a command that must end now from a second call, for example with `kill`.
+
+`ssh_upload` and `ssh_download` have no deadline unless you pass `timeout`, and that deadline
+does not cover opening the SFTP channel. Such a call can hang until it is cancelled, the
+connection drops or the relay restarts.
 
 **After a lost connection, a missing record does not prove that the call did not run.** The
 completion record is written when the call ends, so the call can still be waiting or running.
@@ -683,18 +708,82 @@ writes, unset the option or set it to `false` on the next planned restart.
 ### 6a-ii. Input typed into sessions
 
 `session_send` often carries a secret without a keyword, such as a `sudo`
-password. For a recognized secret prompt the audit record replaces `data`
-with a fixed marker and withholds its digest. The relay checks the last line
-(`[sudo] password for bob:`, `Enter passphrase for key ...:`, `Verification
-code:`) and, for local sessions, whether terminal echo is off. Other input
-uses pattern redaction by default. An unrecognized prompt can expose a secret.
+password. At a secret prompt the audit record replaces `data` with a fixed
+marker and withholds its digest. A signed confirmation shows the same marker.
+The relay recognizes a secret prompt by either sign:
 
-**An interactive `bash` turns echo off while it waits for a command.** `/bin/bash` is the
-default for `shell_spawn`, so the relay withholds the commands typed there too: the record
-holds the fixed marker and `data_len`, not the command. A signed confirmation shows the same
-marker. Other programs that edit the line themselves, such as `python3`, have the same effect.
-Where the record must name each command, use `shell_exec` or `shell_script`, or start the
-session with `/bin/sh`. SSH sessions are not affected.
+- **The text.** The last output line reads like `[sudo] password for bob:`,
+  `Enter passphrase for key ...:` or `Verification code:`.
+- **The terminal**, in local sessions only. Echo is off, and the other terminal
+  settings are those of a program that reads a password.
+
+Input typed at the prompt of an interactive `bash`, `zsh`, `fish` or `python3` is
+recorded (<span class="rs-unreleased">Not in v0.6.0</span>). These programs also turn echo off, because they show the typed
+characters themselves, so v0.6.0 withholds every command typed there. With v0.6.0, use
+`shell_exec` or `shell_script` where the record must name each command, or start the
+session with `/bin/sh`.
+
+A line can be typed in several calls, and only the last one sends Enter. If that call needs a
+signature, the plan shows its text as `data` and everything sent since the last Enter as `line`
+(<span class="rs-unreleased">Not in v0.6.0</span>, which shows only the text of the last call).
+Keys that edit the line are shown as they were sent, for example `\u0017` for Ctrl-W, because their
+effect depends on the program that reads them. An Enter directly behind a control character that the
+relay does not model, for example Tab or Esc, or behind an unfinished escape sequence, may not have
+submitted the line. The plan then still shows what came before it.
+
+If both do not fit into the 4,096 characters of a plan, the call is refused. Shorter calls do not
+help then, because they add to the same line. Close the session with `session_kill`, start a new one
+and send a shorter line. Do not clear the line with a key such as Ctrl-U: the program can keep the
+line, and the next Enter then runs it.
+
+If the policy mode is not `open`, or if a deny pattern or the confirmation is set, the relay checks
+the whole line, however many calls type it (<span class="rs-unreleased">Not in v0.6.0</span>, which
+checks only the last 4,096 characters). It refuses a line over `RELAY_SHELL_MAX_INPUT`. Closing the
+session is the way out there too.
+
+Texts for one session are sent one after the other (<span class="rs-unreleased">Not in v0.6.0</span>).
+With a policy or the confirmation, a call also fails with `nothing was sent` if the unfinished line
+of the session is no longer the one that it was checked behind. Look at the output of the session,
+then issue the call again.
+
+With `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` the plan shows `line_sha256`. If an earlier part may be a
+secret, `line` is the marker. Of a loop or another command typed over several lines, the plan shows
+only the last one. Use `shell_script` for such a command.
+
+At a prompt that only its text identifies, as over SSH, the rest of a secret that arrives in
+several calls stays withheld until Enter submits the line or other output follows
+(<span class="rs-unreleased">Not in v0.6.0</span>). A line break alone does not count as other
+output, because the masked echo of a long secret can wrap.
+
+**Commands the log does not name.** Some local programs pass the terminal through: `ssh` with
+a remote terminal, `tmux`, `screen`, `script` and a shell that `sudo` started. The relay cannot
+see whether something behind them reads a password, so it withholds everything typed there,
+commands included. The same holds for full-screen programs such as `less` and `vim`. An approver
+then sees the marker instead of the command and should not sign it. Use `ssh_exec` or
+`ssh_spawn` instead of a local `ssh`, and `shell_exec` where the record must name the
+command.
+
+**What can still reach the log.** Other input uses pattern redaction by default. A secret is
+recorded when the relay sees neither sign:
+
+- The prompt text is unknown, and it is an SSH session. The relay cannot read the terminal
+  settings there.
+- The prompt text is unknown, and the program reads the secret like a line editor. Examples
+  are `read -s` in `fish`, with its default prompt too, `read -e -s` in `bash`, and a Node.js
+  program that uses `setRawMode`. v0.6.0 withholds these.
+- Such a program masks the secret with another character than `*`, `•` or `●`, and the secret
+  arrives in several calls. The first call is withheld if the prompt text is known, the others
+  are not.
+- The secret is sent before the prompt appears, for example in the same call as the command.
+
+A password on a command line is masked only up to a correction such as Backspace. What follows the
+key is recorded, because it could be a command (<span class="rs-unreleased">Not in v0.6.0</span>,
+which masks it). On the rest of that line, and behind a typed comment that the redactor cannot close,
+such as `# don't`, a quoted password is masked only up to its first blank or shell operator. The
+security policy lists
+[every secret that stays visible](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md#what-redaction-covers).
+
+Send a secret in a call of its own, after the prompt is on the screen.
 
 `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` records `data_len` and `data_sha256`
 for other input. Protect hashes too, especially for short or predictable values.
@@ -822,7 +911,8 @@ disable set-uid escalation in the child (`sudo` would break). To preserve the
 privileged-admin posture verbatim, the channel installs **only** with
 `CAP_SYS_ADMIN` (e.g. running as root) and never latches `no_new_privs`. It
 also requires Linux ≥ 5.5, a native little-endian 64-bit process on
-`x86_64` or `aarch64` and a matching notify ABI. If a prerequisite is missing, local spawns
+`x86_64` or `aarch64` (`aarch64`: <span class="rs-unreleased">Not in v0.6.0</span>) and a
+matching notify ABI. If a prerequisite is missing, local spawns
 are byte-identical to the off path, and `server_info.seccomp.supported` is
 `false` with a `reason` (also logged once at startup). There is no system
 package to install: the channel is pure `ctypes`.
@@ -886,10 +976,26 @@ against a trusted console or independently maintained inventory before trusting
 it, including after a key rotation. See the
 [OpenSSH guidance](https://man.openbsd.org/ssh-keyscan#DESCRIPTION).
 
-**Use `strict` for every host whose identity matters.** `accept-new` refuses a changed key only
-when the relay finds an entry for the host name and port that it resolved itself. An entry that
-only revokes a key does not count, and a new host is not recorded when its key is already in the
-file. `strict` refuses every key that is not already trusted.
+**Use `strict` for every host whose identity matters.** `strict` refuses every key that is not
+already trusted. `accept-new` trusts the key that a new host shows on first contact, and refuses
+a changed or revoked key after that (<span class="rs-unreleased">Not in v0.6.0</span>,
+[ADR 0024](adr/0024-first-contact-host-identity.md)).
+
+With v0.6.0, `accept-new` can accept a changed key. It looks for an entry only under the host name
+and port that the relay resolved itself, and these can differ from what asyncssh uses. That
+happens when `ssh_config` sets them through `Include`, a `Host` pattern or `HostKeyAlias`. An entry
+that only revokes a key does not count there, and a new host is not recorded when its key is
+already in the file under another name. In v0.6.0, `strict` and `accept-new` also accept a key
+that `known_hosts` lists only for the address of a host, although the name has another key. Remove
+entries for addresses that now belong to another host.
+
+**`HostKeyAlias`.** For an `ssh_config` alias with this option, the `known_hosts` entry under that
+name decides, as in `ssh` (<span class="rs-unreleased">Not in v0.6.0</span>). The relay and `ssh`
+write the entry the same way, without a port, so one entry covers every port of the host. While
+there is none, an entry under the name that v0.6.0 used still counts, so nothing has to be recorded
+again after an upgrade. That name is the `HostName` if the relay reads it from the alias's own
+`Host` block, otherwise the alias itself. A host certificate must name the `HostKeyAlias` as a
+principal.
 
 Provide a JSON inventory via `RELAY_SHELL_INVENTORY` for hosts not in `ssh_config`. It is one
 object keyed by host alias:
@@ -918,16 +1024,26 @@ is always the mode actually used (per call, then inventory, then the server defa
 (historical behaviour); use `false` wherever the server default is `strict`.
 
 The SSH pool reuses connections only when the resolved host, user,
-port, host-key verification mode, identity file and jump host match.
+port, host-key verification mode, identity file, jump host and
+`ssh_config` alias match.
 Every lookup checks the requested connection. An active session, forward
 or in-flight operation protects its connection from idle eviction.
 `RELAY_SHELL_SSH_IDLE_TIMEOUT` defaults to 1800 seconds. The first lookup
 after an unpinned connection exceeds that idle time drops it. Set `0` to
 disable idle eviction. Keep it enabled for large inventories.
 
+OpenSSH allows [10 sessions per connection](https://man.openbsd.org/sshd_config#MaxSessions) by
+default. A program that outlives its call, for example because it ignores the signal, uses one of
+them until it ends. If the server refuses another one, the relay opens a new connection and runs the
+call there (<span class="rs-unreleased">Not in v0.6.0</span>, where every later call to the host
+fails until the old connection closes). The old connection closes after its last session, forward or
+call. The relay does not limit how many such programs collect on a host, so check the host after
+timeouts and cancellations.
+
 A lookup for a new key checks the entire pool. Repeated hits also check
 the entire pool on the first lookup after one second or an earlier idle
-deadline. An unrelated closed entry can stay cached until that check.
+deadline (<span class="rs-unreleased">Not in v0.6.0</span>, which checks it on every
+lookup). An unrelated closed entry can stay cached until that check.
 Requesting its key discards it immediately, even with idle eviction off.
 There is no background reaper.
 
@@ -1028,9 +1144,11 @@ exact same call (audited `action=confirm_execute`). Tokens are bound to the
 exact operation, including the content of the local scripts and input files that the plan
 lists ([ADR 0020](adr/0020-confirmation-content-binding.md)), and expire after
 `RELAY_SHELL_CONFIRM_TTL` seconds (default 120, range 5..3600). The relay finds file names by
-reading the command text, so it can miss one. A missed file is not bound. A missed script is
+reading the command text. The plan says when it could not read all of it (for most causes
+<span class="rs-unreleased">Not in v0.6.0</span>), but the relay does not know every program that
+starts another one, so it can still miss a file. A missed file is not bound. A missed script is
 also not classified by its content, so the call can run without a confirmation. Check that the
-plan lists every file the command uses.
+plan lists every file the command uses ([what the scan covers](tools.md#operation_confirm)).
 
 A confirmed run-to-completion call then waits for an execution slot like any other (§8c); the
 bound files are hashed again just before the work starts, and a change refuses the call (audited
@@ -1070,10 +1188,13 @@ cut, marked), signs it with
 `<file>.sig` back to the client, which passes them to
 `operation_confirm(token=..., signature=...)` and re-issues the call. Keep the
 line private. If a masked value affects the decision, decline and re-plan.
-A command or target outside the redaction scan, or a redacted operation too
-large to display, produces `action=confirm_too_large` without issuing a token.
+A redacted operation too large to display produces `action=confirm_too_large`
+without issuing a token. So does a command or target that is longer than the
+redaction scan (<span class="rs-unreleased">Not in v0.6.0</span>).
 See the [challenge limits](tools.md#operation_confirm). Split the work or use a
-reviewed local script bound by hash (ADR 0020). Keep the signing key
+reviewed local script bound by hash (ADR 0020). For a line typed into a session, shorter calls add to
+the same line: close the session with `session_kill`
+([session input](#6a-ii-input-typed-into-sessions)). Keep the signing key
 off the relay (a hardware `-sk` key adds touch). The file is read once at startup; any
 unparsable line, wildcard principal, `cert-authority` entry or group/other-writable file
 refuses startup (`relay-shell --check-config` reports it), and so does `signature` without
@@ -1211,7 +1332,8 @@ Notes on the settings marked "below":
 - **Session and forward limits** come from `RELAY_SHELL_MAX_SESSIONS` and `_MAX_FORWARDS`.
   On insertion the SSH pool evicts the least recently
   used unpinned entries to meet `_MAX_CONNS`. If too many connections are in use, the
-  cache can exceed this target until a later insertion, idle sweep or closure.
+  cache can exceed this target until a later insertion, idle sweep or closure. A full connection that
+  was replaced ([§7](#7-ssh-credential-scoping)) no longer counts.
   `_SESSION_IDLE_TIMEOUT` reaps idle PTY sessions and `_SESSION_BUFFER_BYTES` bounds
   each session's output buffer.
 - **Execution lane:** `RELAY_SHELL_MAX_CONCURRENT_CALLS` bounds how many run-to-completion
@@ -1219,8 +1341,9 @@ Notes on the settings marked "below":
   `ssh_upload`, `ssh_download`) run at once. Further calls wait in arrival order;
   `RELAY_SHELL_MAX_QUEUED_CALLS` bounds how many wait, since a waiter holds its arguments, and
   a call past that is refused `queue_full` without running (`0`: a call never waits). Session I/O, `session_kill`, listings, forward closing, `server_info`, `audit_tail`
-  and `operation_confirm` never wait, and spawns and forwards have their own caps
-  ([ADR 0017](adr/0017-bounded-execution-lane.md)). `server_info.execution` and the §9a gauges
+  and `operation_confirm` never wait for a slot, and spawns and forwards have their own caps
+  ([ADR 0017](adr/0017-bounded-execution-lane.md)). A `session_send` can wait for its program and for an
+  earlier text to the same session ([§6a-ii](#6a-ii-input-typed-into-sessions)). `server_info.execution` and the §9a gauges
   and histograms show occupancy and waits.
 - **Input size.** `RELAY_SHELL_MAX_INPUT` bounds the combined [policy
   text](tools.md#policy-and-tiers) in characters. The runner denies oversized
@@ -1304,7 +1427,8 @@ metrics are for dashboards only and reset on restart.
 confirmation, or too many pending confirmations), `error` (the call ran but did not complete: its work raised, it timed out, or an SSH
 connection was lost after the command was sent, an "outcome unknown" result; such a call also
 carries the `isError` flag; ADR 0016, ADR 0018, ADR 0021),
-`cancelled` (the call was cancelled over stdio, or the relay shut down),
+`cancelled` ([the client cancelled the call](#6a-i-cancelled-calls-and-the-write-ahead-record),
+or the relay shut down),
 `cancelled_queued` (cancelled while it waited for an execution slot, so it never started;
 ADR 0017), `queue_full` (refused because `RELAY_SHELL_MAX_QUEUED_CALLS` calls already
 waited, so it never started; ADR 0017), or `confirm_required` (a Tier-3 call returned a
@@ -1338,7 +1462,8 @@ It compares each shipped template against the file the installer placed:
 
 The comparison preserves line endings. Only the exact optional marker line
 written by `install-edge.sh` is ignored, including its single trailing LF.
-Extra blank lines and changes from LF to CRLF are drift.
+Extra blank lines after it and changes from LF to CRLF are drift
+(<span class="rs-unreleased">Not in v0.6.0</span>, which accepts both).
 
 Exit 0 means every managed pair matched. Exit 2 reports at least one
 `DRIFT`, `MISSING` or `ABSENT_TEMPLATE`. With `--json`, inspect each row.

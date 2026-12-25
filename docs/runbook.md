@@ -206,9 +206,9 @@ inventory privately. Fetch candidate keys only for authorized targets and
 
 For production: `ssh_known_hosts` should be `strict` and
 `ssh_allow_weaker_known_hosts` `false`, so a caller cannot pass `known_hosts=ignore` per
-call. `accept-new` is trust-on-first-use and is fine for dev. It refuses a changed key only when
-the relay finds an entry for the name and port that it resolved itself
-([Deployment §7](deployment.md#7-ssh-credential-scoping)). `ignore` outside tests is a finding.
+call. `accept-new` is trust-on-first-use and is fine for dev. With v0.6.0 it can also accept a
+changed key ([Deployment §7](deployment.md#7-ssh-credential-scoping)). `ignore` outside tests is a
+finding.
 An inventory entry may still set its own `known_hosts` (it is operator-written); the audit
 record shows the mode actually used.
 
@@ -311,18 +311,19 @@ Use for every PR, your own or external.
 | `lanes.py`           | `EXECUTION_LANE_TOOLS` holds only run-to-completion tools; nothing that inspects or stops work (`session_*`, `server_info`, `audit_tail`, `operation_confirm`, forward close) joins it. In `Relay.run()` admission stays after every policy and confirmation gate, and `release()` stays in the `finally` around the content re-check, the intent record and `work()`; auditing and truncation run outside the slot (ADR 0017). |
 | `outcome.py`         | Every `Relay.run()` path that refuses, plans a confirmation, contains a failure or returns a documented failure string marks the call failed, and no completed call does; `RelayMCPServer.call_tool` only flips `is_error`, never the content (ADR 0016). |
 | `broker.py`          | Tokens stay single-use, TTL-bounded and bound to `sha256(tool \0 op_key)` and the planning `client_id`; the gate stays after the deny list and mode check; with a signature verifier, only `arm_signed` arms a token (ADR 0009, ADR 0015). |
-| `binding.py`         | Local file references are hashed within `MAX_REFERENCES` / `MAX_FILE_BYTES` / `MAX_TOTAL_BYTES`; anything not hashed (remote, variable, glob, over a bound) is listed as unbound, never dropped; parsing never fails a call. The runner re-checks the binding after the execution lane (ADR 0020). |
+| `binding.py`         | Local file references are hashed within `MAX_REFERENCES` / `MAX_FILE_BYTES` / `MAX_TOTAL_BYTES`; anything not hashed (remote, variable, glob, over a bound) is listed as unbound, never dropped; parsing never fails a call. Text that the scan cannot settle makes the result `parsed: false`. A change that leaves something out must list it or say so in one of these two ways. The runner re-checks the binding after the execution lane (ADR 0020). |
+| `shellsyntax.py`     | Follows the lexical rules of `bash` and of a plain `sh`, which is `dash` on Debian and Ubuntu. Where the two read a text differently, or the text does not hold the program, it reports that instead of a guess. One pass with its own stack, so no text makes it recurse, and linear time. Try a new rule in both shells before you write its test in `tests/test_binding_syntax.py`. The tier patterns match its logical lines, so a change to them needs a new `PATTERNS_VERSION` (ADR 0020, ADR 0022). |
 | `util.py`            | `truncate` and `truncate_keep_tail` stay byte safe and keep at most `limit` bytes of the body (plus the marker); `CaptureBudget` holds at most 1.25 times its cap while a command runs, so a failed call can keep its tail (ADR 0018). |
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
 | `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. |
 | `audit.py`           | Output body never written, only `sha256` + `len`. `degraded` path still degrades, not crashes, and a runtime write failure (not just a bad path at start-up) sets `degraded`, and so does a seccomp-notify monitor that fails open (`mark_degraded`, first reason kept; ADR 0006). With `audit_chain` on, `seq`/`prev`/`chain` are appended under `_chain_lock` and the `flock` of `.<log name>.lock`, after `_sync_chain` picks up other processes' records, and `verify_chain` round-trips (ADR 0007, ADR 0019); the lock file's name never matches `audit.jsonl*`; the default-off path is byte-identical. |
-| `redaction.py` | Apply positional rules to shell text before the generic rules. Keep live operators visible and verify both masked and visible examples. An incomplete effect scan must never reach signature planning. Check counts, field limits and timing in `tests/test_redaction*.py`, `tests/test_confirm_signature.py` and `tests/test_fuzz.py`. |
-| `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. |
-| `sshpool.py`         | `known_hosts` arg is validated and, when `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`, may not weaken the server default. The connection cache key includes user, port, verification mode, identity key and jump host; a failed or cancelled connect always releases its single-flight slot. `L:`/`D:` forwards listen on loopback only. Forwards leak-free, including a cancel between binding a listener and tracking it, and between opening an `ssh_spawn` channel and its transport owning it. A caller-supplied host, user and jump hop must be a plain token (`_check_ssh_tokens`): they are substituted into the operator's `ProxyCommand`, so whitespace or a leading `-` would add local argv. In `run`, only `ChannelOpenError` is a definite failure: any other connection error once the exec request could have been sent raises `OutcomeUnknownError`, and output is captured through `util.CaptureBudget` (shared head within the cap, bounded tail per stream) with a timeout's `[TIMEOUT after Ns]` text first (ADR 0018). |
+| `redaction.py` | Apply positional rules to shell text before the generic rules. Keep live operators, typed control characters, the line after a keyword and the command after an assignment or a redirect visible, and verify both masked and visible examples. After a typed key nothing counts as quoted, except after Ctrl-C, Ctrl-U or a paste mark on an empty line. The same holds behind every place where shells do not agree on which quotes are a pair (ADR 0015, SC-16 and SC-17), so try a new rule in `bash`, `dash`, `zsh`, `ksh` and `mksh` before you write its test. An incomplete effect scan must never reach signature planning. Check counts, field limits and timing in `tests/test_redaction*.py`, `tests/test_confirm_signature.py` and `tests/test_fuzz.py`. |
+| `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. `_termios_reads_secret` and the prompt patterns decide whether `session_send` withholds its input: a change needs both kinds of tests in `tests/test_session_secret_audit.py`, a secret that stays out of the log and a command that is recorded (ADR 0015). `_advance_keys` decides where the signed `line` begins: an Enter that a program can take for something else must not count. If a policy or the confirmation is set, the pending line is kept whole up to `RELAY_SHELL_MAX_INPUT`, and `send` compares the line with the one that was checked, under the lock that also keeps two texts apart. After a failed or cancelled write the line holds only what the transport took. `LocalPtyTransport.write` stops when the program or the session has ended, and a closed terminal number is not used again (ADR 0015, SC-14 and SC-15). |
+| `sshpool.py`         | `known_hosts` arg is validated and, when `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`, may not weaken the server default. `accept-new` judges first contact by the name and port that asyncssh passes to `_FirstContactClient`, from the snapshot of `known_hosts` that asyncssh verified against (ADR 0024). An entry under the name the relay dials counts while the verified name has none. An entry for the address counts only in `strict` mode, and only while neither name has one. The connection cache key includes the host, user, port (an unset port stays unset), verification mode, identity key, jump host and the `ssh_config` alias; a failed or cancelled connect always releases its single-flight slot. `L:`/`D:` forwards listen on loopback only. Forwards leak-free: a listener that opens after its caller has left is closed, and a closed `L:`/`D:` forward releases its connection when nothing runs through it any more, an `R:` one when the server has answered, also if the call that closes it is cancelled. The same holds for a cancel between opening an `ssh_spawn` channel and its transport owning it. Never wait for a listener to close while holding the lock of the pool, because a login needs that lock to finish. Every way out of a call or session closes its channel, and a channel confirmed after its caller left is closed before the command is requested. Only a refused channel, never a refused or lost request, is tried once more on a new connection. The old connection stays in the cache until the new one is there, and open until its last user is gone (ADR 0012). A caller-supplied host, user and jump hop must be a plain token (`_check_ssh_tokens`): they are substituted into the operator's `ProxyCommand`, so whitespace or a leading `-` would add local argv. In `run`, only `ChannelOpenError` is a definite failure: any other connection error once the exec request could have been sent raises `OutcomeUnknownError`, and output is captured through `util.CaptureBudget` (shared head within the cap, bounded tail per stream) with a timeout's `[TIMEOUT after Ns]` text first (ADR 0018). |
 | `auth/oauth.py`      | File modes (0o700 dir / 0o600 files), atomic save (unique temp, fsync, rename; ownership of the state dir kept when run as root), approval written before the client, lazy expiry, single-client lockdown intact, refusals raised as `RegistrationError`/`TokenError` (never a bare exception), every grant bound to the configured resource. |
 | `auth/admin.py` | Check the named client's registration and approval. Rejection also removes its codes and tokens. Client and approval reads are strict. Code and token cleanup uses tolerant reads. Verify removal separately. |
 | `shelltools.py`      | `start_new_session=True` preserved (so `killpg` works). Env overlay does not propagate JSON errors. Output is captured through `util.CaptureBudget`; a successful command returns its head only, and a timeout keeps the `[TIMEOUT after Ns]` prefix first (ADR 0018). |
-| `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. |
+| `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. The `HostKeyAlias` of an alias comes from asyncssh's own reader (`_HostKeyAliasReader`), limited to the keywords that decide it. Do not replace it with a reader of our own: its value overrides the one asyncssh finds, so any difference can accept a changed key (ADR 0024). |
 | `metrics.py`         | Counter / gauge label cardinality stays bounded. The `tool` label on resource reads is the STABLE name, never a user-controlled string. Hand-rolled exposition stays compliant (HELP + TYPE per metric, label escaping). The `syscall` label on the seccomp counters comes from the fixed `NOTIFIED_SYSCALLS` set. The duration histogram carries only `tool` and `outcome`, the wait histogram no labels, and both use fixed buckets (ADR 0021). |
 | `seccomp.py`         | Opt-in, default-off, `CAP_SYS_ADMIN`-gated; **never** latches `no_new_privs` (preserves set-uid/`sudo`). The supervisor only ever answers CONTINUE: it must never block/kill a child, and `stop()` must not close a listener that a surviving process still needs (it hands it to the detached server, ADR 0006 correction). `SECCOMP_FILTER_VERSION` bumps on any filter / notified-set change. `syscall_notify` events carry raw scalar register args only (no buffer dereference). Paired tests in `tests/test_seccomp.py`; the privileged paths are `seccomp`-marked. |
 | `verifier.py`        | Template lookup tries packaged `_deploy` first, then source-tree `deploy/`. Each pair in `DEFAULT_PAIRS` has a stable `name`; new pairs must be reflected in `docs/deployment.md` §10. |
@@ -340,6 +341,7 @@ Trigger an extra review pass if the diff touches:
 - `seccomp.py` (the BPF filter, the notified-syscall set, the `CAP_SYS_ADMIN` gate, or the never-`no_new_privs` / always-CONTINUE invariants - a change here can alter the audit shape or the no-sandbox posture)
 - `broker.py` (ADR 0009 Tier-3 confirmation broker: the plan->execute token identity/binding, its TTL, and the always-*after*-the-deny/mode-check layering - a change here can weaken the friction on irreversible operations or, if it ran before the deny/mode check, turn a safeguard into a bypass)
 - `binding.py` (ADR 0020 confirmation content binding: which references are found, how they are resolved and hashed, and the re-check before execution - a change here can let a file change between approval and execution unnoticed, or hide an unbound reference from the approver)
+- `shellsyntax.py` (the shell reader under `binding.py` and the classifier: where words, quotes, comments, here-documents and substitutions begin and end - if it loses its place, the plan silently misses a file or binds another one than the shell runs)
 - `approval.py` (ADR 0015 signed operator approval: the namespace check, the exact-challenge comparison, the strict allowed-signers loading and the challenge content - a change here can let the client approve its own irreversible operations, or show the operator something other than what runs)
 - `deploy/evidence/*` (the audit-evidence verifier and sync: a change that relaxes what counts as a valid anchor stops the anti-tail-truncation control working) and `.github/workflows/release.yml` / `sbom.yml` / `requirements-build.txt` / `requirements-sbom.txt` (the jobs that build, sign and publish: privileges must stay separate from package installs)
 - `sshpool.py` (host-key verification, the connection-cache key, forwards)
@@ -636,10 +638,10 @@ Before tagging a release:
 - [ ] `pyproject.toml` `version` bumped and matches `__init__.__version__`.
 - [ ] Update the README version and website overview release version/link/date
       in the same PR. `tests/test_release_documentation.py` checks version alignment.
-- [ ] Remove the "Not in vX.Y.Z" labels for everything the release contains, in the guides
-      and in `SECURITY.md` (`grep -rn "ot in v" docs/ SECURITY.md`). The same test fails while
-      a label, Get started, the overview or the dependency note in deployment §2 names another
-      version. Remove a note on the old dependency locks that no longer holds.
+- [ ] Remove the "Not in vX.Y.Z" labels for everything the release contains, in the guides,
+      `README.md` and `SECURITY.md` (`grep -rn "ot in v" docs/ README.md SECURITY.md`). The same
+      test fails while a label, Get started, the overview or the dependency note in deployment §2
+      names another version. Remove a note on the old dependency locks that no longer holds.
 - [ ] Read the projects' security advisories for every package version in
       `requirements/runtime-py3.*.txt`, transitive packages included. `pip-audit` reads
       PyPI's feed, which can lag behind the projects (`A24-D16` in `BACKLOG.md`).
@@ -795,9 +797,11 @@ Anything you add to `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN`:
    over overlapping classes. Add a time-ceiling test with a 20-100 KB adversarial payload
    (whitespace runs, repeated `dd `/`rm `) next to the positive/near-miss pair, and run
    `pytest -m fuzz -v` (the fuzz inputs are short, so they do not replace that test).
-6. `policy.classify` removes shell line continuations before matching and ignores a
-   privilege wrapper that only appears in a read-only segment (`grep sudo ...`,
-   `PRIV_ESC_READER_SEGMENT`). A new command-name rule belongs in command position (`_CMD`)
+6. `policy.classify` matches the logical lines of `shellsyntax.logical_text`: a continued line is
+   joined where the shell joins it, in the command and in every script that is read (patterns
+   version 22, ADR 0022). It also ignores a privilege wrapper that only appears in a read-only
+   segment (`grep sudo ...`, `PRIV_ESC_READER_SEGMENT`). A new command-name rule belongs in
+   command position (`_CMD`)
    so that `man <command>` does not trigger it; add the near-miss to
    `tests/test_classifier_v16.py`.
 
@@ -1019,8 +1023,8 @@ Per-release procedure:
 #    and start a fresh empty `[Unreleased]` block above it. Update the
 #    README.md version line and the docs/index.md release version, link and
 #    date (the same date as in CHANGELOG.md), and remove the "Not in vX.Y.Z"
-#    labels in docs/ and SECURITY.md for what the release contains. Then update
-#    the other statements that name the last release:
+#    labels in docs/, README.md and SECURITY.md for what the release contains.
+#    Then update the other statements that name the last release:
 #    - docs/getting-started.md: change the tag in the `git checkout` sentence.
 #      Update or remove the note on the dependency lock.
 #    - docs/deployment.md section 2: update or remove the same note.
@@ -1310,10 +1314,11 @@ the 2026-12-24 pass in `BACKLOG.md` and `audit/2026-12-24-engagement.md`.
 | L4 | Seccomp launch, syscall coverage and async cleanup | **Closed in current source**: fresh-process launcher, filter v3 creat/openat2 coverage and off-loop cleanup; ADR 0014 records tests and residual listener availability limits |
 | L8 | Missing transitive locks and external Renovate preset | Release and SBOM tooling were locked in 0.4.0 (A14-D7/D8). Both qualified runtime/development profiles, bootstrap and audit tools have separate locks. Renovate policy lives in this repository. SC-4 (2026-12-15) is addressed in source by the Python 3.12 docs lock, binary-only install and strict audit (§6.6). Historical signed tags retain their documented recovery path. |
 
-**Re-examined on 2026-12-24.** Three fixes hold only in part, and `BACKLOG.md` tracks the rest:
-H1 (over HTTP a client cannot cancel a call, `A24-R1`), H2 (some ways of naming a host and some
-`known_hosts` entries, `A24-S2` and `A24-S8`) and H5 (input typed at an interactive `bash` is
-withheld as well, `A24-S1`).
+**Re-examined on 2026-12-24.** Three fixes held only in part in v0.6.0 and were completed in the
+same pass: H1 (`A24-R1`: over HTTP no client could cancel a call), H2 (`A24-S2`, `A24-S8`: some ways
+of naming a host and some `known_hosts` entries) and H5 (`A24-S1`: input typed at an interactive
+`bash` was withheld as well). HTTP clients of a protocol revision before 2026-07-28 still cannot
+cancel a call. `BACKLOG.md` tracks that as `A24-R9`.
 
 Classification and redaction remain heuristic (ADR 0003). An unrecognised
 prompt can leave sensitive input in the log unless `hash` mode is on.
@@ -1458,8 +1463,8 @@ cite them.
 - **`SECURITY.md`.** Check the supported-versions statement each release.
 - **Unreleased features.** The site is built from `main`. Where a guide describes something no
   release contains yet, add `<span class="rs-unreleased">Not in vX.Y.Z</span>` with the version
-  in `pyproject.toml`. In `SECURITY.md` write "not in vX.Y.Z". Remove the label in the release
-  that ships it (§4.7).
+  in `pyproject.toml`. In `SECURITY.md` and `README.md` write "not in vX.Y.Z". Remove the label
+  in the release that ships it (§4.7).
 - **`CHANGELOG.md`.** Keep-a-Changelog; one block per category per release; cut
   `[Unreleased]` at release time.
 - **8.9 ADR 0001 pin movement.** When `mcp` or `asyncssh` is bumped, add a one-line

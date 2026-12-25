@@ -59,7 +59,10 @@ A command whose effect its text does not show (a script or local program the rel
 not read, inline code, `eval`, a command name built from a variable, a program piped into a
 shell) counts as at least `RELAY_SHELL_POLICY_OPAQUE_TIER`, Tier 2 by default; its basis
 starts `runs code the classifier cannot see` and names the reason
-([ADR 0022](adr/0022-classifier-modern-surface.md)). For the local shell tools the relay
+([ADR 0022](adr/0022-classifier-modern-surface.md)). Text that the relay leaves out, because it
+is nested too deeply or stands in a `${ command; }` of `bash` 5.3, has the reason
+`shell syntax not read in full` (<span class="rs-unreleased">Not in v0.6.0</span>). For the local
+shell tools the relay
 reads the shell scripts a command runs and classifies what they hold; a script for
 another interpreter is not read.
 
@@ -67,6 +70,7 @@ Most command-name rules (power commands, account and firewall changes, cloud and
 CLIs) count only where a command runs:
 
 - at the start of a line or after `;`, `&`, `|`, `(`, `$(` or a backtick;
+- after the `${ ` that starts a command in `bash` 5.3 (<span class="rs-unreleased">Not in v0.6.0</span>);
 - after `then`/`do`/`else`/`!`/`{` and after `VAR=value` words;
 - after a wrapper (`sudo`, `doas`, `pkexec`, `run0`, `runuser`, `env`, `xargs`, `nice`,
   `timeout`, `watch`, `nsenter`, `systemd-run`, `chroot DIR`, `flock FILE`, ...);
@@ -112,7 +116,7 @@ text differs per tool and often carries lines after the command:
 | `ssh_check` / `ssh_keyscan` | the host list, canonical IP spellings |
 | `ssh_upload` / `ssh_download` | `upload <local> <host>:<remote>` / `download <host>:<remote> <local>`, jump chain, canonical IPs |
 | `ssh_forward` | `forward <spec>`, jump chain, host, canonical IPs |
-| `session_send` | each line the input submits and the line left pending, as the line editor sees them: Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. A pending line cut at 4096 characters keeps a NUL marker in front |
+| `session_send` | each line the input submits and the line left pending, as the relay models them (a program can act differently on a key): Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. With default settings only the last 4096 characters of a pending line are kept, behind a NUL marker. With a policy or the confirmation the line is whole (<span class="rs-unreleased">Not in v0.6.0</span>, which always cuts it) |
 
 Anchor the start only (`(?s)^shell_exec systemctl restart nginx\b`) and never end-anchor an
 SSH or transfer pattern with `$`: the host, jump and IP lines follow the command, so the
@@ -129,14 +133,25 @@ Conventions:
   before any connection with `[ERROR: RelayError: invalid ssh host|user|jump ...]`, because
   asyncssh substitutes these values into the operator's `ProxyCommand` and the `known_hosts`
   file.
+- When the `Host` block of an `ssh_config` alias sets `HostName`, the relay uses only its
+  `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump` and `HostKeyAlias`
+  (`HostKeyAlias`: <span class="rs-unreleased">Not in v0.6.0</span>). To apply the other options
+  that asyncssh supports, for example `ProxyCommand` or `Ciphers`, name the address on the `Host`
+  line as well: `Host web1 192.0.2.10`
+  ([`A24-S4`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)).
+- In such a block, separate an option from its value with a space and do not quote the value.
+  The relay skips `Port "2222"`, or a `Port` followed by a tab, and connects to port 22. In
+  v0.6.0, also keep comments on lines of their own. That release reads a comment behind a value
+  as part of it and can connect to another host or port.
 - `known_hosts` is `strict` | `accept-new` | `ignore` (default: the inventory entry's mode,
-  else `RELAY_SHELL_SSH_KNOWN_HOSTS`; the audit records the effective mode). `accept-new` is
-  trust-on-first-use: a host without an entry is accepted and recorded. A host whose entry the
-  relay finds is verified, and a changed key is refused. The relay looks for the name and port
-  that it resolved itself. An entry that only revokes a key does not count, and a new host is
-  not recorded when its key is already in the file
-  ([`A24-S8`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)). Use `strict`
-  where a changed or revoked key must never be accepted. `ignore` never verifies. With
+  else `RELAY_SHELL_SSH_KNOWN_HOSTS`; the audit records the effective mode). `strict` accepts
+  only keys that are already in `known_hosts`. `accept-new` is trust-on-first-use: a host without
+  an entry is accepted and recorded, and a changed or revoked key is refused. The entry
+  under the name and port that asyncssh resolves from `ssh_config`, for example the
+  `HostKeyAlias`, decides, not one for the address
+  (<span class="rs-unreleased">Not in v0.6.0</span>, where `accept-new`
+  [can accept a changed or revoked key](deployment.md#7-ssh-credential-scoping)).
+  `ignore` never verifies. With
   `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` a mode weaker than the server default is
   refused (`[ERROR: RelayError: known_hosts=... would weaken ...]`).
 - `jump` is an `ssh_config`-style `user@host[:port]` bastion (asyncssh
@@ -217,9 +232,8 @@ that returns `[REFUSED - not started: every execution slot is busy and N calls a
 audited as `queue_full`. The command's `timeout` starts when the call starts, not while it
 waits. No setting limits the number of calls per minute.
 
-A call cancelled while waiting never runs and is audited as `cancelled_queued`. A client can
-cancel over stdio only. [Over HTTP](architecture.md#3-execute) a waiting call still runs after
-the client disconnects.
+A call cancelled while waiting never runs and is audited as `cancelled_queued`. Which clients
+can cancel depends on the [transport and the protocol revision](architecture.md#3-execute).
 
 A confirmed Tier-3 call (`operation_confirm`) that is refused or cancelled this way has used
 its token: the refusal ends `its Tier-3 confirmation was used; re-issue it later and confirm
@@ -277,6 +291,11 @@ Start a persistent local PTY (default `/bin/bash`); returns a session id.
 Params: `command`, `cols=120`, `rows=40`, `cwd`, `env_json`. Drive it with the `session_*`
 tools. Tier: heuristic from the command (Tier 1 when nothing matches, as for the default shell).
 
+Start `bash` first and type the command there when a program asks for a password on the
+terminal, as `sudo` and `ssh` do, or when you want to stop it with Ctrl-C. A program started
+directly has a PTY, but not as its controlling terminal
+([`A24-S9`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)).
+
 Tests: `tests/test_sessions.py`, `tests/test_tool_wrappers.py`.
 
 ## SSH
@@ -307,6 +326,8 @@ recursive=false, timeout=0, ...)`. `timeout` caps the transfer in seconds
 (clamped to the server max); `0` (default) means no per-call cap, leaving only
 the connection keepalive. A transfer that exceeds the cap returns a
 `[TIMEOUT after Ns] ...` string whose text says the outcome is unknown (see Errors).
+If the server no longer answers, this can take up to 10 seconds longer
+(<span class="rs-unreleased">Not in v0.6.0</span>, where such a call never returned).
 Tier 2 (mutating).
 
 A recursive transfer copies at most 128 directory levels, counting the top directory
@@ -334,7 +355,12 @@ Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 
 ### `ssh_forward_list` / `ssh_forward_close`
 List active forwards (`ssh_forward_list`, Tier 0) / close one by id
-(`ssh_forward_close`, Tier 1).
+(`ssh_forward_close`, Tier 1). A closed forward accepts no new connections. Those that already run
+through a local or SOCKS forward go on, and they keep the SSH connection open until the last of them
+ends (<span class="rs-unreleased">Not in v0.6.0</span>, where the call waits until then). A client
+that is connected to a closed SOCKS forward can still name its destination. Connections through a
+remote forward do not keep the SSH connection open. They end when the relay closes it, which can
+happen as soon as no session, call or other forward uses it.
 
 Tests: `tests/test_ssh_integration.py`, `tests/test_tool_wrappers.py`.
 
@@ -407,7 +433,7 @@ A session id from `shell_spawn` or `ssh_spawn` works with all of these.
 
 | tool | params | notes |
 |------|--------|-------|
-| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter` (<span class="rs-unreleased">Not in v0.6.0</span>, which counts characters). At a recognized secret prompt, and whenever a local terminal has echo off (as at the prompt of an interactive `bash` or `python3`), the audit record replaces the input with a fixed marker and withholds its digest. See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
+| `session_send` | `session_id`, `data`, `enter=true` | Returns the UTF-8 byte count, including the newline added by `enter` (<span class="rs-unreleased">Not in v0.6.0</span>, which counts characters). At a recognized secret prompt the audit record replaces the input with a fixed marker and withholds its digest. In v0.6.0 this also hides commands typed at the prompt of an interactive `bash` or `python3`. If earlier calls typed the beginning of the line, a plan to be signed also shows what they sent (<span class="rs-unreleased">Not in v0.6.0</span>). See [session input](deployment.md#6a-ii-input-typed-into-sessions). |
 | `session_recv` | `session_id`, `timeout=2.0`, `max_bytes=65536` | returns buffered/new output; waits up to `timeout` (clamped to `[0, 60]` s); `max_bytes` is clamped to `[256, RELAY_SHELL_MAX_OUTPUT_HARD]` and bounds the returned text in UTF-8 bytes (an undecodable byte becomes a three-byte U+FFFD); only the bytes returned leave the buffer, the rest wait for the next call; returns `""` if nothing yet; reports `[session ... ended, exit=N]` when closed |
 | `session_resize` | `session_id`, `cols`, `rows` | resize the PTY; each dimension is clamped to `[1, 65535]` |
 | `session_kill` | `session_id`, `signal_name="TERM"`, `close=true` | signal and (default) reap; see below |
@@ -419,10 +445,14 @@ What closing does depends on the session:
 
 - **Local PTY.** SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of
   its process group ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)).
-- **SSH PTY.** The relay asks the server to send the signal and drops the session. Only `HUP`,
-  `INT`, `QUIT`, `KILL` and `TERM` are passed on; any other name is sent as `TERM`. A remote
-  program that ignores the signal, such as an interactive shell, can keep running although the
-  reply says `killed and closed`. End the remote program first, for example with `exit`.
+- **SSH PTY.** The relay asks the server to send the signal, waits up to 5 s for the program to
+  end and closes the SSH channel. Only `HUP`, `INT`, `QUIT`, `KILL` and `TERM` are passed on; any
+  other name is sent as `TERM`. OpenSSH 9.6, the version of Ubuntu 24.04, sends no signal to a
+  program in a root login. A program can also ignore the signal and the loss of its terminal. It then
+  keeps running although the reply says `killed and closed`, so check the remote host when it
+  matters. v0.6.0 does not close the channel, so even an interactive shell keeps running there.
+  After ten such sessions, the default limit of OpenSSH for one connection, every later call to that
+  host fails.
 
 `session_recv` and `session_list` are Tier 0; `session_resize` and `session_kill` are Tier 1;
 `session_send` is classified from its policy text (Tier 1 when nothing matches), so typing
@@ -431,6 +461,27 @@ What closing does depends on the session:
 as Tab completion or the arrow keys, or a history expansion such as `!!`, `!-2` or
 `^old^new`) puts the call at the opaque floor (ADR 0022). Under the Tier-3 broker the plan
 lists the files the input names as not bound (`session: cwd unknown`).
+
+If the policy mode is not `open`, or if a deny pattern or the confirmation is set, the whole line is
+checked, also when several calls type it. A line over `RELAY_SHELL_MAX_INPUT` is refused, and closing
+the session is the way out. If the unfinished line of the session is no longer the one that a call was
+checked behind, `session_send` returns an error that says `nothing was sent`. Issue the call again
+(<span class="rs-unreleased">Not in v0.6.0</span>, which checks only the last 4,096 characters and
+can mix two texts that are sent at the same time).
+
+`session_send` to a local program waits until the terminal has taken the whole text. If the program
+does not read, the call waits until the session is closed or no process has the terminal open any
+more, and then returns an error. A background job can keep the terminal open after its program has
+ended. A text for a session that has ended is an error too
+(<span class="rs-unreleased">Not in v0.6.0</span>, which can wait for ever or report such a text as
+sent).
+
+Over SSH the relay queues the text and sends it as fast as the remote program reads. If more than
+64 KiB are waiting, the call gives the program up to 5 s to read. It returns an error if the session
+ends in that time, because a part of the text may be lost. What is still waiting when the call
+returns is lost without an error if the session ends later. While more than 1 MiB is waiting, a further call is
+refused and says that `nothing was sent` (<span class="rs-unreleased">Not in v0.6.0</span>, where
+this limit has no effect and a lost text counts as sent).
 
 Sessions are not owned by the client that opened them: under multi-client OAuth every
 approved client sees every session in `session_list` and can drive or close it by id. All
@@ -517,16 +568,68 @@ leaves the shell where it was; after any other directory change it is not bound.
 an interpreter loads before its code (`bash --rcfile`, `node --require ./x.js -e ...`) is
 bound too. `~` uses the `HOME` of `env_json` when
 it sets one; the slash-less file of `source`/`.` is searched on the effective `PATH` and
-then in the working directory. A command past the 256 KiB parse limit, or one where the
-script an interpreter runs is uncertain, is planned with a note that part of it could not be
-parsed (`parsed: false` in `content`).
+then in the working directory.
+
+The scan reads the command as the shell does: quotes, continued lines, comments, here-documents
+and command substitutions (<span class="rs-unreleased">Not in v0.6.0</span>, which can miss a file
+without a note). The plan says that part of the command could not be parsed (`parsed: false` in
+`content`) when:
+
+- the command is longer than 256 KiB or nested too deeply, or a quote, a bracket or a `case` is not
+  closed;
+- a shell or another interpreter, such as `python3`, takes its program from outside the text, for
+  example from a pipe or from a process substitution, as in `python3 <(./gen)`, or looks for its
+  files itself, as with `node --test`;
+- a shell that takes its program from `stdin` may not get all of it, as in `read x; bash`, in a
+  loop, or when `sudo -S`, `su`, `xargs`, `watch` or `find -exec` starts it;
+- `read`, `mapfile` or `select` takes the next lines of a script;
+- the command holds `${ command; }` or `source -p`, which are new in `bash` 5.3. The plan lists the
+  files that `source -p` can name. It does not list a file that runs inside `${ command; }`;
+- a variable or a command substitution decides which program runs, as in `$RUNNER x.sh`;
+- `exec`, `hash -p`, an `alias` or a function in the environment changes what a later name or input
+  means;
+- the command sets `BASH_ENV`, whose file a non-interactive `bash` runs first, or names it where
+  `bash` can set it;
+- it sets a variable with a computed name that can turn out to be `BASH_ENV`, as in `export "$x"`;
+- `bash` runs a command that stands in quotes, as in `read 'a[$(./x.sh)]'` or `a['$(./x.sh)']=1`;
+- `env_json` gives `BASH_ENV` a path that is not absolute;
+- `env -S` gets a text with `$`, a backslash, a word that begins with `~`, or an operator such as
+  `;`;
+- the name of a script leads to an open file of the command, such as `/dev/fd/3`;
+- it is uncertain which file an interpreter runs;
+- `bash` and a plain `sh` would read the command differently.
+
+No shell reads the command of `shell_spawn`, or of `shell_exec` with `use_shell=false`. The scan
+then reads its words as one command, so `;`, `$` and `#` have no special meaning.
 
 Check that the plan lists every local file you rely on. A file that is not listed is not bound,
-with or without such a note, and can change before the call runs. A command on one line that
-names its files directly is bound most reliably.
+with or without such a note, and can change before the call runs. The scan does not see:
 
-Names in the plan and the `content` field are capped
-at 512 characters with a `(+N)` count of what was cut; the token key keeps the full name.
+- what a listed script runs or a listed configuration loads, or what is found by its name alone: a
+  program through `PATH`, a module (`python3 -m build`) or a script of a package manager
+  (`npm run build`);
+- a library that `enable -f` finds through `BASH_LOADABLES_PATH`, or a program that `gawk -f` finds
+  through `AWKPATH`. The plan can then list a file of that name in the current directory that is not
+  the one used;
+- the file of `node --env-file`, which can load code by setting `NODE_OPTIONS`;
+- what the value of a variable adds to a command. It can hold a command that a second shell runs, as
+  in `bash -c "ls $x"`, or several words, so that another program than the listed one runs, as in
+  `timeout $T ./x.sh`. Write such a value out in the command;
+- a command in a value that the shell expands once more, as in `${x@P}`;
+- what `find -exec` or `xargs` inserts into a command, be it the name of a program or code for a
+  shell, and what a program starts that the relay does not know as a runner (`unshare`, `parallel`,
+  `tmux`);
+- a script that a remote shell or a container gets as input (`ssh host bash < x.sh`);
+- syntax that only another shell has (`zsh`, `fish`);
+- what a program loads because of a variable such as `LD_PRELOAD`.
+
+In a script, a program that reads standard input, such as `head` or `ssh` without `-n`, takes the
+next lines. The scan reads them as commands and does not say so. Give such a program `</dev/null`.
+A command that names its files directly is bound most reliably.
+
+Names in the plan and the `content` field are capped at 512 characters with a `(+N)` count of what
+was cut; the token key keeps the full name. The plan quotes a name that holds a line break or
+another character that does not print (<span class="rs-unreleased">Not in v0.6.0</span>).
 Binding never fails a call: an unexpected error is planned as `parsed: false`. A bound file
 that changes before the re-issue needs a new confirmation; one that changes while the confirmed call waits for an execution slot refuses
 it with `[DENIED tier 3 (IRREVERSIBLE): <path> changed after the confirmation; ...]`
@@ -538,16 +641,20 @@ the operator signs the `relay-shell-confirm v1` line returned with the plan.
 It names the tool, redacted arguments, operation hash, expiry and any file
 bindings. The operation hash covers the original values even if two different
 plans display the same masked text. Treat that line as sensitive. If a hidden
-value affects the decision, withhold approval and re-plan.
+value affects the decision, withhold approval and re-plan. Do the same if the
+text also holds an editing key such as `\u0017`: the relay does not work out
+what the key does to the text before it.
 
 The arguments that say what runs and where (`host`, `hosts`, `command`,
-`script`, `interpreter`, `stdin`, session `data`, `cwd`, `local`, `remote`,
-`spec`) take priority. Each must fit the 20,480-character input scan
+`script`, `interpreter`, `stdin`, session `data` and `line`, `cwd`, `local`,
+`remote`, `spec`) take priority. Each must fit the 20,480-character input scan
 (<span class="rs-unreleased">Not in v0.6.0</span>), and the redacted group must fit 4,096
 characters when rendered as JSON. Otherwise
 the response carries `isError`, the audit action is `confirm_too_large` and
 nothing runs. No token is issued. Split the work or use a reviewed local
 script whose content is bound by hash ([ADR 0020](adr/0020-confirmation-content-binding.md)).
+For a line typed into a session, shorter calls add to the same line: close the session with
+`session_kill` ([session input](deployment.md#6a-ii-input-typed-into-sessions)).
 
 Other arguments follow in key order. They can be shortened at 500 characters
 per value (`...(+N)`) and at the overall rendering limit
@@ -693,6 +800,9 @@ returned.
 - **Lost connection.** After `OutcomeUnknownError` the command may not have started, may still
   be running, or may have finished. A refused channel (the server declined the session or the
   exec request) is an ordinary `[ERROR: ChannelOpenError: ...]`: that command did not start.
+  If the server refuses a channel on a connection that has worked before, the relay first tries the
+  call once more on a new connection (<span class="rs-unreleased">Not in v0.6.0</span>). The login
+  for it can take up to `RELAY_SHELL_SSH_CONNECT_TIMEOUT` on top of the `timeout`.
 - **Missing hosts.** `ssh_check` and `ssh_fanout` with no hosts (none passed and no inventory)
   and `ssh_keyscan` with an empty `hosts` return `[ERROR: no hosts ...]`.
 - **Truncation.** `[TRUNCATED - N bytes total, M shown]` means that the output exceeded the

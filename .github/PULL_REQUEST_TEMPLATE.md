@@ -13,7 +13,7 @@ Reference: docs/runbook.md
 ## Summary
 
 <!-- What changes and why, in one or two sentences. Name the backlog item
-if applicable: "Closes A24-S3 (BACKLOG.md)". Move its row to the table of its
+if applicable: "Closes A24-S4 (BACKLOG.md)". Move its row to the table of its
 audit pass and name this pull request there. -->
 
 ## Type of change
@@ -51,7 +51,7 @@ audit pass and name this pull request there. -->
 Tick if this PR touches any of: `patterns.py`, `audit.py`, `redaction.py`,
 `policy.py`, the `Relay.run()` body or a resource handler in `server.py`,
 `auth/oauth.py`, `auth/admin.py`, `auth/resource.py`, `metrics.py`, `seccomp.py`,
-`broker.py`, `binding.py`, `approval.py`, `sshpool.py`, `verifier.py`,
+`broker.py`, `binding.py`, `shellsyntax.py`, `approval.py`, `sshpool.py`, `verifier.py`,
 `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`,
 or the release/SBOM workflows and their tooling locks. (Full list with rationale:
 runbook §3.3.)

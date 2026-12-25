@@ -3,8 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-14
 - Note (2026-12-24): Recheck after write-ahead logging as well as the execution queue.
-- Note (2026-12-24): the scan can also miss a file because of how the command is written.
-  Tracked as A24-C1 in `BACKLOG.md`. Check that the plan lists every file you expect.
+- Amended 2026-12-24: the scan follows the lexical rules of the shell and says what it did not
+  read, see the last section.
 
 ## Context
 
@@ -244,3 +244,140 @@ applies to both [writer modes](0019-shared-audit-chain.md). A stale result
 leaves the token spent. The final check still cannot make reading and
 executing a file atomic. See
 `tests/test_confirm_content_binding.py::test_confirmed_file_is_rechecked_after_intent`.
+
+## Reading the command as the shell does (2026-12-24)
+
+Up to v0.6.0 the scan had a tokenizer of its own that did not follow all rules of the shell. How a
+command was written, for example over two lines or with a here-document, could then hide a file
+from the scan or resolve it in the wrong directory. The plan did not say so, and the file could
+change after the approval (A24-C1).
+
+`src/relay_shell/shellsyntax.py` now reads the text with the lexical rules of the shell. The
+binding, the reading of scripts and the tier patterns
+([ADR 0022](0022-classifier-modern-surface.md#2026-12-24-patterns-version-22)) share it.
+
+1. **Every program that the text holds is scanned.** This includes a command substitution
+   wherever the shell runs it, the text of `eval`, `trap` and `alias`, and the here-document,
+   here-string or `stdin` argument that a shell reads as its program. A file that a shell or
+   another interpreter gets as its program is bound, also when it is the input of a group around
+   it, as in `{ python3; } < x.py`. So is the file that `BASH_ENV` in `env_json` names, because a
+   non-interactive `bash` runs it first.
+2. **A command that no shell reads is split into words.** `shell_spawn` and `shell_exec` with
+   `use_shell=false` start the first word with the others as its arguments. The scan splits the text
+   as they do, so `;`, `$` or `#` has no meaning of its own there.
+3. **Data does not steer the scan.** A here-document that no shell reads is still searched for
+   files, because it may be written to a script. A `cd` or an assignment in it no longer changes
+   how a later command resolves.
+4. **What the scan cannot read is said.** The plan, the challenge and the record then say that the
+   command was not read in full (`parsed: false` in `content`). That happens when:
+    - a quote, a bracket or a compound command such as `case` is not closed or closes twice, or
+      nesting or length passes a bound;
+    - a shell or another interpreter, such as `python3`, reads a program that the text does not
+      hold, for example from a pipe;
+    - a shell or an interpreter gets its program from a process substitution, as in
+      `python3 <(./gen)`. The commands inside it are scanned like any others;
+    - an interpreter looks for its files itself, as with `node --test`, `bun test` and `deno test`,
+      runs several, as with `bun --parallel`, or goes on with a program from standard input after the
+      code in the text, as `python3 -i` and `node -i` do;
+    - it holds `${ command; }` or `source -p`, which are new in `bash` 5.3. Older versions and a plain
+      `sh` report an error there. The files that `source -p` can name are listed. A file that runs
+      inside `${ command; }` is not;
+    - a shell may not get its program from the start, because another command may have read the
+      same input before it (`read x; bash`), because it runs in a loop, or because `sudo -S`, `su`,
+      `xargs`, `watch` or `find -exec` starts it. `</dev/stdin` and `<&0` name that same input and
+      do not give the command one of its own;
+    - `read`, `mapfile` or `select` takes the next lines of a program that a shell reads from
+      standard input. `bash` reads the text of `shell_script` that way. A copy of that input on
+      another descriptor (`3<&0`) counts too;
+    - an expansion decides which program runs (`$RUNNER x.sh`). In that case the plan can lack the
+      file that this command names. A quoted argument that could be other text, such as a `sed`
+      program, counts only if there is such a file;
+    - `exec`, `hash -p`, an `alias` or a function in the environment (`BASH_FUNC_x%%`) changes what
+      a later name or input means;
+    - the command sets `BASH_ENV`, or names it where `bash` can set it: in `read` or `let`, in an
+      array, or as an argument of a function;
+    - it sets a variable whose name only the running shell knows and that can turn out to be
+      `BASH_ENV`. `export "$x"` counts, `export "MY_$x"` does not. Without the quotes it does count,
+      because `$x` can then add a second name;
+    - `env_json` gives `BASH_ENV` a path that is not absolute, which names another file after a
+      `cd`;
+    - `bash` expands an argument once more and a command in it runs, as in `read 'a[$(./x.sh)]'` or
+      `compgen -W "$(./list)"`. This includes every part of a condition in `[[ ]]`. In a subscript
+      and in arithmetic a single quote does not stop a command either, as in `a['$(./x.sh)']=1`;
+    - `env -S` gets a text that it splits in another way than a shell;
+    - the name of a script leads to an open file of the command, such as `/dev/fd/3` or a link to
+      `/dev/stdin`. The relay does not look it up, because it would find a file of its own process.
+      A name whose links lead through more than 4,096 others, or to a path of more than 4,096
+      characters, is not looked up either;
+    - `bash` and a plain `sh` read the text differently. `shell_exec` runs `/bin/sh` and
+      `shell_script` runs `bash`, and on Debian and Ubuntu those are two shells. An option of `bash`
+      can do the same: `!(…)` is a subshell or, with `extglob`, a pattern.
+5. **A name stays on its line.** A file name with a line break or another character that does not
+   print is shown quoted, so it cannot add a line to the plan or hide one.
+
+A binding with `parsed: false` is information for the approver. It refuses nothing, as before.
+
+| Unsafe control action | Constraint | Scenario and test |
+|---|---|---|
+| UCA-7, not provided: a file that the call runs is neither bound nor listed, because of how the command is written (H-1, H-2) | SC-10: the scan lists the file, or the plan says that part of the command was not read | CS-3, a command over two lines or in a substitution: `test_a_file_run_through_shell_syntax_is_listed`, `test_the_file_of_the_call_directory_is_the_one_listed`, `test_a_quoted_word_that_may_be_text_counts_if_there_is_such_a_file`, `test_a_case_is_followed_wherever_it_starts`, `test_a_callback_is_a_command`, `test_a_callback_gets_an_argument`, `test_the_startup_file_of_the_overlay_is_bound`, `test_a_function_in_the_overlay_is_not_fully_parsed`. CS-4, a program that a shell reads as input: `test_the_program_on_standard_input_is_bound_and_read`, `test_a_program_the_text_does_not_hold_is_not_fully_parsed`, `test_the_input_around_an_interpreter_is_its_program`, `test_what_the_text_does_not_settle_is_not_fully_parsed`. CS-7, a command takes a part of that input first: `test_a_shell_may_not_get_its_input_from_the_start`, `test_a_builtin_takes_the_next_line_of_a_program_on_standard_input`, `test_standard_input_under_another_name_is_the_same_input`. CS-8, no shell reads the command: `test_the_words_of_a_command_without_a_shell_are_read`, `test_no_shell_expands_or_splits_these_words`. CS-10, an option decides which word is the program, or loads one more: `test_options_of_other_interpreters`, `test_a_program_that_is_not_in_the_text_is_not_parsed`, `test_a_program_that_goes_on_with_standard_input`, `test_the_directories_of_source_are_searched`, `test_a_library_that_enable_loads_is_listed`, `test_gawk_adds_awk_to_the_name_of_a_program`, `test_a_script_behind_the_directory_of_an_interpreter` |
+| UCA-8, provided unsafely: another file is bound than the one that runs (H-1) | SC-11: text that the shell does not execute changes no directory, `HOME` or `PATH`. A name that means another file in each process is not bound | CS-5, a here-document with a `cd` line: `test_data_never_changes_the_directory`, `test_a_directory_the_shell_may_not_be_in_is_unknown`. CS-9, a script name below `/proc/self`: `test_a_name_of_an_open_file_is_not_looked_up_here`, `test_a_place_too_deep_to_look_up_is_not_known` |
+| UCA-9, provided unsafely: a file name adds a line to the plan or hides one (H-2) | SC-12: every name is shown on one line | CS-6, a file name with a line break: `test_a_name_stays_on_its_line_of_a_reply`, `test_a_name_stays_on_its_line_of_a_notice` |
+
+The options of `python3`, `node`, `deno`, `bun`, `perl`, `ruby`, `php`, `lua`, `tclsh`, `awk` and
+`fish` were compared with the real programs, those of `node` in versions 18 to 26. Up to v0.6.0 the
+plan for `node --env-file .env server.js` named `.env` and not `server.js`. `node` also accepts `_`
+for `-` in the name of an option. For `gawk -f lib` and `gawk -f ./lib` the plan lists `lib.awk` as
+well if there is such a file, because `gawk` looks for both. In the same way it lists the
+`node.config.json` that `node` reads if it is given an option for a configuration file but no name.
+A `~` stands for the home directory only where the shell expands it: a quote up to the first slash
+or an option in front of it, as in `--file=~/x`, prevents that. Some programs then expand it
+themselves, so a file of that name in the home directory is listed as well
+(`test_a_quoted_tilde_is_a_file_name`, `test_a_program_can_expand_a_quoted_tilde_itself`).
+
+`test_a_changed_file_needs_a_new_confirmation` follows four of these forms from the plan to the
+refused re-issue. The time for the scan stays linear in the length of the command (UCA-4):
+`test_hostile_input_stays_quick`, `test_an_unclosed_quote_does_not_backtrack`,
+`test_a_nested_delimiter_stays_quick` and `test_a_long_name_or_option_is_read_in_linear_time`. The
+walk along a file name has a bound: `test_the_walk_along_a_name_is_bounded`. All of them are in
+`tests/test_binding_syntax.py`.
+
+**Residuals.** The scan reads the text. It does not run it.
+
+- Neither listed nor announced:
+    - what the value of a variable or the output of a substitution adds to a command whose program
+      is in the text. A second shell can read the value as code (`bash -c "ls $x"`, `eval`,
+      `watch`). Without quotes it can be several words, and another program than the listed one runs
+      (`timeout $T ./x.sh`). The shell can also expand it once more (`${x@P}`, `PS4`, a subscript
+      that a variable holds, the value of a variable that an earlier command declared as an integer
+      or as a reference);
+    - a variable name that arithmetic puts together;
+    - a file that a bound script runs, a program that the shell finds through `PATH`, a library that
+      `enable -f` finds through `BASH_LOADABLES_PATH`, and a program that `gawk -f` finds through
+      `AWKPATH`;
+    - what `find -exec` or `xargs` inserts into a command, be it the name of a program or code for a
+      shell;
+    - a module that an interpreter finds by its name (`python3 -m build`), a script that a package
+      manager starts by its name (`npm run build`), and the file behind an option that a later version
+      of an interpreter adds;
+    - code that a listed configuration names, as in `node --config-file=c.json`, and code that the file
+      of `node --env-file` loads by setting `NODE_OPTIONS`. That file itself is not listed: it holds
+      secrets, and with its hash in the audit record a reader could test guesses of a weak one;
+    - code in the text of another language (`python3 -c "os.system('./x')"`) or in syntax that only
+      another shell has (`zsh`, `fish`);
+    - a file that a variable other than `BASH_ENV` gives a program to load (`LD_PRELOAD`,
+      `PYTHONSTARTUP`);
+    - a script that a remote shell or a container gets as input (`ssh host bash < x.sh`), and what a
+      program starts that the relay does not know as a runner (`unshare`, `script -c`, `parallel`,
+      `tmux`).
+- In a script or a session, and in a program that the call gives to a shell as input, a program
+  that reads standard input takes the next lines. The scan announces only `read`, `mapfile` and
+  `select`. After another one, such as `head` or `ssh` without `-n`, it reads those lines as
+  commands and says nothing. Nearly every program could read them, so a note would stand in almost
+  every plan. Give such a program an input of its own (`</dev/null`). The scan also says nothing
+  if `read` gets this input by a file name that a variable, a wildcard or a link stands for.
+- `parsed: false` does not say which part was not read, and it can be too careful. A function that
+  reads lines gives the note also when each call of it has an input of its own. So does a program
+  that is given `BASH_ENV` as an argument, although only a function or a builtin could set it.
+
+Rollback: revert the change. No stored state changes, and pending tokens end with the process in any
+case.

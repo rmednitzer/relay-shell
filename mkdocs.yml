@@ -143,3 +143,4 @@ nav:
           - 0011 · Windows targets over OpenSSH + PowerShell 7: adr/0011-windows-openssh-powershell.md
           - 0021 · Readiness and call latency: adr/0021-readiness-and-call-latency.md
           - 0023 · OAuth request limits: adr/0023-oauth-request-limits.md
+          - 0024 · Host identity on first contact: adr/0024-first-contact-host-identity.md

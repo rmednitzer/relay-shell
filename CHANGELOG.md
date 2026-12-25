@@ -38,10 +38,14 @@ All notable changes to this project are documented here. The format follows
 - The guides, `README.md` and `SECURITY.md` were checked against the source, and the
   commands that a container allows were run (2026-12-24 audit pass,
   [`audit/2026-12-24-engagement.md`](audit/2026-12-24-engagement.md)). They now state limits
-  that were missing: cancelling a call over HTTP, SFTP transfers without a deadline,
-  processes that outlive their shell, input at an interactive `bash` prompt, `accept-new`
-  host keys, files that content binding can miss, and what the off-host evidence check
-  compares.
+  that were missing, for example SFTP transfers without a deadline, processes that outlive
+  their shell and what the off-host evidence check compares.
+- Over HTTP, closing the connection now cancels a running or queued call of a client that
+  uses protocol revision 2026-07-28 (A24-R1). Up to v0.6.0 the call ran to its end and held
+  its slot. A client or proxy timeout and a network failure now also stop a command that used
+  to finish. Set these timeouts above the `timeout` of the command, or run long work in a
+  session. Clients of earlier revisions keep the old behaviour. See
+  [cancelled calls](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
 - The website has a new overview, a page description for every guide and its own stylesheet.
   Existing page and section links keep working. Links to a single line of a code block
   (`#__codelineno-…`) do not, because each one was an empty stop for keyboard users. Nested lists
@@ -102,6 +106,41 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A `shell_exec` that is cancelled while its process starts now kills the whole process group.
+  Up to v0.6.0, what the shell had already started could run on.
+- Closing an SSH session and cancelling an `ssh_exec` now close the SSH channel, as a timeout
+  already did (A24-S3). Before, a remote program that ignored SIGTERM kept the channel open, and
+  ten of them blocked every later call to that host. A command that is cancelled or times out
+  while its channel opens is no longer sent. `ssh_upload` and `ssh_download` with a `timeout` now
+  also return when the server has stopped answering.
+- Programs that outlive their calls no longer block an SSH host (A24-S3). OpenSSH counts a session
+  until its program ends, also when its channel is closed. If the server refuses a new channel, for
+  that reason or because too many are in use, the relay can log in once more and run the call there.
+  It had not sent the command yet, so nothing runs twice. The login is not counted in the `timeout`.
+  See [ADR 0012](docs/adr/0012-cancel-safe-session-teardown.md#ssh-channels-added-2026-12-24).
+- An `ssh_forward` that finds the limit reached after its listener was opened no longer holds up other
+  SSH calls while that listener closes.
+- A cancelled `ssh_forward` no longer leaves its port open, on the relay host or on the remote one,
+  without an ID that could close it (A24-S20). `ssh_forward_close` for a local or SOCKS forward
+  returns at once. Up to v0.6.0 it waited for every connection through the forward, and if the client
+  gave up, the SSH connection stayed open for good. New connections are refused, and those that
+  already run go on.
+- On Python 3.14, a call that is cancelled while it waits for the SSH login of another call no longer
+  leaves a traceback in the log if that login fails.
+- A call that names no port and a call for port 22 no longer share a connection (part of
+  A24-S4). `ssh_config` can set another port for the first one.
+- A comment behind a value in `ssh_config` is no longer read as part of it (A24-S11). Up to v0.6.0,
+  `Host db  # replaced web` gave the alias `web` the address of `db`, and `Port 2222 # container`
+  meant port 22. A `Host` line written with a tab now ends the block before it.
+- A call that is cancelled inside the audited runner leaves one final record, also when the
+  cancellation arrives before the command starts. A call that the policy refuses is recorded as
+  denied even if its client has already gone. The record of a confirmed call says that its
+  confirmation was used (part of A24-R1).
+- `install-edge.sh` validates the Caddyfile as the `caddy` account that runs the service
+  (A24-D2). It used to validate as root, which could create the access log with root as its
+  owner. Caddy then did not start after a first installation. The installer also gives such a
+  log back to `caddy`, and a log that the account cannot write now stops the installation
+  before the live Caddyfile changes.
 - Commands in the deployment, OAuth, log-shipping, evidence and monitoring guides that
   failed on a standard Ubuntu host: a missing `python3-venv` or `acl` package, a checkout
   that the service account cannot read, missing `sudo -u relay-shell`, a directory that does
@@ -126,6 +165,108 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `accept-new` refuses a changed key for every host that has an entry under the name and port
+  that asyncssh resolves (A24-S2). Up to v0.6.0 it could accept one when `ssh_config` set the
+  name or port through `Include`, a `Host` pattern or `HostKeyAlias`. It also refuses a key that
+  `known_hosts` revokes, and records a new host whose key is already in the file under another
+  name (A24-S8). A revocation without a port now holds for every port, in `strict` mode too. A
+  `known_hosts` file that cannot be read, or a damaged entry for the host, refuses the connection.
+  For an `ssh_config` alias with `HostKeyAlias`, an entry under that name now decides, as in `ssh`,
+  and a host certificate must name it. While there is no such entry, the one that v0.6.0 recorded
+  still counts. See [ADR 0024](docs/adr/0024-first-contact-host-identity.md).
+- An entry in `known_hosts` for the address of a host no longer vouches for a name that has
+  another key, in `strict` and `accept-new` mode (A24-S12). A host that connected only because of
+  such an entry is now refused. Verify its key and correct the entry of the name.
+- Content binding and script reading follow the lexical rules of the shell (A24-C1). Up to v0.6.0
+  they could miss a local file, or take another one, when the command used continued lines,
+  here-documents, command substitutions, some forms of quoting or a program on standard input. The
+  same happened with `shell_spawn` and `use_shell=false`, whose command no shell reads, and with many
+  options of other interpreters: for `node --env-file .env server.js` the plan named `.env`. The plan
+  did not say so, and the file could change after the approval. The plan now lists the file or says that
+  part of the command could not be parsed, apart from the limits that the decision record names. It
+  quotes file names that hold a line break or another character that does not print, and it follows
+  the shell where a `~` is quoted or stands behind an option. See
+  [ADR 0020](docs/adr/0020-confirmation-content-binding.md#reading-the-command-as-the-shell-does-2026-12-24).
+- The tier patterns match the lines that the shell runs (patterns version 22). Up to v0.6.0 a
+  comment that ended with a backslash hid the next line, and a continued line in a script that the
+  relay reads was not joined. A shell that a pipe feeds now counts as hidden code also when another
+  program starts it or when it stands in a group, a subshell or a loop, as in `curl … | env sh` or
+  `curl … | (cd /tmp && sh)`. Up to v0.6.0 only plain forms such as `curl … | sh` did. So does a
+  program from a process substitution behind a redirection, as in `bash < <(curl …)`. Such calls can
+  now have a higher tier, so `guarded` mode can refuse them. In the other direction, an argument that
+  follows a process substitution, as in `diff <(sort a) ./b.txt`, no longer counts as a program. See
+  [ADR 0022](docs/adr/0022-classifier-modern-surface.md#2026-12-24-patterns-version-22).
+- Commands in `${ command; }` are seen (A24-C10). `bash` 5.3, which Ubuntu 26.04 ships, runs them as
+  it runs `$(command)`. Up to v0.6.0 `echo ${ reboot; }` was Tier 1, the plan did not name a script in
+  such a command, and the audit record and the plan to be signed could mask the command inside
+  quotes. It has its tier now, and the plan says that part of the command could not be parsed. A
+  script inside such a command is still not listed. The plan also lists the files of `source -p`,
+  another new form, and the library that `enable -f` loads by a path with a slash. The cost: behind
+  such a command, if it is more than plain words and strings, most of a quoted secret is recorded. See
+  [ADR 0022](docs/adr/0022-classifier-modern-surface.md#2026-12-24-patterns-version-22) and
+  [SECURITY.md](SECURITY.md#what-redaction-covers).
+- The redactor no longer takes a command for a part of a quoted secret where shells do not agree on
+  which quotes are a pair (part of A24-C8), for example behind a quote in `"${x#...}"` or in `(( ))`,
+  or behind a `case` in `$( )`. Up to v0.6.0 the audit record and the plan to be signed could mask such
+  a command. The cost: from such a place on, most of a quoted secret is recorded. See
+  [ADR 0015](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24),
+  SC-17, for the list.
+- More calls count as hidden code: code for an interpreter in every spelling, for example with
+  `lua -e 1`, `Rscript -e 1` or `deno eval 1`, a program that `pwsh -Command -` reads from a pipe, a
+  library that `enable -f` loads by a path with a slash, and a script for an interpreter with a version
+  in its name, such as `node24`. `guarded` mode can therefore refuse such a call.
+- The audit record and the signed confirmation name a command typed at the prompt of an
+  interactive local `bash`, `zsh`, `fish` or `python3` (A24-S1). Up to v0.6.0 both showed
+  `[REDACTED: secret prompt]` instead. A secret sent in several calls now stays withheld until
+  Enter, also over SSH. One case is worse than before: a program that reads a secret like a line
+  editor, such as `read -s` in `fish`, needs a prompt that the relay knows, or the secret is
+  recorded. See [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
+- A plan to be signed for input typed into a session shows everything that was sent since the last
+  Enter, including the keys that edit the line (A24-S13). Up to v0.6.0 it showed only the text of
+  the last call, also when earlier calls had typed the beginning of the command. If the earlier text
+  and the call do not fit into the plan together, the call is refused, and closing the session is the
+  way out ([session input](docs/deployment.md#6a-ii-input-typed-into-sessions)). See
+  [ADR 0015](docs/adr/0015-signed-operator-approval.md).
+- If the policy mode is not `open`, or if a deny pattern or the Tier-3 confirmation is set, the relay
+  checks all of a line that is typed into a session (A24-S17). Up to v0.6.0 it checked only the last
+  4,096 characters, so a command at the beginning of a longer line could run without the refusal or
+  the confirmation. A line over `RELAY_SHELL_MAX_INPUT` is now refused, also when several calls type
+  it.
+- Two `session_send` calls to one session at the same time no longer mix their texts (A24-S18). With a
+  policy or the confirmation, a call also sends nothing if the unfinished line is no longer the one
+  that it was checked behind. It returns an error and can be issued again. A text that the program did
+  not get, or got only in part, no longer changes the line that the next call is checked behind. See
+  [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
+- A `session_send` that waits for its program ends with an error when the session is closed or when
+  no process has its terminal open any more (A24-S18). Up to v0.6.0 it could wait for ever, use a
+  whole processor core and make the next local session unusable. A text for a session that has ended
+  is an error too, not reported as sent. Over SSH a call returns an error if the session ends while
+  it waits, because a part of the text may be lost. While a local program runs and does not read, the
+  call still waits (A24-S6).
+- `session_send` over SSH is refused while more than 1 MiB of earlier input waits to be sent (A24-S19).
+  The limit came with v0.4.0 but never took effect, so the relay kept in memory whatever a remote
+  program did not read. See [Sessions](docs/tools.md#sessions-local-pty-and-ssh-pty-unified).
+- Text that looks like a secret no longer hides a command that follows it after a control
+  character typed into a session or passed in `stdin`, such as Ctrl-U (A24-S14). Up to v0.6.0 the
+  audit record and the plan to be signed showed `[REDACTED]` for both. The cost: what follows such a
+  key is recorded, for example the rest of a password that was typed with a correction in it, and
+  most of a quoted password later on that line. The same holds behind a typed comment that the
+  redactor cannot close, such as `# don't`, and for some quoted passwords in a here-document or in a
+  command for PowerShell. [SECURITY.md](SECURITY.md#what-redaction-covers) lists all cases. See also
+  [ADR 0015](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24).
+- In text for a shell, the redactor follows the lines of a command (A24-S15). Up to v0.6.0 a
+  keyword at the end of a line, such as `TOKEN=` or `Authorization:`, hid the beginning of the next
+  line, which is a command. A password after an option on a continued line, such as `curl \` followed
+  by `-u alice:...`, was not masked. The cost: a value on the line after its keyword is now recorded,
+  for example in a YAML file that a here-document or `stdin` holds. See
+  [ADR 0015](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24).
+- Text that looks like a secret no longer hides the command behind an assignment or a redirect
+  (A24-S16). Up to v0.6.0 `GITHUB_TOKEN= gh auth status` was shown as
+  `GITHUB_TOKEN= [REDACTED] auth status`, and an empty value in `env_json` hid the variable after it.
+  The cost: a secret that a blank separates from `NAME=` is now recorded, because a shell takes it
+  for the next word. In `stdin`, in a here-document, and in an argument or a variable that another
+  program runs, a masked value can still cover a part of a command (A24-C8). See
+  [ADR 0015](docs/adr/0015-signed-operator-approval.md#session-input-in-the-approval-view-2026-12-24).
 - Installs without the repository locks now require MCP 2.4.0, Pydantic
   2.14.2 and AnyIO 4.14.2 or later within their existing major versions
   (SEC-3). MCP 2.4.0 accepts revocation requests from public clients
@@ -155,6 +296,8 @@ All notable changes to this project are documented here. The format follows
   Classification, default open access and host privileges are unchanged.
 - Patterns version 21 keeps curl destinations visible when a value looks
   like a cookie flag and still masks a following inline cookie.
+- Patterns version 22 also applies these password and cookie rules behind shell words such as
+  `do`, `then`, `{` and `!` (part of A24-C3).
 - Opt-in signature approval refuses a plan before issuing a token if any
   command, input or target exceeds the redaction scan window. A long masked
   value could previously conceal an unscanned tail. Token-only confirmation

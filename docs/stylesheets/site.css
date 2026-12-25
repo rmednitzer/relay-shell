@@ -150,6 +150,17 @@
    add a blank line after every line, which breaks backslash continuations. */
 .md-typeset .highlight pre > code { white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* ---- Tables ------------------------------------------------------------------ */
+
+/* Keep a name whole, except on phones: in the first column, and in the second of a table
+   with three when the cell holds nothing else. */
+@media screen and (min-width: 45em) {
+  .md-typeset table:not([class]) td:first-child code,
+  .md-typeset table:not([class]):has(th:nth-child(3)):not(:has(th:nth-child(4))) td:nth-child(2) > code:only-child {
+    white-space: nowrap;
+  }
+}
+
 /* ---- Tables on phones ------------------------------------------------------ */
 
 @media screen and (max-width: 44.984375em) {

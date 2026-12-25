@@ -32,7 +32,7 @@ weaken the deny list, or introduce an internal sandbox (see
 Before opening a non-trivial PR, check whether the change is already in
 [`BACKLOG.md`](BACKLOG.md) (findings) or [runbook §7](docs/runbook.md#7-backlog)
 (planned capabilities). If it is, name the item in the PR description
-(e.g. "Closes A24-S3"). If not, consider opening an issue first. The repository ships a
+(e.g. "Closes A24-S4"). If not, consider opening an issue first. The repository ships a
 feature-request issue template (under `.github/ISSUE_TEMPLATE/`) that
 lists the questions a feature proposal should answer.
 
@@ -204,7 +204,7 @@ After a change to the classifier or the redactor, also run `pytest -m fuzz -v`. 
 A PR is security-sensitive if it touches any of: `patterns.py`, `audit.py`,
 `redaction.py`, `policy.py`, the `Relay.run()` body or a resource handler in
 `server.py`, `auth/oauth.py`, `auth/admin.py`, `auth/resource.py`, `metrics.py`,
-`seccomp.py`, `broker.py`, `binding.py`, `approval.py`, `sshpool.py`, `verifier.py`,
+`seccomp.py`, `broker.py`, `binding.py`, `shellsyntax.py`, `approval.py`, `sshpool.py`, `verifier.py`,
 `deploy/install*.sh`, `deploy/Caddyfile`, `deploy/evidence/*`, or the
 release/SBOM workflows and their tooling locks (the canonical list, with per-file
 rationale, is runbook §3.3). The PR-template checklist (under

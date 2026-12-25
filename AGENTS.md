@@ -10,7 +10,7 @@ contract for Codex, Claude Code and GitHub Copilot.
 | Path | Contents |
 |---|---|
 | `src/relay_shell/server.py` | Tool registration and `Relay.run`, the audited runner every tool call passes through |
-| `policy.py`, `patterns.py`, `broker.py`, `binding.py`, `approval.py` | Tiers and deny rules, Tier-3 confirmation, content binding, signed approval |
+| `policy.py`, `patterns.py`, `broker.py`, `binding.py`, `shellsyntax.py`, `approval.py` | Tiers and deny rules, Tier-3 confirmation, content binding and the shell reader under it, signed approval |
 | `audit.py`, `redaction.py`, `verifier.py` | Audit log and hash chain, secret scrubbing, deployment check |
 | `lanes.py`, `shelltools.py`, `sessions.py`, `sshpool.py` | Execution lane, local commands, sessions, SSH connections |
 | `config.py`, `notices.py`, `auth/` | Settings, warnings about permissive settings, OAuth |

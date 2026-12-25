@@ -12,6 +12,9 @@
   runs, and the line gains a `redacted` count. See "Note 2026-12-15" below.
 - Amended 2026-12-23 (patterns version 20). Positional credentials and
   incomplete scans are covered in the approval view below.
+- Amended 2026-12-24 (A24-S1, A24-S13 to A24-S18): what the line shows for input typed into a
+  session and for a command next to a masked value, and how much of such input is checked. See the
+  last section.
 
 ## Context
 
@@ -286,3 +289,256 @@ and lead the operator to authorize the wrong action (L-2, H-4).
   arm path and a temporary file for the signature; asyncssh already verifies SSHSIG
   in process.
 - **Default on.** Violates ADR 0013 (no default-on refusal or confirmation step).
+
+## Session input in the approval view (2026-12-24)
+
+Input typed at a secret prompt is withheld from the audit record and from the signed line.
+Both show `[REDACTED: secret prompt]` in its place. Up to v0.6.0 the relay took every local
+terminal without echo for a secret prompt. An interactive `bash`, `zsh`, `fish` or `python3`
+turns echo off as well, because it shows the typed characters itself. So the line hid
+ordinary commands (A24-S1), which is H-4 and can lead to L-2.
+
+The opposite error has a loss of its own: L-3, a secret is disclosed in the audit log or in
+the signed line. The rule has to hold against both.
+
+- **UCA-10 / CS-11** (H-4, wrong process model) An approver signs a line that does not name
+  the command, because the relay mistook a line editor for a program that reads a secret.
+  **SC-6** The relay withholds session input only if the last output line reads like a prompt
+  for a secret, or if the terminal is in a state in which a secret may be read. The state is
+  taken from all input, output and line flags, not from echo alone. Tests in
+  `tests/test_session_secret_audit.py`: `test_terminal_state_that_reads_a_secret` (18 measured
+  states), `test_input_at_an_idle_bash_and_a_nested_bash_is_recorded`,
+  `test_input_at_other_line_editors_is_recorded` and
+  `test_signed_challenge_shows_a_command_typed_at_an_idle_bash`.
+- **UCA-11 / CS-12** (L-3, missing feedback) The relay records a secret, because a client such
+  as `tmux` or `ssh` stands between the relay and the program that reads it, and redraws the
+  prompt. **SC-7** A raw terminal counts as a secret prompt unless it still translates newlines in
+  the output. In that state the line editors of Node.js, `ksh` and `busybox sh` wait for a command,
+  so only the prompt text counts there. Test: `test_a_secret_read_behind_a_raw_client_is_withheld`.
+- **UCA-12 / CS-13** (L-3, stale feedback) The relay records the rest of a secret that arrives
+  in several calls, because the first part cleared the prompt it remembered, or because the masked
+  echo of that part pushed the prompt out of the output it keeps. **SC-8** The prompt counts until
+  Enter submits the line or other output follows. The masked echo is not other output, also where it
+  wraps at the right margin. For that reason a line break alone does not end the prompt either: if a
+  program takes a secret without Enter and prints nothing else, the next input is withheld as well.
+  Tests: `test_the_rest_of_a_split_secret_is_withheld`,
+  `test_a_secret_read_by_fish_under_a_known_prompt_is_withheld` and
+  `test_input_after_a_reader_that_needs_no_enter_is_recorded`.
+- **UCA-13 / CS-14** (L-3, wrong process model) A program takes a secret without Enter
+  (`read -n`). The secret stays on the line that the relay models, and the file list of the next
+  plan names parts of it. **SC-9** While the line may hold withheld input, the file list is
+  built from the new input alone. The token still covers the whole line. Test:
+  `test_withheld_input_left_on_the_line_stays_out_of_the_next_plan`.
+- **UCA-14 / CS-15** (H-4, missing feedback) An approver signs the last part of a command,
+  because the calls before it typed the beginning without Enter. Up to v0.6.0 the line showed only
+  the text of the last call, although `op` covered all of it (A24-S13). **SC-10** If earlier calls
+  typed something since the last Enter, the signed line also shows that text and the text of this
+  call together, as `line`. Keys that edit the line are shown as they were sent, because their
+  effect depends on the program that reads them. An Enter does not count directly behind a control
+  character that the relay does not model (such as Ctrl-V, Esc or Tab), behind an unfinished escape
+  sequence or in a bracketed paste, because a program can take it for something else. The plan can
+  therefore show a line that was already submitted. An interrupt from `session_kill` is shown as
+  Ctrl-C. `line` is one of the values that are never cut, so the call is refused if they do not fit
+  into the plan together. The refusal names `session_kill` as the way out and no editing key: after
+  Ctrl-U a line can still be there, and the next Enter then runs it. `op` covers `line` as it is
+  shown. With `RELAY_SHELL_AUDIT_SESSION_INPUT=hash` it is `line_sha256`. If an earlier part may be a
+  secret, `line` holds the marker. The audit record does not repeat the line, because each call has a
+  record of its own. Tests: `test_signed_challenge_shows_a_line_typed_in_several_calls`,
+  `test_a_line_break_typed_as_text_does_not_end_the_signed_line`,
+  `test_an_interrupt_shows_on_the_signed_line`, `test_a_line_too_long_to_show_is_not_signed`,
+  `test_the_refusal_names_a_way_out_of_an_unfinished_paste`,
+  `test_a_refusal_offers_no_key_that_could_run_the_line`,
+  `test_a_long_line_stays_unknown_until_it_is_submitted` and
+  `test_an_approval_covers_the_line_as_it_was_sent`.
+- **UCA-15 / CS-16** (H-4, wrong process model) An approver signs a line that hides the command,
+  because the redactor took an editing key for a part of a quoted secret. The terminal acts on a key
+  such as Ctrl-U before a shell sees the quote, so the text after it can be another command
+  (A24-S14). The audit record hid that command as well. **SC-11** In session input, and in `stdin`,
+  which a program can pass on to a terminal, a redacted value ends at every control character except
+  tab, newline and carriage return, whatever quotes surround it. A key can remove a quote or open a
+  closed one again, so everything after it counts as unquoted. The exception is Ctrl-C, Ctrl-U or
+  the mark of a paste at the beginning of a line with nothing open. A carriage return is the Enter
+  key and counts as a newline. A command after a key is also checked for a password that only its
+  position marks. No terminal reads `command` and `script`, so a control character is an ordinary
+  one there. Tests:
+  `test_a_command_typed_after_an_editing_key_stays_visible`,
+  `test_every_control_character_ends_a_value`,
+  `test_nothing_is_quoted_behind_a_key_that_may_have_removed_the_quote`,
+  `test_quotes_behind_a_key_count_at_the_start_of_a_line`,
+  `test_enter_typed_as_carriage_return_ends_a_line`,
+  `test_a_control_key_does_not_uncover_a_secret` and
+  `test_a_control_character_in_a_script_is_no_key` in `tests/test_redaction_structure.py`,
+  `test_redact_never_hides_a_key_or_the_command_after_it` and
+  `test_a_command_behind_a_key_is_shown_whatever_was_open_before` in `tests/test_fuzz.py`, and
+  `test_a_command_behind_what_looks_like_a_secret_is_shown_and_recorded` in
+  `tests/test_session_secret_audit.py`.
+- **UCA-16 / CS-17** (H-4 and L-3, wrong process model) The redactor does not follow the lines of a
+  command, in session input or in any other text for a shell (A24-S15). After `TOKEN=` at the end of
+  a line it hid the first word of the next line, and after `Authorization:` that whole line, although
+  the next line is a command. It did not find an option on the second part of a line that a backslash
+  continues, so a password after it was shown and recorded. **SC-12** A value stands on the line of
+  its keyword, and a continued line is one line. The lines of a here-document follow the same rules,
+  because a shell may read them. Tests in `tests/test_redaction_structure.py`:
+  `test_a_value_is_on_the_line_of_its_keyword`, `test_an_option_on_a_continued_line_is_found`,
+  `test_the_line_ends_where_the_shell_ends_it` and `test_crlf_ends_a_line_of_a_file`.
+- **UCA-17 / CS-18** (H-4, wrong process model) An approver signs a line that hides the command
+  behind an assignment or a redirect (A24-S16). `TOKEN= reboot` runs `reboot` with an empty variable,
+  and `make >token: reboot` passes `reboot` on to `make`. The redactor took the next word for the
+  value of the keyword. It also took the closing quote of an empty value for an opening one, and in
+  `env_json` an empty value hid the variables after it. **SC-13** In a command, a script and session
+  input, the word after an assignment or a redirect target is not a value. `NAME=` with nothing or
+  with two quotes behind it is an empty value, in `stdin` and here-documents too. A closing quote
+  does not open a value. The command in a pair of backticks is read as the shell gets it that runs
+  it. An interactive `zsh` runs what follows a `#`, so in session input the same holds in a comment.
+  Behind a comment that the redactor cannot close, nothing counts as quoted there. In `env_json` a
+  value ends with its JSON string or number. Tests:
+  `test_the_command_behind_an_assignment_or_a_redirect_is_shown`,
+  `test_a_value_behind_its_keyword_is_still_masked`,
+  `test_stdin_can_be_a_file_for_another_program`,
+  `test_a_command_near_a_substitution_stays_visible`,
+  `test_a_quoted_secret_near_a_backtick_is_masked_whole`,
+  `test_a_command_typed_near_a_backtick_stays_visible`,
+  `test_a_secret_typed_in_an_open_backtick_is_masked`,
+  `test_a_here_document_in_backticks_has_no_quotes_either`,
+  `test_a_comment_in_a_script_opens_no_quote`,
+  `test_a_comment_typed_into_a_session_may_be_run`,
+  `test_a_typed_comment_that_leaves_nothing_open_uncovers_no_secret`,
+  `test_a_typed_comment_that_leaves_something_open_ends_the_reading` and
+  `test_a_value_in_env_json_ends_with_its_string` in `tests/test_redaction_structure.py`, and
+  `test_the_command_behind_assignments_and_redirects_is_shown` and
+  `test_every_variable_of_env_json_is_shown` in `tests/test_fuzz.py`.
+- **UCA-18 / CS-19** (L-1, missing feedback) A command that is typed into a session runs without a
+  confirmation, or although a deny pattern matches it, because the relay checked only the last 4,096
+  characters of the line (A24-S17). Up to v0.6.0 it cut a longer line before the check, also when one
+  call typed all of it. **SC-14** If the policy mode is not `open`, or if a deny pattern or the
+  confirmation is set, the whole line is checked, however many calls type it. A line over
+  `RELAY_SHELL_MAX_INPUT` is refused, and `session_kill` is the way out, for the reason given under
+  SC-10. With default settings nothing depends on the line, so the relay keeps only its last 4,096
+  characters, as before. Tests: `test_the_start_of_a_long_line_is_checked` and
+  `test_a_long_line_typed_in_several_calls_stays_bounded`.
+- **UCA-19 / CS-20** (L-1 and H-3, wrong order) Two calls type into one session at the same time
+  (A24-S18). A long text goes out in pieces, so the two could mix. A line could also change between
+  its approval and the moment at which it was sent. A text that was refused, cancelled or cut short
+  changed the line that the next call was checked behind, although the program did not have it. A text
+  that waited for its program could wait for ever.
+  **SC-15** Texts for one session are sent one after the other. If the policy or the confirmation
+  checks the line, the relay compares the unfinished line again directly before it sends the text. If
+  that is another line by now, it sends nothing and says so. A confirmation that the call used stays
+  spent. The line holds only what the program was given. A text that waits ends, with an error, when
+  its session is closed or when no process has its terminal open any more, which a background job can
+  delay. Over SSH the end of the channel counts. What was still queued there when the call returned
+  is lost without an error if the session ends later. `session_kill` does not wait for it.
+  Tests: `test_two_texts_sent_at_once_arrive_one_after_the_other`,
+  `test_a_text_is_checked_against_the_line_it_will_follow`,
+  `test_a_text_that_waited_is_not_written_after_the_session_closed`,
+  `test_the_line_holds_only_what_the_program_was_given`,
+  `test_a_refused_text_is_not_a_part_of_the_line`,
+  `test_a_prompt_stays_answered_by_the_part_that_was_given`,
+  `test_a_text_that_waits_for_the_program_ends_with_its_session`,
+  `test_a_text_that_waits_for_the_program_ends_with_the_program`,
+  `test_a_terminal_that_cannot_be_written_is_an_ended_session` and
+  `test_a_text_does_not_wait_until_an_earlier_one_has_left` in `tests/test_sessions.py`,
+  `test_a_text_for_a_closed_channel_is_an_error` and
+  `test_a_text_that_a_closing_channel_drops_is_an_error` in `tests/test_ssh_channels.py`, and
+  `test_a_text_is_not_sent_behind_a_line_that_nobody_checked`.
+- **UCA-20 / CS-21** (H-4, wrong process model) An approver signs a line that hides the command in
+  `${ command; }`. `bash` 5.3 runs that as it runs `$(command)` (A24-C10). Up to v0.6.0 the redactor
+  took it for a part of the quoted value around it, as in `token="${ reboot; }"`. The audit record hid
+  the command as well. **SC-16** In text for a shell a value ends at the start of such a command, as
+  at `$(`. The redactor reads on behind the command only if it consists of plain words and strings,
+  because old and new shells then end it at the same `}`. If not, no quote counts from there on,
+  which can uncover a secret but not hide a command. `$$` is the process ID, and no command starts
+  with its second character. A value ends at `$$(` all the same, because in a Makefile that is a
+  substitution. In `stdin`, `${ name }` can be a part of a file for another program, so it ends no
+  value there. Tests in `tests/test_redaction_structure.py`: `test_a_command_in_braces_is_shown`,
+  `test_a_line_can_end_in_the_start_of_a_command`, `test_a_command_behind_the_process_id_is_shown`,
+  `test_a_command_in_a_makefile_is_shown`, `test_an_older_shell_ends_the_braces_early`,
+  `test_the_word_behind_a_quoted_keyword_is_shown`, `test_a_secret_near_braces_is_masked` and
+  `test_braces_in_a_file_for_another_program_are_no_command`.
+- **UCA-21 / CS-22** (H-4, wrong process model) An approver signs a line that hides a command,
+  because the redactor pairs the quotes in another way than the shell that runs the line (a part of
+  A24-C8). `bash`, `dash`, `zsh`, `ksh` and `mksh` differ from each other as well. **SC-17** The
+  redactor reads on only as far as all of them pair the quotes in the same way. From there on no
+  quote counts, with the same cost as in SC-16. Tests in `tests/test_redaction_structure.py`:
+  `test_a_command_behind_odd_syntax_is_shown` and
+  `test_a_brace_in_a_typed_comment_leaves_nothing_open`. For the reverse, a secret behind syntax that
+  every shell reads in the same way: `test_a_secret_behind_plain_syntax_is_masked`,
+  `test_the_quote_in_a_comment_opens_nothing`,
+  `test_a_quoted_value_over_several_lines_is_masked_whole` and
+  `test_the_closing_quote_stays_before_the_next_command`. The reading stops at:
+    - in `${...}`, a `#` that could start a comment, a `<<`, or a quote, a backslash, a backtick or an
+      expansion in the place of the operator, as in `${x$(y)}`. If everything up to the closing brace is plain,
+      as in `${x:${n}:2}`, an expansion there makes no difference. In `"${...}"` also a `<(` or a
+      string that holds more than plain text, variables and expansions such as `${x%% *}`;
+    - in `(( ))`, such a `#`, a `$'...'`, or a string that holds a parenthesis or more than that;
+    - the `)` of a `$( )` or `<( )` with an unquoted `case` in it, because it can end a pattern;
+    - a `#` that could start a comment in a subscript, as in `a[ #]=1`, a `#` directly behind a
+      parenthesis such as that of `a=(1)`, and a comment that holds the closing parenthesis of a
+      group around it;
+    - a here-document whose delimiter is more than a plain or quoted word, one in a `$( )` or `<( )`
+      that closes on the same line, one whose line ends in an expansion or in a substitution behind
+      the `<<`, and one whose delimiter belongs to a line that a backslash continues;
+    - a here-document with a command that can still be open at the delimiter, because a plain `sh`
+      reads that command to its end first. The redactor finds the end of backticks and of a `$( )`
+      that holds words, strings, groups and plain expansions. It does not look for the end of a
+      `$( )` with a comment, a `case`, a `$'...'`, backticks or another here-document in it, or
+      behind a `${...}` with quotes in its pattern;
+    - the end of a line with a `<<` in `(( ))` or in a subscript, such as `((x = 1 << 2))` or
+      `a[1<<2]=1`, because a plain `sh` finds a here-document there. In a `$((...))` on one line,
+      with only names, numbers, operators and plain expansions, every shell shifts;
+    - a `$'...'` with an escaped quote in it, and a `$` in double quotes in front of a backslash and
+      a line break.
+
+Residual risk:
+
+- Input typed into a local `ssh`, `tmux`, `screen`, `script` or full-screen program, or into a
+  shell that `sudo` started, stays withheld, commands included. The approver sees the marker
+  and should not sign it. `ssh_exec`, `ssh_spawn` and `shell_exec` name the command.
+- A program that reads a secret like a line editor is recognized by its prompt text only. With
+  an unknown prompt the secret is recorded. v0.6.0 withheld it. If such a program masks the secret
+  with another character than `*`, `•` or `●`, only the first of several calls is withheld.
+- An SSH session has no terminal settings that the relay could read, so only the prompt text
+  counts there, as before.
+- `line` begins after the last Enter. Of a loop or another command typed over several lines, the
+  approver sees only the last one. `shell_script` shows such a command whole. A completion menu, a
+  key binding or a mode of the line editor can take an Enter that the relay counts. The text before
+  it is then missing from `line` (A24-C6).
+- Of a password typed on a command line with a correction in it, the part after the key is recorded
+  and shown, because it could as well be a command. v0.6.0 hid it in either case. A password that
+  directly follows a key is shown whole, and a quoted one later on the line from its first blank or
+  shell operator on. The same holds for a quoted one behind a typed comment that the redactor cannot
+  close, as in `# don't`, `# <<< x` or `# match '\d+'`.
+- The redactor reads backticks as a POSIX shell does. In a command for PowerShell, one in a string
+  and one in a later string count as a pair, and a double-quoted password between the two is shown
+  from its first blank on. v0.6.0 hid it unless it had an operator in it. In session input the same
+  holds behind a single such backtick.
+- In session input whose lines end with a carriage return, a quoted secret in a here-document is
+  shown from its first shell operator on. v0.6.0 hid it.
+- Behind a `${ command; }` that is more than plain words and strings, for example one with a
+  redirect, a substitution or a `[ ]`, and behind the places that SC-17 lists, a quoted secret is
+  recorded and shown from its first blank or shell operator on, and a quoted header such as
+  `X-Api-Key: value` whole. v0.6.0 hid both.
+- A value on the line after its keyword is recorded and shown, unless quotes of the shell surround
+  both. Some YAML and JavaScript files have this form, and a here-document or `stdin` can carry them.
+  v0.6.0 hid such a value. If a backslash separates a value from its own option, only some rules find
+  the value, as before.
+- A value that a blank separates from `NAME=` is recorded and shown, for example after
+  `export TOKEN= `. For a shell it is another word. In a here-document and inside other quotes, a
+  quoted value that begins with a blank is recorded and shown as well. v0.6.0 hid both.
+- In `stdin`, in a here-document, and in an argument or a variable that another program runs, a
+  marker can still cover a part of a command (A24-C8). It could as well cover a secret there. The
+  same can happen behind a syntax error after which the shell goes on, behind an alias, which the
+  redactor does not expand, and in syntax that only one shell accepts.
+- The tier comes from the line as the relay models it. A program can take a key without Enter,
+  apply an editing key in another way, drop the line after a signal or drop the end of a long line.
+  The tier can then be too low, and no confirmation is asked for (A24-C6).
+- The relay compares the unfinished line only. If another call sent a complete line in the meantime,
+  the text is still sent, for example into the program that this line started.
+- The redactor reads the line in the order in which it was typed, as in v0.6.0. It does not work out
+  what a key does to the text before it (A24-C6). Do not sign a line that has both a marker and an
+  editing key, before or after it: a Backspace can reopen a quote.
+- `op` covers the whole line, so someone who holds a signed line can test guesses of a weak
+  secret that was left on it. The same is true of every value the line redacts.
+
+Rollback: revert the change. The record and the line then hide commands typed at an
+interactive prompt again.
