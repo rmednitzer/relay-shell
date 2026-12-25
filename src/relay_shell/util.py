@@ -14,6 +14,7 @@ __all__ = [
     "gen_id",
     "now_iso",
     "prepend",
+    "quoted_name",
     "sha256_hex",
     "truncate",
     "truncate_keep_tail",
@@ -35,6 +36,15 @@ def sha256_hex(data: str | bytes) -> str:
     if isinstance(data, str):
         data = data.encode("utf-8", "replace")
     return hashlib.sha256(data).hexdigest()
+
+
+def quoted_name(name: str) -> str:
+    """``name`` for one line of text: quoted and escaped if it has characters that do not print.
+
+    A file name can hold line breaks, terminal control sequences and characters that
+    reverse the reading direction. Raw, they could add or hide lines around the name.
+    """
+    return name if name.isprintable() else repr(name)
 
 
 def clamp(value: int, lo: int, hi: int) -> int:

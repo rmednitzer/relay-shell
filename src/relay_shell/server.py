@@ -98,7 +98,7 @@ from .sessions import (
 )
 from .shelltools import build_env, run_command, run_script, spawn_argv
 from .sshpool import EXIT_UNKNOWN, SshPool
-from .util import CapturedText, clamp, sha256_hex, truncate, truncate_keep_tail
+from .util import CapturedText, clamp, quoted_name, sha256_hex, truncate, truncate_keep_tail
 
 __all__ = ["Relay", "build_server"]
 
@@ -302,10 +302,10 @@ def _binding_lines(binding: ContentBinding) -> str:
         lines.append(
             "Bound files (checked again before the call runs; a change needs a new confirmation):"
         )
-        lines.extend(f"  {r.path} {r.digest[:19]}" for r in bound)
+        lines.extend(f"  {quoted_name(r.path)} {r.digest[:19]}" for r in bound)
     if unbound or not binding.parsed:
         lines.append("Not bound (their content can change after this confirmation):")
-        lines.extend(f"  {r.ref}: {r.reason}" for r in unbound)
+        lines.extend(f"  {quoted_name(r.ref)}: {r.reason}" for r in unbound)
         if not binding.parsed:
             lines.append("  (part of the command could not be parsed for file references)")
     return "\n" + "\n".join(lines)
@@ -1151,9 +1151,10 @@ class Relay:
                 await record_cancelled(int(decision.tier))
                 raise
             if changed:
+                names = ", ".join(map(quoted_name, changed))
                 body = (
                     f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
-                    f"{', '.join(changed)} changed after the confirmation; plan the call "
+                    f"{names} changed after the confirmation; plan the call "
                     "again to confirm the current content]"
                 )
                 await record(

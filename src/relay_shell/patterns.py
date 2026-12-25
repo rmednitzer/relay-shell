@@ -34,7 +34,6 @@ __all__ = [
     "CURL_COOKIE_OPTION",
     "CURL_VALUE_OPTION",
     "HTPASSWD_OPTION",
-    "LINE_CONTINUATION_PATTERN",
     "MYSQL_COMPACT_PASSWORD_PATTERN",
     "MYSQL_FAMILY_CLI_PATTERN",
     "OPAQUE_PATTERNS",
@@ -274,11 +273,13 @@ __all__ = [
 # input. Only the displayed arguments change. Command classification is unchanged.
 # v21: Interpret curl option arguments before deciding whether a word sets a
 # cookie. Keep the destination visible and mask a later inline cookie.
-# v22: In shell text the redactor takes a value only from the line of its
+# v22: Line continuations are removed by the shell's lexical rules before the text is
+# classified: a comment no longer swallows the next line, and the scripts read for a
+# command are joined too. In shell text the redactor takes a value only from the line of its
 # keyword, finds an option on a continued line, and does not take the command behind
 # `TOKEN=` or a redirect for a value. In text typed into a session a control character (an
 # editing key) ends a value. In `env_json` a value ends with its JSON string.
-# `${ command; }` of bash 5.3 starts a command like `$(` for the redactor.
+# `${ command; }` of bash 5.3 starts a command like `$(`, here and in the redactor.
 PATTERNS_VERSION = "22"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
@@ -921,7 +922,7 @@ _ARG = r"(?:[^\s;&|]+" + _SP + r")"
 # keywords and assignment words. Every pattern that uses `_CMD` is compiled with
 # MULTILINE, so `^` already matches after each newline; a newline in the class as well
 # made every line two starting points, each scanning the same assignments (v19 review, C4).
-_START = r"(?:^|[;&|(`]|\$\()[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
+_START = r"(?:^|[;&|(`]|\$\(|\$\{(?=[^\S\n]))[^\S\n]*" + _KEYWORDS + r"(?:" + _ASSIGN + r"){0,6}"
 # Commands whose words are data when they lead a segment (`echo ssh host reboot`, `grep -n
 # 'ssh host reboot' notes.md`), as in PRIV_ESC_READER_SEGMENT; see `_LEAD_WORDS`. Not when
 # the reader's output is piped into something that runs it (`echo 'ssh host reboot' | sh`,
@@ -1451,14 +1452,6 @@ def opaque_matches(text: str) -> list[str]:
     ]
 
 
-# Shell line continuation (v16): `\<newline>` is deleted before the shell parses a line, so
-# `rm \<newline>-rf /x` is `rm -rf /x` and `r\<newline>m` is `rm`. The classifier removes
-# it first; the whitespace-based patterns would otherwise miss the flag.
-# The scan is quote-aware: a single-quoted span (and a double-quoted span without a
-# continuation) is kept as written, because inside single quotes the pair is literal text.
-# An unbalanced quote simply is not a span, so the rest of the text is scanned as unquoted.
-LINE_CONTINUATION_PATTERN = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\\r?\n|\\.""")
-
 # A segment (up to the next `;`, `&`, `|`, newline, `(` or backtick) whose command only
 # reads or prints text (v16): `grep sudo /var/log/auth.log`, `man sudo`, `echo sudo`. A
 # privilege wrapper named there is data, not a command, so the privilege-escalation tier
@@ -1469,7 +1462,8 @@ LINE_CONTINUATION_PATTERN = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\\r?\n|\\.
 # runs what the reader printed, so the wrapper there is a command, not data.
 PRIV_ESC_EVAL_HINT = re.compile(
     r"(?i)\|\s*(?:\S*/)?(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|ruby|node|php|xargs"
-    r"|source|eval)(?![\w.-])|(?<![\w-])(?:eval|source|exec)(?![\w-])|[`]|\$\(|<\(|(?<![\w-])(?:ba|z|da|k)?sh\s+-\w*c(?![\w-])"
+    r"|source|eval)(?![\w.-])|(?<![\w-])(?:eval|source|exec)(?![\w-])|[`]|\$\(|\$\{[\s|]|<\("
+    r"|(?<![\w-])(?:ba|z|da|k)?sh\s+-\w*c(?![\w-])"
 )
 
 PRIV_ESC_READER_SEGMENT = re.compile(

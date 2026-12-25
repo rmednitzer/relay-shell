@@ -257,8 +257,13 @@ def test_comments_and_option_values(command: str, expected: list[tuple[str, str]
     assert find_references(command) == (expected, True)
 
 
-def test_a_missing_script_with_an_existing_later_argument_is_not_parsed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", [False, True])
+def test_a_missing_script_with_an_existing_later_argument_is_not_parsed(
+    tmp_path: Path, folder: bool
+) -> None:
     (tmp_path / "job.py").write_text("print(1)\n")
+    if folder:
+        (tmp_path / "value").mkdir()
     b = bind_content(
         "shell_exec", {"command": "python3 --new-option value job.py", "cwd": str(tmp_path)}
     )
@@ -298,6 +303,7 @@ def test_code_loaded_before_inline_code_is_bound(tmp_path: Path, command: str) -
         ("php -c ./php.ini -r 1", "php -c"),
         ("php -d auto_prepend_file=x.php -r 1", "php -d"),
         ("php --define=include_path=./lib -r 1", "php --define"),
+        ("php --file ./x.php -d auto_prepend_file=./y.php", "php -d"),
     ],
 )
 def test_options_that_load_code_are_opaque(command: str, reason: str) -> None:
