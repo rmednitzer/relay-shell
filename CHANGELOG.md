@@ -145,6 +145,9 @@ Decisions in this release:
   that reason or because too many are in use, the relay can log in once more and run the call there.
   It had not sent the command yet, so nothing runs twice. The login is not counted in the `timeout`.
   See [ADR 0012](docs/adr/0012-cancel-safe-session-teardown.md#ssh-channels-added-2026-12-24).
+- An SSH server that never answers a request to open a channel no longer collects waiting tasks of
+  calls that were cancelled or timed out (A24-S21). After ten of them the next call gets a new
+  connection, and the old one closes with the last session, forward or call on it.
 - An `ssh_forward` that finds the limit reached after its listener was opened no longer holds up other
   SSH calls while that listener closes.
 - A cancelled `ssh_forward` no longer leaves its port open, on the relay host or on the remote one,

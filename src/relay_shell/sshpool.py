@@ -64,6 +64,9 @@ _CHANNEL_REFUSED = frozenset(
 )
 # ssh_spawn stdin back-pressure: bound the local write buffer and the wait for it to drain.
 _MAX_PENDING_WRITE = 1 << 20
+# How many requests to open a channel may wait on one connection for a server that never
+# answers, after their callers have left. Then the next call gets a new connection.
+_MAX_ABANDONED = 10
 # Appended to every SSH timeout string. A timeout is not a result: the remote side may
 # have finished, be finishing, or have done part of the work, so a mutation must be
 # reconciled against remote state before a retry. It comes BEFORE any caller-controlled
@@ -303,6 +306,10 @@ def _release_if_opened[T](release: Callable[[T], None], task: asyncio.Task[T]) -
         release(task.result())
 
 
+def _answered(entry: _ConnEntry, _task: asyncio.Task[Any]) -> None:
+    entry.abandoned -= 1
+
+
 class _ChannelOwner:
     """Closes a process channel whose caller left before it was handed over."""
 
@@ -364,6 +371,8 @@ class _ConnEntry:
     pins: int = 0
     # The server has opened a channel on it.
     served: bool = False
+    # Openings whose caller has left and which the server has not answered.
+    abandoned: int = 0
     # Another connection replaced it in the cache. The last holder closes it.
     retired: bool = False
 
@@ -723,7 +732,12 @@ class SshPool:
         own_future: asyncio.Future[Any] | None = None
         async with self._lock:
             entry = self._conns.get(key)
-            if entry is not None and entry.conn is not instead_of and not entry.conn.is_closed():
+            if (
+                entry is not None
+                and entry.conn is not instead_of
+                and entry.abandoned < _MAX_ABANDONED
+                and not entry.conn.is_closed()
+            ):
                 entry.last_used = time.monotonic()
                 return entry.conn
             other_future = self._pending.get(key)
@@ -838,12 +852,16 @@ class SshPool:
             task.exception()  # retrieved: the caller may be gone
 
     async def _own_open[T](
-        self, opening: Coroutine[Any, Any, T], release: Callable[[T], None]
+        self,
+        entry: _ConnEntry | None,
+        opening: Coroutine[Any, Any, T],
+        release: Callable[[T], None],
     ) -> T:
         """Open a channel in a task of its own, releasing it if the caller leaves.
 
         Cancelling an AsyncSSH channel open leaves the channel open with no owner
-        once the server confirms it.
+        once the server confirms it. A server that never answers keeps the task until the
+        connection ends, so ``connect`` replaces one that has too many of them.
         """
         task = asyncio.create_task(opening)
         self._opening.add(task)
@@ -854,6 +872,9 @@ class SshPool:
             return task.result()
         except BaseException:
             task.add_done_callback(partial(_release_if_opened, release))
+            if entry is not None and not task.done():
+                entry.abandoned += 1
+                task.add_done_callback(partial(_answered, entry))
             raise
 
     async def _create_process(
@@ -870,7 +891,7 @@ class SshPool:
             return proc
 
         try:
-            return await self._own_open(_open(), _terminate_and_close)
+            return await self._own_open(entry, _open(), _terminate_and_close)
         except BaseException:
             owner.abandon()
             raise
@@ -1026,7 +1047,7 @@ class SshPool:
             # With timeout=0 a transfer is bounded only by keepalive, so the connection
             # stays pinned: it must not be idle-evicted mid-transfer.
             client = conn.start_sftp_client()
-            sftp = await self._own_open(client.__aenter__(), _abort_sftp)
+            sftp = await self._own_open(entry, client.__aenter__(), _abort_sftp)
             if entry is not None:
                 entry.served = True
             move = sftp.put if upload else sftp.get
@@ -1160,7 +1181,7 @@ class SshPool:
         try:
             fid = gen_id("fwd")
             # Closed again if it opens after the caller has left: no forward id names it.
-            listener = await self._own_open(_listen(), lambda late: late.close())
+            listener = await self._own_open(entry, _listen(), lambda late: late.close())
             name = {"L": "local", "R": "remote", "D": "dynamic"}[kind]
             to = "socks" if kind == "D" else f"{dhost}:{dport}"
             handle = ForwardHandle(fid, name, spec, listener.get_port(), to, listener, entry)
