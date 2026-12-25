@@ -139,7 +139,7 @@ documentation, instruction files and tests of the documentation. The high findin
 and the edge installer were then fixed, together with A24-S8, A24-S11 to A24-S21 and A24-C10. No
 workflow or repository setting changed. The open findings of the pass are the `A24-*` rows above.
 
-Closed in the pass (#340):
+Closed in the pass (#340, and #342 for A24-S21):
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|
