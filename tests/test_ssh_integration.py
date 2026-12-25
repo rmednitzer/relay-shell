@@ -411,18 +411,23 @@ async def test_ssh_accept_new_persists_host_key(
         await pool.close_all()
 
 
-async def test_ssh_strict_mode_resolves_known_hosts_path(tmp_path: Path) -> None:
-    """strict mode reports the known_hosts file path through _known_hosts_arg."""
+async def test_ssh_strict_mode_reads_known_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """strict verifies against the account's file and refuses without one."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     pool = _pool(tmp_path)
     try:
-        arg = pool._known_hosts_arg("strict")
-        assert isinstance(arg, str)
-        assert arg.endswith("known_hosts")
-        # ignore never verifies; accept-new verifies only hosts it has seen
-        # before (known=True), so a first contact is the only unverified one.
-        assert pool._known_hosts_arg("ignore") is None
-        assert pool._known_hosts_arg("accept-new") is None
-        assert pool._known_hosts_arg("accept-new", known=True) == arg
+        with pytest.raises(FileNotFoundError, match="known_hosts"):
+            await pool._known_hosts_arg("strict", "h")
+        (tmp_path / ".ssh").mkdir()
+        (tmp_path / ".ssh" / "known_hosts").write_text("h ssh-ed25519 x\n", encoding="utf-8")
+        known = await pool._known_hosts_arg("strict", "h")
+        assert known is not None and known.has_entry("h", 22)
+        # ignore never verifies; accept-new reads the file in _connect_accept_new.
+        assert await pool._known_hosts_arg("ignore", "h") is None
+        with pytest.raises(ValueError, match="known_hosts must be one of"):
+            await pool._known_hosts_arg("yes", "h")
     finally:
         await pool.close_all()
 
@@ -516,6 +521,8 @@ async def test_close_forward_swallows_listener_close_exception(
         msg = await pool.close_forward(handle.id)
         assert "closed forward" in msg
         assert pool.forward_count() == 0
+        await asyncio.gather(*pool._opening)
+        assert handle.entry is not None and handle.entry.pins == 0  # it can be closed as idle
     finally:
         await pool.close_all()
 
@@ -786,24 +793,27 @@ async def test_accept_new_reconnects_to_a_known_host_unchanged(
         await server.wait_closed()
 
 
-def test_host_is_known_fails_closed_on_an_unparsable_file(tmp_path: Path) -> None:
-    from relay_shell.sshpool import _host_is_known
+def test_known_hosts_snapshot_fails_closed_on_an_unparsable_file(tmp_path: Path) -> None:
+    from relay_shell.sshpool import _read_known_hosts
 
-    assert _host_is_known(str(tmp_path / "absent"), "h", 22) is False
+    assert _read_known_hosts(str(tmp_path / "absent"), "h").has_entry("h", 22) is False
     other = tmp_path / "other"
     other.write_text("another ssh-ed25519 !!!not-base64!!!\n", encoding="utf-8")
-    assert _host_is_known(str(other), "h", 22) is False  # a corrupt entry for a different host
-    # A corrupt entry for *this* host, an undecodable file, and a malformed line
-    # must all read as "known" so the strict path refuses rather than trusting.
+    # A corrupt entry for a different host.
+    assert _read_known_hosts(str(other), "h").has_entry("h", 22) is False
+    # A corrupt entry for *this* host reads as "known", so no key is accepted for it.
+    # An undecodable file and a malformed line refuse the connection.
     corrupt = tmp_path / "corrupt"
     corrupt.write_text("h ssh-ed25519 !!!not-base64!!!\n", encoding="utf-8")
-    assert _host_is_known(str(corrupt), "h", 22) is True
+    assert _read_known_hosts(str(corrupt), "h").has_entry("h", 22) is True
     binary = tmp_path / "binary"
     binary.write_bytes(b"\xff\xfe\x00garbage\n")
-    assert _host_is_known(str(binary), "h", 22) is True
+    with pytest.raises(ValueError):
+        _read_known_hosts(str(binary), "h")
     short = tmp_path / "short"
     short.write_text("h\n", encoding="utf-8")
-    assert _host_is_known(str(short), "h", 22) is True
+    with pytest.raises(ValueError, match="Invalid known hosts entry"):
+        _read_known_hosts(str(short), "h")
 
 
 async def test_cache_does_not_reuse_a_connection_across_verification_modes(

@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
-from typing import Any
 
 import asyncssh
 import pytest
@@ -48,6 +47,9 @@ class _Conn:
 
     def close(self) -> None:
         self._closed = True
+
+    async def create_session(self, _factory: object, *a: object, **k: object) -> tuple[None, _Proc]:
+        return None, await self.create_process(*a, **k)
 
     async def create_process(self, *_a: object, **_k: object) -> _Proc:
         return self.proc
@@ -219,7 +221,6 @@ async def test_open_process_cancel_after_create_process_closes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conn = _Conn()
-    gate = asyncio.Event()
     created = asyncio.Event()
 
     async def slow_create(*_a: object, **_k: object) -> _Proc:
@@ -235,23 +236,15 @@ async def test_open_process_cancel_after_create_process_closes_it(
     pool = _pool(tmp_path)
     await pool.connect("h1.example")
 
-    real_pin = pool._pin
-
-    async def blocked_pin(c: Any) -> Any:
-        gate.set()
-        await asyncio.sleep(3600)
-        return await real_pin(c)
-
-    pool._pin = blocked_pin  # type: ignore[method-assign]
     task = asyncio.ensure_future(
         pool.open_process("h1.example", command="", cols=80, rows=24, connect_kwargs=_CK)
     )
-    await gate.wait()
-    assert created.is_set()
+    await created.wait()  # the process exists, and no transport owns it yet
     task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await task
     assert conn.proc.closed, "the opened remote process must be closed on cancellation"
+    assert [entry.pins for entry in pool._conns.values()] == [0]
 
 
 async def test_add_forward_cancelled_before_tracking_closes_listener(
