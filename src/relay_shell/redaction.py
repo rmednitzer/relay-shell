@@ -47,19 +47,64 @@ Each pattern ends a bare value where the shell would end the word, and :func:`re
 also lexes the text (quotes, escapes, ``$(...)``, backticks, comments, here-documents)
 and cuts every match at the first character that is live shell syntax at that position:
 an unquoted ``;`` ``&`` ``|`` ``<`` ``>`` ``(`` ``)`` backtick, newline or tab, or a
-``$(`` or backtick inside double quotes. Whatever follows the cut is kept verbatim and
+``$(``, ``${ `` or backtick inside double quotes. Whatever follows the cut is kept verbatim and
 scanned again, and a value with nothing secret before the cut (``--password
 "$(cat f)"``) is left as it is. A private-key block that spans an unquoted newline is
 replaced line by line, so its line structure stays visible. The cost is that an
 unquoted secret containing one of those characters is cut there and its tail recorded.
+
+A value stands on the line of its keyword (v22): ``TOKEN=`` at the end of a line does not
+take the first word of the next one, which is a command. A line that a backslash continues
+is one line, so an option on its second part is found. If the backslash separates a value
+from its own option, only some of the rules find the value.
+
+A value is not the command either (v22). Behind an assignment or a redirect a shell looks
+for the command, so the next word is none of ``TOKEN= reboot``, ``x=token: reboot`` and
+``>token: reboot``, and in ``TOKEN="" gh api "x"`` the second quote opens no value. Outside
+quotes a value ends at the first blank, a header value behind its credential. ``stdin`` and
+here-documents can be YAML or an environment file, where ``x=token: abc`` holds a value.
+There, and in quotes, only the forms with ``TOKEN=`` are kept apart.
+
+In text typed into a session (``data``) a control character is a key (v22). The terminal or
+line editor acts on Backspace, Ctrl-U or Ctrl-C before a shell sees the quote around it. So
+a key ends a value even inside quotes, and what follows counts as unquoted, because the key
+can have removed a quote. Only Ctrl-C, Ctrl-U and the marks of a paste at the start of a
+line leave the reading as it is. A carriage return is the Enter key. A password typed with a
+correction in it is cut there too. In a command line or script, which no terminal reads,
+these are ordinary characters. A ``stdin`` that holds one is read both ways: ``ssh -tt``
+passes it to a terminal. A CRLF there is only the end of a line.
+
+The command in a pair of backticks is read as the shell gets it that runs it, without the
+backslashes that the outer one removes (v22). Behind a single backtick nothing runs, unless
+more is typed, so a command or script goes on there as if it were an ordinary character. In
+PowerShell it is one, but two in different strings count as a pair, and a quoted secret
+between them is cut at a blank. An interactive ``zsh`` runs what follows a ``#``, so a typed
+comment is read as ordinary text. If the redactor cannot close it (an open quote or backtick,
+``<<``, a trailing backslash, a backslash inside quotes or backticks, or ``$(`` inside double
+quotes), nothing behind it counts as quoted.
+
+``${ command; }`` runs a command in ``bash`` 5.3 (v22). Older shells find another end for some
+of these. If that changes which quotes count, or if only a parser can tell where the command
+ends, nothing behind it counts as quoted. In ``stdin`` it can be a part of a file for another
+program, so it ends no value there. ``$$`` is the process ID, and its second character starts
+no command, but a value ends at ``$$(`` as well: in a Makefile that is a substitution.
+
+The same holds wherever ``bash``, ``dash``, ``zsh``, ``ksh`` and ``mksh`` do not agree on which
+quotes are a pair (v22), for example behind a quote in ``"${x#...}"`` or in ``(( ))`` that is not
+a part of a plain string, or behind a ``case`` in ``$( )``. A marker there could cover a command
+that one of them runs. ADR 0015 (SC-17) lists these places.
+
+The text is read once. A marker can cover a ``#`` or a quote, so what is left keeps its
+reading for the rules that follow.
 
 That lexing applies only to text a shell runs (:data:`SHELL_FIELDS`: ``command``,
 ``script``, ``stdin`` and session ``data``; a ``shell_script`` with a non-shell
 interpreter is excluded by the server). Every other argument is literal data that no
 shell parses (``env_json`` is parsed as JSON and copied into the environment), so
 characters such as ``$(`` or ``;`` in it are not syntax and a matched value is replaced
-whole: ``{"PASSWORD": "$(x)"}`` loses ``$(x)``. ``redact(text)`` lexes by default;
-``shell=False`` gives the plain rules.
+whole: ``{"PASSWORD": "$(x)"}`` loses ``$(x)``. In ``env_json`` a value ends with its JSON
+string (v22), so ``{"TOKEN": "", "PATH": "/x"}`` still shows the second variable.
+``redact(text)`` lexes by default; ``shell=False`` gives the plain rules.
 
 The compiled regex tables live in :mod:`relay_shell.patterns`.
 """
@@ -67,8 +112,11 @@ The compiled regex tables live in :mod:`relay_shell.patterns`.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import zip_longest
 from typing import Any
 
 from . import patterns
@@ -126,7 +174,7 @@ _WHOLE_MATCH_HINTS = (
     "discord",
 )
 
-# --- Shell lexing (v19) ---------------------------------------------------------------
+# --- Shell lexing (v19, v22) ----------------------------------------------------------
 #
 # Per character: _LIVE where shell syntax acts (top level, inside `$(...)`, backticks or
 # a subshell; here-document bodies count as live, since `bash <<EOF` runs them), _DQ
@@ -134,121 +182,729 @@ _WHOLE_MATCH_HINTS = (
 # (single quotes, `$'...'`, escaped characters, comments). The lexer is linear: it jumps
 # between special characters with compiled searches.
 _LIVE, _DQ, _DATA = 0, 1, 2
-_LIVE_SPECIAL = re.compile(r"[\\'\"$#<()`\n]")
-_DQ_SPECIAL = re.compile(r"[\\\"$`]")
-_ANSI_C_BODY = re.compile(r"(?:[^'\\]|\\.)*'?", re.DOTALL)
-_HEREDOC_WORD = re.compile(r"""(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;&|<>()'"`]+))""")
-_COMMENT_START_AFTER = frozenset(" \t\n;&|()<>")
-# Characters that may end a span when live; `$` only as the start of `$(`.
-_STRUCTURE = re.compile(r"[;&|<>()`\n\t]|\$\(")
-_WORD_BREAK = re.compile(r"[ ;&|<>()`\n\t]|\$(?=\()")
+# Keys in typed text: a terminal acts on them (Ctrl-C, Ctrl-U, Backspace, Esc) before a shell
+# sees the line. Behind one everything stays _LIVE, because it can have removed an opening
+# or a closing quote. Only _CLEARS_LINE (Ctrl-C, Ctrl-U, the marks of a paste) at the start
+# of a line leaves the reading as it is.
+_KEYS = r"\x00-\x08\x0b\x0c\x0e-\x1f\x7f"
+_KEY = re.compile(f"[{_KEYS}]")
+_KEY_OR_ENTER = re.compile(f"[\r{_KEYS}]")
+_KEY_OR_LONE_CR = re.compile(f"[{_KEYS}]|\r(?!\n)")  # CRLF is how a file can end its lines
+_CLEARS_LINE = re.compile(r"[\x03\x15]|\x1b\[20[01]~")
+_LIVE_SPECIAL = re.compile(rf"\\(?![{_KEYS}])|['\"$#<()}}`\n{_KEYS}]")
+_DQ_SPECIAL = re.compile(rf"\\(?![{_KEYS}])|['\"$}}`{_KEYS}]|[<>](?=(?:\\\n)*\()")
+# The rest of `$'...'` (ANSI-C quoting).
+_ANSI_C = re.compile(r"(?P<quote>(?:\\\n)*')(?:[^'\\]|\\.)*+'?", re.DOTALL)
+# Behind a `$`: the second one of the process ID, the start of a substitution, or that of the
+# `${ command; }` that bash 5.3 runs.
+_PID = re.compile(r"(?:\\\n)*\$")
+_OPENS = re.compile(r"(?:\\\n)*\(")
+_FUNCTION = re.compile(r"(?:\\\n)*\{(?:\\\n)*[ \t\n|]")
+# One made of plain words and strings. Every shell that reads such a text ends it at the same `}`.
+_PLAIN_FUNCTION = re.compile(
+    rf"""\{{[ \t\n|]((?:[\w \t\n;./:=,+@%^~*?|&-]|\$\w|\$\{{\w+\}}|'[^'"\\`$}}\n{_KEYS}]*'"""
+    rf"""|"(?:[^"'\\`$}}\n{_KEYS}]|\$\w|\$\{{\w+\}})*")*+)\}}"""
+)
+# A shell finds the second backtick before it reads what stands between the two, and it
+# removes these backslashes there.
+_BACKTICKS = re.compile(rf"`(?:[^`\\{_KEYS}]|\\[^{_KEYS}])*+`")
+_BRACE = re.compile(r"(?:\\\n)*\{")
+# The rest of a `$((...))` on one line with names, numbers, operators and plain expansions. A
+# `<<` is a shift there for every shell.
+_TERM = (
+    r"(?:[\w \t\[\]+*/%&|^~!?:=,.<>-]|(?<=\w)#|\$[\w#]"
+    r"|\$\{#?\w++(?:\[[\w@*]++\])?(?::?[-+=?]\w*+)?\}|\$\([\w \t%+./:=-]*+\))"
+)
+_ARITHMETIC = re.compile(rf"\((?:{_TERM}|\((?:{_TERM}|\({_TERM}*+\))*+\))*+\)\)")
+# Behind the brace of `${x"y"}`, `${x:"y"}` and `${x$(y)}`: a quote or an expansion where the
+# operator belongs. It makes no difference if everything up to the last brace is plain.
+_JOINS = r"(?:\\\n)*+"  # lines that a backslash continues
+_MALFORMED = re.compile(
+    rf"{_JOINS}(?:[!@*#?$-]|(?:\w|\\\n)*+)(?!(?:{_TERM}|\$\({_ARITHMETIC.pattern})*+\}})"
+    rf"""{_JOINS}:?{_JOINS}(?:["'`]|\\(?!\n)|\$[({{])"""
+)
+# A string in `"${x#"$y"}"` that every shell reads in the same way. `"${x#"${x%% *}"}"` has one.
+_PLAIN_STRING = re.compile(
+    r"""'[^'"$`\\{}\n]*'|"(?:[^"$`\\{}\n]|\$(?:\w++|[@*])"""
+    r"""|\$\{\w++(?:\[[\w@*]++\])?(?:(?:##?|%%?)[^'"$`\\{}()<>\n]*+)?\})*+\""""
+)
+_CASE = re.compile(r"(?<![\w-])c(?:\\\n)*a(?:\\\n)*s(?:\\\n)*e(?=[ \t\n\\])")
+# In a here-document: a character that a backslash quotes, the process ID, or the start of a
+# command or of a value.
+_COMMAND_START = re.compile(r"\\.|`|\$(?:\\\n)*[$({]", re.DOTALL)
+# A `${...}` that ends at its first `}`, which `${x:}` does not.
+_PLAIN_VALUE = r"""\$\{(?!(?:\w*+|\W):\})[^'"$`\\{}]*+\}"""
+# One with an operator behind which a shell reads on as usual: strings, escapes, other values. A
+# command and a single quote do not belong to it.
+_HELD = rf"""[^'"$`\\{{}}]|\\.|\$(?:\$|(?![({{'"`\\]))|\$\({_ARITHMETIC.pattern}|{_PLAIN_VALUE}"""
+_VALUE = (
+    r"\$\{\w++(?:\[[\w@*]++\])?(?::?[-+=?]|[#%/^,]|:(?=[\w \t]))"
+    rf"""(?:{_HELD}|"(?:{_HELD})*+")*+\}}|{_PLAIN_VALUE}"""
+)
+# Such a value, or the start of one in which single quotes are plain text.
+_VALUE_START = re.compile(rf"{_VALUE}|\$\{{\w++:?[-+=?]", re.DOTALL)
+# One step in a `$(...)` that a here-document holds, outside and inside double quotes. There is
+# none for a comment, another here-document, backticks and a `$'...'`.
+_EXPANSION = (
+    rf"{_VALUE}|\$\({_ARITHMETIC.pattern}|\$\((?!(?:\\\n)*\()"
+    r"""|\$(?:[$#]|(?![({'"`\\]))"""
+)
+_STEP = re.compile(
+    rf"""[\w \t\n;./:=,+@%^~*?!|&>{{}}\[\]-]++|(?<=\w)#|<(?!(?:\\\n)*[<(])|\\.|'[^']*+'|[()"]"""
+    rf"|{_EXPANSION}",
+    re.DOTALL,
+)
+_QUOTED_STEP = re.compile(rf"""[^"$`\\]++|\\.|"|\$(?=")|{_EXPANSION}""", re.DOTALL)
+_PARENTHESIS = re.compile(r"[()]")
+_BRACKET = re.compile(r"[\[\]]")
+_REMOVED = re.compile(r"\\([\\$`])")
+_REMOVED_IN_QUOTES = re.compile(r'\\([\\$`"])')
+_HEREDOC_WORD = re.compile(  # as far as every shell reads it in the same way
+    rf"""(-?)[ \t]*((?:'[^'\n{_KEYS}]*'|"[^"$`\\\n{_KEYS}]*"|\\[^\n{_KEYS}]|\$(?![('"{{])"""
+    rf"""|[^ \t\n;&|<>()'"`\\${_KEYS}])++)(?=[ \t\n;&|<>()]|\Z)"""
+)
+_QUOTING = re.compile(r"""\\(.)|['"]""")
+_QUOTES = re.compile("[\"']")
+_COMMENT_START_AFTER = re.compile(r"[ \t\n;&|()<>]")
+# A comment that leaves nothing open for a shell that runs it, as zsh does at its prompt.
+_CLOSED_COMMENT = re.compile(
+    rf"""(?:[^\\'"`<{_KEYS}]|<(?!<)|\\[^{_KEYS}]|'[^'\\{_KEYS}]*'"""
+    rf"""|"(?:[^"\\`${_KEYS}]|\$(?!\())*"|`[^`\\{_KEYS}]*`)*+"""
+)
+# A line that goes on in the next one, where quotes are not read: no comment and no key in it.
+_CONTINUED = re.compile(rf"(?m)^(?!(?:.*[ \t;&|()<>`])?#)(?:[^\\\n{_KEYS}]|\\[^\n{_KEYS}])*+\\\n")
+_JOINED = re.compile(r"\\\n")
+# Characters that may end a span when live, or in any case if they are such a key; `$`
+# only as the start of `$(` or `${ `.
+_STRUCTURE = re.compile(rf"[;&|<>()`\n\t{_KEYS}]|\${_OPENS.pattern}|\${_FUNCTION.pattern}")
+_COMMAND_END = re.compile(rf"[;&|<>()`\n]|\$(?={_OPENS.pattern})")
+_WORD_BREAK = re.compile(r"[ \t\n]")
+_BLANK = re.compile(r"[ \t]")
+_LINE_END = re.compile(r"\n")
+_WORD_EDGE = re.compile(rf"[ \t\n;&|<>()`{_KEYS}]")
+# A word behind which the shell still looks for the command: `NAME=`, `NAME+=` or `NAME[i]=`,
+# also behind an option (`--setenv=NAME=x`); the end of a word that began inside brackets
+# (`a[1 + 1]=x`, `x=${y:-a b}c`); an option with an empty value (`--token=`). `$x= "y"` is
+# PowerShell.
+_ASSIGNMENT = re.compile(
+    r"(?:\\\n)*(?:--?(?:[\w-]|\\\n)++=)?[A-Za-z_](?:\w|\\\n)*+(?:\[[^\]\n]*\])?(?:\\\n)*\+?="
+    r"|[^\[\]{}]*[\]}](?!\Z)"
+    r"|[^$](?s:.*)[\w-]=\Z"
+)
+_SETS = re.compile(r"[=<>\]}]")  # no assignment and no redirect is without one of these
+
+_Spans = list[tuple[int, int]]
+_Edits = list[tuple[int, int, str]]  # in order: text[start:end] becomes the string
 
 
-def _shell_states(text: str) -> bytearray:
-    """Classify each character of ``text`` as live shell syntax, double-quoted or data."""
+@dataclass(slots=True)
+class _Reading:
+    """How a shell reads a text: what quotes cover, and where a command can follow a word."""
+
+    lines: str  # the text as it gets there
+    states: bytearray
+    bodies: _Spans  # here-documents
+    commands: set[int]  # ends of the words behind which a command can stand
+
+    def in_body(self, pos: int) -> bool:
+        """Whether ``pos`` is inside a here-document."""
+        return _inside(self.bodies, pos)
+
+    def edited(self, edits: _Edits) -> _Reading:
+        """Return the reading after ``edits``, in which the rest of the text means the same."""
+        states = bytearray()
+        pos = 0
+        for start, end, new in edits:
+            states += self.states[pos:start] + self.states[start : start + 1] * len(new)
+            pos = end
+        states += self.states[pos:]
+        moved = _moved_by(edits)
+        return _Reading(
+            _edited(self.lines, edits),
+            states,
+            [(moved(start), moved(end)) for start, end in self.bodies],
+            {moved(end) for end in self.commands},
+        )
+
+
+def _inside(spans: _Spans, pos: int) -> bool:
+    """Whether ``pos`` is in one of the ``spans``, which are in order."""
+    k = bisect_left(spans, (pos + 1, 0))
+    return k > 0 and pos < spans[k - 1][1]
+
+
+def _moved_by(edits: _Edits) -> Callable[[int], int]:
+    """Return the function from an index before ``edits`` to the same place after them."""
+    ends = [0]
+    shifts = [0]
+    for start, end, new in edits:
+        ends.append(end)
+        shifts.append(shifts[-1] + len(new) - (end - start))
+    return lambda index: index + shifts[bisect_right(ends, index) - 1]
+
+
+def _edited(text: str, edits: _Edits) -> str:
+    out: list[str] = []
+    pos = 0
+    for start, end, new in edits:
+        out += (text[pos:start], new)
+        pos = end
+    return "".join((*out, text[pos:]))
+
+
+def _mark_data(text: str, states: bytearray, start: int, end: int) -> int:
+    """Mark ``text[start:end]`` as data, up to the first key in it. Return its place, else -1."""
+    key = _KEY.search(text, start, end)
+    if key:
+        end = key.start()
+    states[start:end] = bytes([_DATA]) * (end - start)
+    return end if key else -1
+
+
+def _plain_function_end(text: str, pos: int) -> int:
+    """Return where the command in braces at ``pos`` ends, or -1 if only a parser can tell.
+
+    A `}` ends it where a command could start. Elsewhere it is an argument or, in a `case`, a
+    pattern. The other ways to hide one need a character that a plain command does not have.
+    """
+    m = _PLAIN_FUNCTION.match(text, pos)
+    if not m or "case" in m[1]:
+        return -1
+    commands = m[1].rstrip(" \t\n")
+    return m.end() if commands.endswith(";") or "\n" in m[1][len(commands) :] else -1
+
+
+def _goes_on_from(text: str, states: bytearray, pos: int) -> int:
+    """Return where the text before ``pos`` ends, without the line breaks that join the two."""
+    while pos > 1 and text[pos - 1] == "\n" and states[pos - 1] == _DATA:
+        pos -= 2
+    return pos
+
+
+def _starts_word(text: str, states: bytearray, pos: int) -> bool:
+    """Whether a word starts at ``pos``, so that a ``#`` there makes a comment."""
+    pos = _goes_on_from(text, states, pos)
+    return pos == 0 or (
+        states[pos - 1] != _DATA and _COMMENT_START_AFTER.match(text, pos - 1) is not None
+    )
+
+
+def _closes_more(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]`` has a `)` for a parenthesis that opens before it."""
+    level = 0
+    for m in _PARENTHESIS.finditer(text, start, end):
+        level += 1 if m[0] == "(" else -1
+        if level < 0:
+            return True
+    return False
+
+
+class _Subscripts:
+    """Tells whether an ``a[...]`` or ``$[...]`` is open, asked at one place after the other."""
+
+    def __init__(self, text: str, states: bytearray, bodies: _Spans) -> None:
+        self._text, self._states, self._bodies = text, states, bodies
+        self._left = [m.start() for m in _BRACKET.finditer(text)][::-1]
+        self._open: list[bool] = []  # each `[` that is open, and whether it is one of these
+        self._count = 0
+
+    def open_at(self, pos: int) -> bool:
+        """Whether one is open at ``pos``."""
+        text = self._text
+        while self._left and self._left[-1] < pos:
+            at = self._left.pop()
+            if self._states[at] != _LIVE or _inside(self._bodies, at):
+                continue
+            if text[at] == "[":
+                last = _goes_on_from(text, self._states, at) - 1
+                self._open.append(last >= 0 and (text[last] in "$_]" or text[last].isalnum()))
+                self._count += self._open[-1]
+            elif self._open:
+                self._count -= self._open.pop()
+        return self._count > 0
+
+
+def _substitution_end(text: str, pos: int, end: int) -> int:
+    """Return where the `$(...)` or `$((...))` at ``pos`` ends, -1 if that is not certain."""
+    start = pos
+    stack: list[str] = []  # what closes each open parenthesis and string
+    while True:
+        quoted = bool(stack) and stack[-1] == '"'
+        step = (_QUOTED_STEP if quoted else _STEP).match(text, pos, end)
+        if not step:
+            return -1
+        pos = step.end()
+        if stack and step[0] == stack[-1]:
+            stack.pop()
+        elif step[0] == '"':
+            stack.append('"')
+        elif step[0] == "$(" or (step[0] == "(" and not quoted):
+            stack.append(")")
+        if not stack:
+            # A `)` can end a pattern of `case`.
+            return -1 if _CASE.search(text, start, pos) else pos
+
+
+def _no_open_command(text: str, pos: int, end: int) -> bool:
+    """Whether each command in the here-document ``text[pos:end]`` is certain to end in it."""
+    while m := _COMMAND_START.search(text, pos, end):
+        start, pos = m.start(), m.end()
+        if m[0][0] == "\\" or m[0][-1] == "$":
+            continue
+        if m[0][-1] == "(":
+            pos = _substitution_end(text, start, end)
+        else:
+            found = (_BACKTICKS if m[0] == "`" else _VALUE_START).match(text, start, end)
+            pos = found.end() if found else -1
+        if pos < 0:
+            return False
+    return True
+
+
+def _body_end(text: str, pos: int, word: str, strip_tabs: bool) -> int:
+    """Return where the here-document at ``pos`` ends, whose delimiter is written as ``word``.
+
+    Return -1 where shells do not agree on it: if a line that a backslash continues has a part
+    in the end, or if a command in the document can be open there. A plain ``sh`` reads that
+    command first.
+    """
+    delim = _QUOTING.sub(r"\1", word)
+    start = pos
+    before = ""  # the part of the line that stands on the ones before
+    joined = False
+    while pos < len(text):
+        end = text.find("\n", pos)
+        end = len(text) if end < 0 else end
+        line = text[pos:end].lstrip("\t") if strip_tabs else text[pos:end]
+        if line == delim or (joined and before + line == delim):
+            certain = not joined and (delim != word or _no_open_command(text, start, pos))
+            return min(end + 1, len(text)) if certain else -1
+        pos = min(end + 1, len(text))
+        joined = delim == word and (len(line) - len(line.rstrip("\\"))) % 2 == 1
+        before = (before + line[:-1])[: len(delim) + 1] if joined else ""
+    return pos
+
+
+def _lex(
+    text: str, states: bytearray, bodies: _Spans, inner: _Spans, typed: bool, script: bool
+) -> int:
+    """Mark in ``states`` what quotes, escapes and comments cover.
+
+    List the here-documents in ``bodies`` and the commands in backticks in ``inner``, which are
+    not read here. Return where the reading ends: at the first place behind which it is not
+    certain what counts as quoted, else at the end of the text.
+    """
     n = len(text)
-    states = bytearray(n)  # every character starts _LIVE
-    stack: list[str] = []  # open contexts: "(", "$(", "`" (live) and '"' (double quote)
+    # The open contexts: '"' (double quote) and, live, "(" and "$(" (also `<(`). Another "(" is
+    # added to both parentheses of `((` and to those in it: it may be arithmetic.
+    stack: list[str] = []
+    opened: list[int] = []  # where each of them starts
+    depth = 0  # number of `$(` in `stack`
+    braces: list[int] = []  # length of `stack` at each open `${`
+    cases = [m.start() for m in _CASE.finditer(text)][::-1]  # the ones not looked at yet
+    case = -1  # the last one that can be a command
     heredocs: list[tuple[str, bool]] = []
+    places: set[int] = set()  # the `depth` where they start, -1 for a doubtful one
+    subscripts = _Subscripts(text, states, bodies)
+    fresh = 0  # start of the line, or the end of a key that cleared it
+    closed = 0  # end of the last typed comment that leaves nothing open
+    glued = -1  # end of the last one: a `#` there is a part of its word
+    doubt = -1  # end of a `(...)` in a word: a `#` there may be a part of it
     i = 0
     while i < n:
-        if stack and stack[-1] == '"':
-            m = _DQ_SPECIAL.search(text, i)
-            j = m.start() if m else n
-            states[i:j] = bytes([_DQ]) * (j - i)
-            if m is None:
-                break
-            c = text[j]
-            states[j] = _DQ
-            if c == "\\":
-                states[j : j + 2] = bytes([_DATA]) * len(states[j : j + 2])
-                i = j + 2
-            elif c == '"':
-                stack.pop()
-                i = j + 1
-            elif c == "`":
-                stack.append("`")
-                i = j + 1
-            elif text.startswith("(", j + 1):  # `$(`
-                states[j + 1] = _DQ
-                stack.append("$(")
-                i = j + 2
-            else:
-                i = j + 1
-            continue
-        m = _LIVE_SPECIAL.search(text, i)
+        quoted = bool(stack) and stack[-1] == '"'
+        param = bool(braces) and braces[-1] == len(stack)  # directly in `${...}`
+        m = (_DQ_SPECIAL if quoted else _LIVE_SPECIAL).search(text, i)
+        j = m.start() if m else n
+        if quoted:
+            states[i : j + 1] = bytes([_DQ]) * (min(j + 1, n) - i)
         if m is None:
             break
-        j = m.start()
         c = text[j]
         i = j + 1
-        if c == "\\":
-            states[j : j + 2] = bytes([_DATA]) * len(states[j : j + 2])
-            i = j + 2
-        elif c == "'":
-            k = text.find("'", j + 1)
-            k = n - 1 if k < 0 else k
-            states[j : k + 1] = bytes([_DATA]) * (k + 1 - j)
-            i = k + 1
+        if c in "\"'" and ((quoted and param) or (stack and stack[-1].endswith("(("))):
+            plain = _PLAIN_STRING.match(text, j)
+            if not plain or (not quoted and _PARENTHESIS.search(plain[0])):
+                return j  # `"${x#'"'}"`, `((1 ' ))`: it is not certain which quotes are a pair
+            i = plain.end()
+            states[j:i] = bytes([_DQ]) * (i - j)
+        elif quoted and c in "<>":
+            if param:  # bash runs the `<(...)` in `"${x#<(...)}"`
+                states[j] = _LIVE
+                return j
+        elif quoted and c in "\"'":
+            if c == '"':
+                stack.pop()
+                opened.pop()
+        elif c == "\\":
+            i = min(j + 2, n)
+            states[j:i] = bytes([_DATA]) * (i - j)
         elif c == '"':
             stack.append('"')
-        elif c == "$":
-            if text.startswith("'", j + 1):  # $'...' (ANSI-C quoting)
-                body = _ANSI_C_BODY.match(text, j + 2)
-                k = body.end() if body else j + 2
-                states[j:k] = bytes([_DATA]) * (k - j)
-                i = k
-            elif text.startswith("(", j + 1):
-                stack.append("$(")
-                i = j + 2
-        elif c == "(":
-            stack.append("(")
-        elif c == ")":
-            if stack and stack[-1] in ("(", "$("):
-                stack.pop()
+            opened.append(j)
         elif c == "`":
-            if stack and stack[-1] == "`":
-                stack.pop()
-            else:
-                stack.append("`")
+            if pair := _BACKTICKS.match(text, j):
+                i = pair.end()
+                states[i - 1] = states[j]
+                inner.append((j + 1, i - 1))
+            elif typed:  # the second one can follow in another call
+                until = _KEY.search(text, i)
+                stop = until.start() if until else n
+                inner.append((i, stop))
+                return stop
+            # Else nothing behind it runs. In PowerShell it is an escape, so the quotes count.
+        elif c == "$":
+            if quoted and text.startswith("\\\n", i):
+                return j  # zsh and ksh do not join these two lines
+            if pid := _PID.match(text, i):  # no `$(` or `${ ` starts with the second one
+                i = pid.end()
+                states[j + 1 : i] = bytes([_DATA]) * (i - j - 1)
+                if _OPENS.match(text, i):  # but for `make` one does, so a value ends there
+                    states[i - 1] = states[j]
+            if not quoted and (body := _ANSI_C.match(text, i)):  # $'...'
+                first = text.find("'", body.end("quote")) + 1 or n
+                i = body.end()
+                if i != first or (stack and stack[-1].endswith("((")):
+                    return j  # a plain `sh` ends the string at its first quote
+                if (key := _mark_data(text, states, j, i)) >= 0:
+                    return key
+            elif pid:
+                continue
+            elif opens := _OPENS.match(text, i):
+                i = opens.end()
+                states[j + 1 : i - 1] = bytes([_DATA]) * (i - j - 2)
+                if arithmetic := _ARITHMETIC.match(text, i):
+                    i = glued = arithmetic.end()
+                    continue
+                stack.append("$(")
+                opened.append(j)
+                depth += 1
+            elif script and _FUNCTION.match(text, i):
+                states[j] = _LIVE
+                end = _plain_function_end(text, i)
+                if end < 0:
+                    return j  # it is not certain where it ends
+                inside = bytearray(end - i)
+                _lex(text[i:end], inside, [], [], typed, script)
+                states[i:end] = inside
+                i = end
+            elif brace := _BRACE.match(text, i):
+                if _MALFORMED.match(text, brace.end()):
+                    return j  # a plain `sh` takes that for an operator
+                braces.append(len(stack))
+        elif c == "}":
+            if param:
+                braces.pop()
+        elif c == "'":
+            i = text.find("'", i) + 1 or n
+            if (key := _mark_data(text, states, j, i)) >= 0:
+                return key
+        elif c == "(":
+            before = _goes_on_from(text, states, j) - 1
+            process = before >= 0 and text[before] in "<>" and states[before] == _LIVE  # `<(...)`
+            if param and not process:
+                continue  # `${x%%(*}`
+            double = False
+            if stack and not process:
+                double = stack[-1].endswith("((")
+                if not double and text[before] == "(":
+                    stack[-1] += "("
+                    double = True
+            stack.append("$(" if process else "((" if double else "(")
+            opened.append(j)
+            depth += process
+        elif c == ")":
+            if param or not stack:
+                continue
+            start = opened.pop()
+            if stack.pop()[0] == "$":
+                while cases and cases[-1] < j:
+                    at = cases.pop()
+                    if states[at] == _LIVE and not _inside(bodies, at):
+                        case = at
+                if case > start:
+                    return j  # it can end a pattern of `case`, not the substitution
+                if depth in places:
+                    return j  # shells differ in where a document that starts in it is
+                glued = i
+                depth -= 1
+            elif not _starts_word(text, states, start):
+                doubt = i  # `a=(1)`, `@(a)` or `f()`
         elif c == "#":
-            if j == 0 or text[j - 1] in _COMMENT_START_AFTER:
-                k = text.find("\n", j)
-                k = n if k < 0 else k
-                states[j:k] = bytes([_DATA]) * (k - j)
-                i = k
+            if j == fresh and j and text[j - 1] != "\n":
+                return j  # behind a key: a comment, or a part of a word that is pasted
+            head = _goes_on_from(text, states, j)  # where the word of the `#` can start
+            if head != glued and _starts_word(text, states, head):
+                end = text.find("\n", j)
+                end = n if end < 0 else end
+                if braces or subscripts.open_at(j):
+                    return j  # `${x:- #}` and `a[ #]=1` have no comment
+                if not typed:
+                    double = bool(stack) and stack[-1].endswith("((")
+                    if double or head == doubt or (stack and _closes_more(text, j, end)):
+                        return j  # nor have `((a # b))` and `a=(1)#b`
+                    i = end
+                    states[j:i] = bytes([_DATA]) * (i - j)
+                elif j >= closed:  # read it as zsh does, if the next line is then the same
+                    comment = text[j:end]
+                    nested = stack and ("(" in comment or ")" in comment)
+                    if nested or "${" in comment or not _CLOSED_COMMENT.fullmatch(comment):
+                        return j
+                    closed = end
         elif c == "<":
-            if text.startswith("<<<", j):  # here-string, not a here-document
-                i = j + 3
-            elif text.startswith("<", j + 1):
-                word = _HEREDOC_WORD.match(text, j + 2)
-                if word:
-                    delim = (
-                        word.group(2) or word.group(3) or (word.group(4) or "").replace("\\", "")
-                    )
-                    if delim:
-                        heredocs.append((delim, bool(word.group(1))))
-                    i = word.end()
-                else:
-                    i = j + 2
-        elif c == "\n" and heredocs:
+            if text.startswith("<<", i):  # here-string, not a here-document
+                i += 2
+            elif text.startswith("<", i):
+                i += 1
+                word = _HEREDOC_WORD.match(text, i)
+                if braces or not word:  # `${x:-<<E}` has no here-document either
+                    return j
+                # A plain `sh` finds one in `((x<<2))` and in `a[x<<2]=1` too, where others shift.
+                shift = subscripts.open_at(j) or (bool(stack) and stack[-1].endswith("(("))
+                heredocs.append((word[2], bool(word[1])))
+                places.add(-1 if shift else depth)
+                i = word.end()
+                states[word.start(2) : i] = bytes([_DATA]) * len(word[2])
+        elif c == "\n":
+            fresh = i
+            if not heredocs:
+                continue
+            if braces or places != {depth}:
+                return j  # shells differ in where the document starts
             # Skip the bodies (left _LIVE, their quotes not parsed) up to each delimiter.
-            pos = j + 1
+            spans: _Spans = []
             for delim, strip_tabs in heredocs:
-                while pos < n:
-                    end = text.find("\n", pos)
-                    end = n if end < 0 else end
-                    line = text[pos:end]
-                    pos = end + 1
-                    if (line.lstrip("\t") if strip_tabs else line) == delim:
-                        break
+                end = _body_end(text, i, delim, strip_tabs)
+                if end < 0:
+                    return j
+                spans.append((i, end))
+                i = end
+            if _KEY.search(text, fresh, i):
+                return fresh
+            bodies.extend(spans)
             heredocs.clear()
-            i = pos
-    return states
+            places.clear()
+            fresh = i
+        else:  # a key
+            clears = _CLEARS_LINE.match(text, j)
+            if not clears or stack or text[fresh:j].strip(" \t"):
+                return j
+            i = fresh = clears.end()
+    return n
+
+
+def _before_commands(text: str, states: bytearray, skip: dict[int, int], stop: int) -> set[int]:
+    """Find where a word ends behind which a shell still looks for the command.
+
+    That is an assignment (``NAME=value``) or the target of a redirect. ``skip`` has the spans
+    that are not a part of this command, and ``stop`` is where the reading ends.
+    """
+    ends: set[int] = set()
+
+    def beyond(pos: int) -> int:
+        while (end := skip.get(pos, pos)) > pos:
+            pos = end
+        return pos
+
+    around: list[tuple[int, bool]] = []  # the word around each open `(`, and if it is a target
+    pos = word = beyond(0)  # start of the current word
+    target = False  # whether a redirect takes it
+    while m := _WORD_EDGE.search(text, pos, stop):
+        i, pos = m.start(), m.end()
+        c, state = m[0], states[i]
+        if c == "`" and state != _DATA:
+            pos = beyond(pos)
+            pos += text.startswith("`", pos)  # the word around it goes on
+            continue
+        if state != _LIVE:
+            continue
+        if c == ")" and around:
+            word, target = around.pop()
+            continue
+        if c == "(":
+            around.append((word, target))
+            target = False
+        elif c in " \t":
+            if i > word and (target or _ASSIGNMENT.match(text, word, i)):
+                ends.add(i)
+            target = target and i == word
+        elif c in "<>":
+            target = True
+        elif not (c in "&|" and i and text[i - 1] in "<>"):  # else `>&` or `>|`
+            target = False
+        word = pos = beyond(pos)
+    if stop < len(text):
+        ends.update(_perhaps_before_commands(text, stop))
+    return ends
+
+
+def _perhaps_before_commands(text: str, start: int) -> Iterator[int]:
+    """Find such words in ``text[start:]``, where no quote counts and each blank ends one.
+
+    One that starts anywhere can go on up to a word that has a quote like one before it, or
+    that follows a key, a substitution or an escape.
+    """
+    sign = _SETS.search(text)
+    first = sign.start() if sign else len(text)
+    before = set(_QUOTES.findall(text, first, start))
+    word = start
+    target = key = joined = False
+    for m in _WORD_EDGE.finditer(text, start):
+        i, c = m.start(), m[0]
+        if i > word:
+            quotes = set(_QUOTES.findall(text, max(word, first), i))
+            if (
+                target
+                or _ASSIGNMENT.match(text, word, i)
+                or (key and "=" in text[word:i])
+                or (first < word and (key or joined or quotes & before))
+            ):
+                yield i
+            before |= quotes
+            key = False
+        target = c in "<>" or (target and i == word)
+        last = text[i - 1] if i > start else ""
+        if _KEY.match(c):
+            key = True
+        elif c == "\n" and not _KEY.match(last):  # Ctrl-V can put a line end into the line
+            key = False
+        joined = last == "\\" or (c in ")`" and i > start)
+        word = m.end()
+
+
+def _read(text: str, typed: bool, script: bool) -> _Reading:
+    """Read ``text`` as a shell does, which gets it from a terminal if it is ``typed``."""
+    states = bytearray(len(text))  # every character starts _LIVE
+    bodies: _Spans = []
+    inner: _Spans = []
+    stop = _lex(text, states, bodies, inner, typed, script)
+    for start, end in (*bodies, (stop, len(text))):  # where no quote counts
+        for m in _CONTINUED.finditer(text, start, end):
+            states[m.end() - 1] = _DATA  # no line ends here
+    commands: set[int] = set()
+    if script and _SETS.search(text):
+        commands = _before_commands(text, states, dict((*bodies, *inner)), stop)
+    for start, end in inner:
+        command = _read_inner(text[start:end], states[start - 1] == _DQ, typed, script)
+        states[start:end] = command.states
+        bodies += ((start + first, start + last) for first, last in command.bodies)
+        commands.update(start + pos for pos in command.commands)
+    bodies.sort()
+    return _Reading(text, states, bodies, commands)
+
+
+def _read_inner(text: str, quoted: bool, typed: bool, script: bool) -> _Reading:
+    """Read a command in backticks as the shell gets it that runs it: with fewer backslashes."""
+    removed = _REMOVED_IN_QUOTES if quoted else _REMOVED
+    places = [m.start() - k for k, m in enumerate(removed.finditer(text))]
+    reading = _read(removed.sub(r"\1", text), typed, script)
+    return reading.edited([(pos, pos, "\\") for pos in places])
+
+
+@dataclass(frozen=True, slots=True)
+class _Source:
+    """What reads a text, which decides what is shell syntax in it."""
+
+    shell: bool = True  # a shell runs it, else it is data
+    json: bool = False  # data in strings, each of which means something of its own
+    typed: bool | None = None  # through a terminal; None: possibly (the `stdin` of `ssh -tt`)
+    script: bool = True  # False: it can as well be a file for another program (`stdin`)
+
+
+_LITERAL = _Source(shell=False, typed=False)
+_JSON = _Source(shell=False, typed=False, json=True)
+_JSON_STRING = re.compile(r'"((?:[^"\\]|\\.)*+)"?', re.DOTALL)
+_JSON_NUMBER = re.compile(r"(?<!')[\w.+-]*(?=[\s,\]}])")  # or a word, or nothing
+_FIELD_SOURCES = {
+    "command": _Source(typed=False),
+    "script": _Source(typed=False),
+    "stdin": _Source(script=False),
+    "data": _Source(typed=True),
+    "line": _Source(typed=True),
+}
+
+
+class _Text:
+    """One version of a text: what the rules search in it, and how a shell reads it.
+
+    In typed text CR is the Enter key and the other control characters are keys. In a script
+    each of them is an ordinary character. A text that holds one and may be either is read
+    both ways, and a value ends where one of the two ends it. Every view has the offsets of
+    ``text``.
+    """
+
+    def __init__(self, text: str, source: _Source) -> None:
+        self.text = text
+        self.source = source
+        key = _KEY_OR_ENTER if source.typed else _KEY_OR_LONE_CR
+        self.keys = source.typed is not False and key.search(text) is not None
+        typed = text.replace("\r", "\n")
+        script = _KEY_OR_ENTER.sub("~", text)
+        self.lines = typed if self.keys else script
+        self._ways = [(typed, True)] if source.typed or self.keys else []
+        if not source.typed:
+            self._ways.append((script, False))
+
+    @cached_property
+    def readings(self) -> list[_Reading]:
+        """Return how a shell reads the text, once for each way it may get it."""
+        return [_read(text, typed, self.source.script) for text, typed in self._ways]
+
+    def edited(self, edits: _Edits) -> _Text:
+        """Return the view after ``edits``. The rest is not read again.
+
+        A marker can cover a `#` or a quote, which a new reading would miss.
+        """
+        new = _Text(_edited(self.text, edits), self.source)
+        if self.source.shell:
+            new.readings = [reading.edited(edits) for reading in self.readings]
+        elif self.source.json:
+            moved = _moved_by(edits)
+            new.strings = [
+                (moved(start), min(moved(last), moved(end)), moved(end))
+                for start, last, end in self.strings
+            ]
+        return new
+
+    @cached_property
+    def probe(self) -> str:
+        """Return the text in which the rules with a prefix search."""
+        # A value neither starts behind a key nor goes on after one. `<` is no part of a bare
+        # value and no blank, so the patterns stop there, and a line full of keys is read once.
+        probe = _KEY.sub("<", self.lines) if self.keys else self.text
+        # CR marks a line that goes on: an option may follow it, but a bare value ends there.
+        return _JOINED.sub(lambda m: m[0] if self._line_ends(m.end() - 1) else "\r\r", probe)
+
+    def _line_ends(self, pos: int) -> bool:
+        return any(r.states[pos] == _LIVE and r.lines[pos] == "\n" for r in self.readings)
+
+    @cached_property
+    def strings(self) -> list[tuple[int, int, int]]:
+        """Return where each JSON string starts, where its content ends and where it ends."""
+        return [(m.start(), m.end(1), m.end()) for m in _JSON_STRING.finditer(self.text)]
+
+    def json_end(self, start: int, end: int) -> int:
+        """Index where the JSON string or number at ``start`` ends, or -1 if not before ``end``."""
+        if not self.strings:
+            return -1  # no JSON
+        size = len(self.text)
+        k = bisect_right(self.strings, (start, size, size)) - 1
+        opening, last, closed = self.strings[k] if k >= 0 else (0, 0, 0)
+        if start < closed:
+            stop = closed if start == opening else last
+        else:
+            number = _JSON_NUMBER.match(self.text, start)
+            stop = number.end() if number else end
+        return stop if stop < end else -1
+
+    def structure_at(self, start: int, end: int) -> int:
+        """Index of the first shell syntax or key in ``text[start:end]`` for a reading, else -1."""
+        found = [_structure_at(r.lines, r.states, start, end) for r in self.readings]
+        return min((cut for cut in found if cut >= 0), default=-1)
 
 
 def _structure_at(text: str, states: bytearray, start: int, end: int) -> int:
-    """Index of the first live shell-syntax character in ``text[start:end]``, else -1."""
+    """Index of the first live shell-syntax character or key in ``text[start:end]``, else -1."""
     pos = start
     limit = min(end + 1, len(text))  # lets a `$` at end - 1 see its `(`
     while pos < end:
@@ -257,76 +913,128 @@ def _structure_at(text: str, states: bytearray, start: int, end: int) -> int:
             return -1
         k = m.start()
         state = states[k]
-        if state == _LIVE or (state == _DQ and text[k] in "$`"):
+        runs = state == _DQ and (m[0] == "`" or (text[k] == "$" and m[0][-1] == "("))
+        if state == _LIVE or runs or _KEY.match(text, k):
             return k
         pos = k + 1
     return -1
 
 
+def _first_live(pat: re.Pattern[str], text: str, states: bytearray, start: int, end: int) -> int:
+    """Index of the first live character in ``text[start:end]`` that ``pat`` finds, else -1."""
+    for m in pat.finditer(text, start, end):
+        if states[m.start()] == _LIVE:
+            return m.start()
+    return -1
+
+
 _QUOTES_AND_SPACE = " \t\"'"
-_LINE_BREAKS = re.compile(r"([\n\t])")
+_BETWEEN = _QUOTES_AND_SPACE + "\r\n=:>"  # a keyword and its value
+# `NAME= word`: nothing is assigned. A blank before the `=` or a quoted word is another language.
+_NOTHING_ASSIGNED = re.compile(r"""[\w\]+-]=\r*[ \t\n][ \t\r\n]*(?!["'])""")
+# At the start of a value: a quote that closes, as the second of two or before a blank, or a
+# blank directly behind a quote.
+_CLOSED_QUOTE = re.compile(r"""(?<=")"|(?<=')'|["'](?:[ \t\n]|\Z)|(?<=["'])[ \t\n]""")
+_LINE_BREAKS = re.compile(f"[\n\r\t{_KEYS}]")
+_KEY_LINE = re.compile(f"[^\n\r\t{_KEYS}]+")
 _PEM_HEADER_LINE = re.compile(r"[A-Za-z][A-Za-z-]*:")
 
 
-def _redact_key_lines(span: str) -> tuple[str, int]:
-    """Replace a private-key block that spans live lines piece by piece.
+def _key_line_edits(text: str, start: int, end: int) -> _Edits:
+    """Return the edits that replace a private-key block across live lines piece by piece.
 
     Unquoted, every line of the block is a command of its own, so the line breaks (and
     tabs) stay. A marker, header or single-word (base64) line is replaced; a line with
     words separated by spaces is not key material and stays visible.
     """
-    placeholder = patterns.REDACTION_PLACEHOLDER
-    pieces = _LINE_BREAKS.split(span)
-    count = 0
-    for index, piece in enumerate(pieces):
-        word = piece.strip()
-        if not word or piece in ("\n", "\t"):
-            continue
+    edits: _Edits = []
+    for m in _KEY_LINE.finditer(text, start, end):
+        word = m[0].strip()
         if word.startswith("-----") or _PEM_HEADER_LINE.match(word) or len(word.split()) == 1:
-            pieces[index] = placeholder
-            count += 1
-    return "".join(pieces), count
+            edits.append((*m.span(), patterns.REDACTION_PLACEHOLDER))
+    return edits
 
 
-def _sub(pat: re.Pattern[str], text: str, shell: bool = True) -> tuple[str, int]:
+def _value_end(view: _Text, match: int, start: int, end: int, header: bool) -> tuple[int, int]:
+    """Return where the value ``[start:end]`` has to end, and where to go on without it.
+
+    ``match`` is where the keyword starts. The first result is -1 if the value may stay
+    whole. The second is -1 unless the match took a word for a value that is none.
+    """
+    probe = view.probe
+    name = match + len(probe[match:start].rstrip(_BETWEEN)) - 1  # last character of the keyword
+    limit = end
+    inside = False  # whether quotes or a here-document hold the keyword
+    for reading in view.readings:
+        lines, states = reading.lines, reading.states
+        line = _first_live(_LINE_END, lines, states, match, start)
+        if line >= 0:
+            return -1, line + 1  # that word is on the next line
+        cut = _structure_at(lines, states, start, limit)
+        limit = limit if cut < 0 else cut
+        in_body = reading.in_body(name)
+        inside |= in_body or states[name] != _LIVE
+        if in_body:
+            continue
+        # Outside quotes the value ends at the first blank, or where the keyword's word ends
+        # if a command can follow that.
+        blank = _first_live(_BLANK, lines, states, name, limit)
+        before_command = blank in reading.commands
+        if 0 <= blank < start:
+            if before_command:
+                return -1, blank + 1
+            blank = _first_live(_BLANK, lines, states, start, limit)
+        if blank >= 0 and header and not before_command:  # a scheme and its credential
+            words = patterns.HEADER_WORDS.match(probe, start, limit)
+            blank = words.end() if words else start
+        limit = limit if blank < 0 else blank
+    nothing = _NOTHING_ASSIGNED.match(probe, name)
+    if nothing and nothing.end() == start:
+        return -1, start
+    if inside and _CLOSED_QUOTE.match(view.lines, start):
+        return start, -1
+    return (limit if limit < end else -1), -1
+
+
+def _sub(pat: re.Pattern[str], view: _Text) -> tuple[_Text, int]:
     """Replace each value ``pat`` matches with the placeholder, never across shell syntax.
 
     The value is the match after its ``prefix`` group (the whole match when there is
     none); the prefix is kept. A value is cut at its first live shell-syntax character
-    (see :func:`_structure_at`): the part before it is replaced, everything from it on is
-    kept and searched again. A value that is empty or only quotes before the cut is not a
-    secret and is left alone. A whole-match span (a private-key block) that holds a live
-    newline or tab is replaced piece by piece so those stay (:func:`_redact_key_lines`).
-    With ``shell`` false the text is data, not a command: nothing is cut and every match
-    is replaced whole.
+    (see :func:`_structure_at`) and where its word ends (:func:`_value_end`): the part
+    before the cut is replaced, everything from it on is kept and searched again. A value
+    that is empty or only quotes before the cut is not a secret and is left alone. A
+    whole-match span (a private-key block) that holds a live newline or tab is replaced
+    piece by piece so those stay (:func:`_key_line_edits`). Text that is data, not a
+    command, is not cut, and every match in it is replaced whole.
     """
     placeholder = patterns.REDACTION_PLACEHOLDER
+    text = view.text
+    shell = view.source.shell
     has_prefix = "prefix" in pat.groupindex
-    states: bytearray | None = None
-    out: list[str] = []
-    count = 0
-    changed = False
-    emitted = 0  # text[:emitted] is already in `out`
-    pos = 0
-    while True:
-        m = pat.search(text, pos)
-        if m is None:
-            break
+    header = "hq" in pat.groupindex
+    # A record for `chpasswd` is a line, whatever is in it.
+    in_words = shell and has_prefix and pat is not patterns.CHPASSWD_RECORD
+    probe = view.probe if in_words else view.lines if view.keys else text
+    edits: _Edits = []
+    count = pos = 0
+    while m := pat.search(probe, pos):
         start = m.end("prefix") if has_prefix else m.start()
         end = m.end()
-        cut = -1
-        if shell:
-            if states is None:
-                states = _shell_states(text)
-            cut = _structure_at(text, states, start, end)
-        if cut >= 0 and not has_prefix and text[cut] in "\n\t":
-            redacted, replaced = _redact_key_lines(text[start:end])
-            if replaced:
-                out.append(text[emitted:start])
-                out.append(redacted)
-                count += replaced
-                changed = True
-                emitted = end
+        cut = resume = -1
+        if in_words:
+            cut, resume = _value_end(view, m.start(), start, end, header)
+        elif shell:
+            cut = view.structure_at(start, end)
+        elif view.source.json:
+            cut = view.json_end(start, end)
+        if resume >= 0:
+            pos = resume
+            continue
+        if cut >= 0 and not has_prefix and _LINE_BREAKS.match(view.lines, cut):
+            lines = _key_line_edits(text, start, end)
+            edits += lines
+            count += len(lines)
             pos = max(end, m.start() + 1)
             continue
         stop = end if cut < 0 else cut
@@ -337,37 +1045,39 @@ def _sub(pat: re.Pattern[str], text: str, shell: bool = True) -> tuple[str, int]
             pos = max(stop, m.start() + 1)
             continue
         # Keep an opening quote when the value is cut inside it: `"[REDACTED]$(cmd)"`.
-        lead = value[0] if cut >= 0 and value[0] in "\"'" else ""
-        out.append(text[emitted:start])
-        out.append(lead + placeholder)
-        changed = True
+        lead = cut >= 0 and value[0] in "\"'"
+        edits.append((start + lead, stop, placeholder))
         if bare != placeholder:  # not a value an earlier rule already replaced
             count += 1
-        emitted = pos = stop
-    if not changed:
-        return text, 0
-    out.append(text[emitted:])
-    return "".join(out), count
+        pos = stop
+    return (view.edited(edits), count) if edits else (view, 0)
 
 
-def _simple_words(text: str, states: bytearray, start: int) -> tuple[list[str], list[int], int]:
-    """Return the shell words, their original offsets and the command boundary."""
-    # Split only on live boundaries. This also handles a closing quote beyond
-    # the audit scan window. Stop at substitutions, including inside double quotes.
+def _command_end(text: str, states: bytearray, start: int) -> int:
+    """Return where the simple command around ``start`` ends."""
+    # Only live separators count. This also handles a closing quote beyond the
+    # audit scan window. Stop at substitutions, including inside double quotes.
+    for boundary in _COMMAND_END.finditer(text, start):
+        i = boundary.start()
+        if states[i] == _LIVE or (states[i] == _DQ and text[i] in "$`"):
+            return i
+    return len(text)
+
+
+def _simple_words(
+    text: str, states: bytearray, start: int, end: int
+) -> tuple[list[str], list[int]]:
+    """Return the shell words of a simple command that ends at ``end``, and their offsets."""
     words: list[str] = []
     offsets: list[int] = []
-    end = len(text)
-    for boundary in _WORD_BREAK.finditer(text, start):
+    for boundary in _WORD_BREAK.finditer(text, start, end):
         i = boundary.start()
-        if states[i] == _DATA or (states[i] == _DQ and text[i] not in "$`"):
+        if states[i] != _LIVE:
             # A leading backslash-newline joins physical lines before word
             # splitting. Counting it as a word would shift password positions.
             if text[i] == "\n" and i == start + 1 and text[start] == "\\":
                 start = i + 1
             continue
-        if text[i] not in " \t":
-            end = i
-            break
         if i > start:
             words.append(text[start:i])
             offsets.append(start)
@@ -375,7 +1085,7 @@ def _simple_words(text: str, states: bytearray, start: int) -> tuple[list[str], 
     if end > start and text[start] != "#":  # a trailing comment is not an argument
         words.append(text[start:end])
         offsets.append(start)
-    return words, offsets, end
+    return words, offsets
 
 
 def _cookie_spans(words: list[str], offsets: list[int]) -> Iterator[tuple[int, int]]:
@@ -419,9 +1129,13 @@ def _htpasswd_index(words: list[str]) -> int | None:
 
 
 def _credential_spans(
-    text: str, states: bytearray, match: re.Match[str]
+    text: str, states: bytearray, match: re.Match[str], own: int, end: int
 ) -> Iterator[tuple[int, int]]:
-    """Find credential words in one simple command, keeping offsets into the original."""
+    """Find credential words in one simple command, keeping offsets into the original.
+
+    The command ends at ``end`` and its own words at ``own``, which is earlier when a key
+    is followed by the name of another command.
+    """
     cmd = match["cmd"]
     start = match.end()
     if cmd == "chpasswd":
@@ -436,8 +1150,9 @@ def _credential_spans(
                 yield left, right if cut < 0 else cut
                 start = right + 1
             return
+        own = _command_end(text, states, start)
 
-    words, offsets, end = _simple_words(text, states, start)
+    words, offsets = _simple_words(text, states, start, own)
     if not words:
         return
 
@@ -493,64 +1208,90 @@ def _credential_spans(
             record = False  # later words continue the password on the same line
 
 
-def _redact_positionals(text: str) -> tuple[str, int]:
+def _redact_positionals(view: _Text) -> tuple[_Text, int]:
     """Mask before generic rules, so a keyword inside a password counts only once."""
+    text = view.text
     if not any(name in text for name in ("htpasswd", "wpa_passphrase", "curl", "sudo", "chpasswd")):
-        return text, 0
-    states = _shell_states(text)
-    out: list[str] = []
-    emitted = count = 0
-    for match in patterns.POSITIONAL_COMMAND.finditer(text):
+        return view, 0
+    # As typed text if it can be that: what follows a key may be a command, not an argument.
+    lines, states = view.readings[0].lines, view.readings[0].states
+    keys = [m.start() for m in _KEY.finditer(lines)]
+    commands = [
+        match
+        for match in patterns.POSITIONAL_COMMAND.finditer(_KEY.sub("\n", lines))
         # An escaped separator is part of the current word. Starting another
         # scan there would re-read the rest of the same command for each one.
-        sep = match.start() - 1
-        if states[match.start("cmd")] != _LIVE or (sep >= 0 and states[sep] == _DATA):
+        if states[match.start("cmd")] == _LIVE
+        and (match.start() == 0 or states[match.start() - 1] != _DATA)
+    ]
+    edits: _Edits = []
+    done = 0
+    command_end = word = -1
+    for match, following in zip_longest(commands, commands[1:]):
+        if match.start() < word:  # a record that an earlier `chpasswd` reads, not a command
             continue
-        for start, end in _credential_spans(text, states, match):
-            value = text[start:end]
+        if match.start() > command_end:  # else a key started it within the last command
+            command_end = _command_end(lines, states, match.end())
+        own = command_end
+        if following and following.start() <= command_end:
+            own = following.start()
+        for word, end in _credential_spans(lines, states, match, own, command_end):
+            # A key may take the command away: what follows it on the line is not its argument.
+            line = max(match.start(), lines.rfind("\n", match.start(), word) + 1)
+            key = bisect_left(keys, line)
+            if key < len(keys):
+                end = min(end, max(word, keys[key]))
+            cut = view.structure_at(word, end)
+            end = end if cut < 0 else cut
+            end -= word < end and text.startswith("\r\n", end - 1)
+            value = text[word:end]
             bare = value.strip(_QUOTES_AND_SPACE)
-            if start < emitted or not bare or bare == patterns.REDACTION_PLACEHOLDER:
+            if word < done or not bare or bare == patterns.REDACTION_PLACEHOLDER:
                 continue
-            out.append(text[emitted:start])
             # A live substitution may follow an opening quote in the
             # middle of the value (`curl -b sid="...$(cmd)"`).
-            if end < len(text) and states[end] == _DQ and states[start] != _DQ:
-                out.append('"')
-            out.append(patterns.REDACTION_PLACEHOLDER)
-            emitted = end
-            count += 1
-    if not count:
-        return text, 0
-    out.append(text[emitted:])
-    return "".join(out), count
+            opened = end < len(text) and states[end] == _DQ and states[word] != _DQ
+            edits.append((word, end, '"' * opened + patterns.REDACTION_PLACEHOLDER))
+            done = end
+    return (view.edited(edits), len(edits)) if edits else (view, 0)
 
 
-def _apply(pat: Any, repl: str, text: str, shell: bool = True) -> tuple[str, int]:
+def _apply(pat: Any, repl: str, view: _Text) -> tuple[_Text, int]:
     if isinstance(pat, re.Pattern):
-        return _sub(pat, text, shell)
+        return _sub(pat, view)
     # A patched table entry that is not a compiled pattern (tests): plain substitution.
-    out = pat.sub(repl, text)
+    out = pat.sub(repl, view.text)
     placeholder = patterns.REDACTION_PLACEHOLDER
-    return out, max(out.count(placeholder) - text.count(placeholder), 0)
+    added = out.count(placeholder) - view.text.count(placeholder)
+    return _Text(out, view.source), max(added, 0)
 
 
-def redact(text: str, *, shell: bool = True) -> str:
+def _source(shell: bool, field: str) -> _Source:
+    if shell:
+        return _FIELD_SOURCES.get(field, _Source())
+    return _JSON if field == "env_json" else _LITERAL
+
+
+def redact(text: str, *, shell: bool = True, field: str = "") -> str:
     """Replace secret-looking spans in ``text`` with a placeholder.
 
     ``shell`` says ``text`` is run by a shell, so no span may remove its shell syntax;
-    pass ``False`` for literal data (see :data:`SHELL_FIELDS`).
+    pass ``False`` for literal data (see :data:`SHELL_FIELDS`). ``field`` names the tool
+    argument it comes from, which tells whether a terminal reads it. Without a name a text
+    with control characters is read both ways.
     """
-    return redact_counted(text, shell=shell)[0]
+    return redact_counted(text, shell=shell, field=field)[0]
 
 
-def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
+def redact_counted(text: str, *, shell: bool = True, field: str = "") -> tuple[str, int]:
     """:func:`redact`, plus the number of spans it replaced."""
     placeholder = patterns.REDACTION_PLACEHOLDER
-    out, total = _redact_positionals(text) if shell else (text, 0)
-    out, n = _apply(patterns.URL_CREDS_PATTERN, "", out, shell)
-    total += n
-    out, n = _apply(patterns.URL_TOKEN_USERINFO_PATTERN, "", out, shell)
-    total += n
+    view, total = _Text(text, _source(shell, field)), 0
+    if shell:
+        view, total = _redact_positionals(view)
+    for pat in (patterns.URL_CREDS_PATTERN, patterns.URL_TOKEN_USERINFO_PATTERN):
+        view, n = _apply(pat, "", view)
+        total += n
     # These prefix rules have mandatory literal anchors. An inexpensive
     # substring gate avoids repeated full-buffer regex scans when no matching
     # credential syntax can occur (notably large PowerShell command lines).
@@ -570,7 +1311,7 @@ def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
         ("pass", "pwd", "secret", "token", "key", "credential"),
         ("convertto-securestring",),
     )
-    lowered = out.lower()
+    lowered = view.text.lower()
     for index, (pat, repl) in enumerate(patterns.REDACTION_PREFIX_PATTERNS):
         # Only skip a known built-in regex, never a patched or new rule.
         is_builtin = (
@@ -578,26 +1319,26 @@ def redact_counted(text: str, *, shell: bool = True) -> tuple[str, int]:
         )
         if (
             is_builtin
-            and out.isascii()
+            and view.text.isascii()
             and not any(hint in lowered for hint in prefix_hints[index])
         ):
             continue
-        out, n = _apply(pat, repl, out, shell)
+        view, n = _apply(pat, repl, view)
         total += n
         # A substitution may introduce a marker but does not introduce a new
         # credential prefix absent from the input; reevaluate for safety.
-        lowered = out.lower()
+        lowered = view.text.lower()
     for pat, repl in patterns.COMMAND_SCOPED_PREFIX_PATTERNS:
-        out, n = _apply(pat, repl, out, shell)
+        view, n = _apply(pat, repl, view)
         total += n
-    if any(hint in out for hint in _WHOLE_MATCH_HINTS):
+    if any(hint in view.text for hint in _WHOLE_MATCH_HINTS):
         for pat in patterns.REDACTION_PATTERNS:
-            out, n = _apply(pat, placeholder, out, shell)
+            view, n = _apply(pat, placeholder, view)
             total += n
-    if patterns.MYSQL_FAMILY_CLI_PATTERN.search(out):
-        out, n = _apply(patterns.MYSQL_COMPACT_PASSWORD_PATTERN, "", out, shell)
+    if patterns.MYSQL_FAMILY_CLI_PATTERN.search(view.text):
+        view, n = _apply(patterns.MYSQL_COMPACT_PASSWORD_PATTERN, "", view)
         total += n
-    return out, total
+    return view.text, total
 
 
 # P1 (2026-07-15 perf pass): `_scrub_str` keeps only the first `max_len` chars
@@ -638,6 +1379,7 @@ def _scrub_str(
     scan: _Scan | None = None,
     shell: bool = True,
     *,
+    field: str = "",
     password_records: bool = False,
 ) -> str:
     scanned = text[: max_len + _REDACT_SCAN_MARGIN]
@@ -649,10 +1391,11 @@ def _scrub_str(
             f"the command, script or target exceeds the {len(scanned)}-character redaction scan"
         )
     if password_records:
-        scanned, count = _sub(patterns.CHPASSWD_RECORD, scanned, shell)
+        records, count = _sub(patterns.CHPASSWD_RECORD, _Text(scanned, _source(shell, field)))
+        scanned = records.text
         if scan is not None:
             scan.replaced += count
-    red, replaced = redact_counted(scanned, shell=shell)
+    red, replaced = redact_counted(scanned, shell=shell, field=field)
     if scan is not None:
         scan.replaced += replaced
     overflow = len(red) - max_len  # redacted chars beyond the cap (scanned part)
@@ -663,24 +1406,24 @@ def _scrub_str(
     return red
 
 
-def _scrub(value: Any, max_len: int, scan: _Scan, shell: bool) -> Any:
+def _scrub(value: Any, max_len: int, scan: _Scan, shell: bool, field: str) -> Any:
     if isinstance(value, bytes):
         # RED-4: bytes would otherwise fall through unredacted. No wrapper
         # passes bytes today; decode defensively (lossy, never raises).
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
-        return _scrub_str(value, max_len, scan, shell)
+        return _scrub_str(value, max_len, scan, shell, field=field)
     if isinstance(value, dict):
         # RED-5: scrub keys too; a nested caller-supplied dict could carry a
         # secret in a key. A key is data, never shell text.
         return {
             (_scrub_str(k, max_len, scan, False) if isinstance(k, str) else k): _scrub(
-                v, max_len, scan, shell
+                v, max_len, scan, shell, field
             )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_scrub(v, max_len, scan, shell) for v in value]
+        return [_scrub(v, max_len, scan, shell, field) for v in value]
     return value
 
 
@@ -723,7 +1466,7 @@ def redact_args_counted(
             and len(command) <= _REDACT_SCAN_MARGIN
             and patterns.CHPASSWD_COMMAND.fullmatch(command)
         ):
-            out[key] = _scrub_str(value, max_len, scan, password_records=True)
+            out[key] = _scrub_str(value, max_len, scan, field=key, password_records=True)
         else:
-            out[key] = _scrub(value, max_len, scan, key in shell_fields)
+            out[key] = _scrub(value, max_len, scan, key in shell_fields, key)
     return out, scan.replaced

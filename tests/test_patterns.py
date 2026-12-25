@@ -153,6 +153,17 @@ def test_policy_consumes_the_published_tables() -> None:
             r"printf 'alice:%s\n' SAMPLE | chpasswd",
             r"printf 'alice:%s\n' [REDACTED] | chpasswd",
         ),
+        (
+            "for h in a; do curl -b sid=SAMPLE $h; done",
+            "for h in a; do curl -b [REDACTED] $h; done",
+        ),
+        (
+            "if true; then htpasswd -nb al SAMPLE; fi",
+            "if true; then htpasswd -nb al [REDACTED]; fi",
+        ),
+        ("if ! wpa_passphrase wifi SAMPLE", "if ! wpa_passphrase wifi [REDACTED]"),
+        ("{ echo SAMPLE | sudo -S id; }", "{ echo [REDACTED] | sudo -S id; }"),
+        ("time echo alice:SAMPLE | chpasswd", "time echo alice:[REDACTED] | chpasswd"),
         ("chpasswd <<< 'alice:SAMPLE'", "chpasswd <<< 'alice:[REDACTED]'"),
         ("chpasswd <<<alice:SAMPLE host:port", "chpasswd <<<alice:[REDACTED] host:port"),
         (
@@ -177,6 +188,9 @@ def test_positional_credentials(command: str, expected: str) -> None:
         "wpa_passphrase 'guest wifi' < input",
         "echo wpa_passphrase guest docs",
         "echo 'curl -b sid=example'",
+        "echo do curl -b sid=example",
+        "grep then curl -b sid=example",
+        "do=1 docurl -b sid=example",
         r"echo text\; curl -b sid=example",
         "curl -b cookies.txt --cookie=/tmp/jar --cookie-jar out",
         "curl -b - https://example.org/?q=test",

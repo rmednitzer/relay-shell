@@ -15,6 +15,7 @@ The nightly workflow (`.github/workflows/nightly-fuzz.yml`) bumps
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -150,13 +151,17 @@ def test_redact_kills_cli_flag(nonce: int, flag: str, sep: str) -> None:
     sep=st.sampled_from([":", "="]),
 )
 def test_redact_kills_kv_pair(nonce: int, keyword: str, sep: str) -> None:
-    # Inline-credentials shape `keyword=value` / `keyword:value`, caught by the
+    # Inline-credentials shape `keyword=value` / `keyword: value`, caught by the
     # `token`/`api_key`/`password` prefix pattern.
     secret = _marker(nonce)
-    shape = f"{keyword}{sep} {secret}"
+    shape = f"{keyword}{sep}{secret}"
     out = redact(shape)
     assert patterns.REDACTION_PLACEHOLDER in out, f"placeholder missing in {shape!r} -> {out!r}"
     assert secret not in out, f"secret survived in {shape!r}: {secret!r} -> {out!r}"
+    # A blank may follow. For a shell `keyword= word` is an empty value and another word.
+    shape = f"{keyword}{sep} {secret}"
+    assert secret not in redact(shape, shell=False)
+    assert (secret in redact(shape)) == (sep == "=")
 
 
 @given(
@@ -256,6 +261,124 @@ def test_redact_never_removes_shell_syntax(command: str) -> None:
     for field in SHELL_FIELDS:
         shown = redact_args({field: command}, max_len=100_000)[field]
         assert sorted(c for c in shown if c in _SYNTAX) == sorted(given_), (field, shown)
+
+
+_KEYS = ["\x03", "\x08", "\x0c", "\x15", "\x17", "\x1b", "\x1c", "\x7f"]
+
+
+@given(st.lists(_SHELL_BLOCKS | st.sampled_from([*_KEYS, "'", '"']), max_size=24).map("".join))
+def test_redact_never_hides_a_key_or_the_command_after_it(typed: str) -> None:
+    out = redact(typed)
+    assert [c for c in out if c in _KEYS] == [c for c in typed if c in _KEYS], (
+        f"{typed!r} -> {out!r}"
+    )
+    assert sum(out.count(key + "rm") for key in _KEYS) == sum(typed.count(k + "rm") for k in _KEYS)
+    # Enter arrives as LF or as CR.
+    assert redact(typed.replace("\n", "\r")) == out.replace("\n", "\r"), typed
+
+
+_OPENS = [
+    "'",
+    '"',
+    "$'",
+    "$(",
+    "`",
+    "(",
+    ")",
+    "# ",
+    "\\",
+    "cat <<E",
+    "\nE",
+    "\n",
+    "ls ",
+    "password=",
+]
+_TYPED = ["echo ", "'", '"', "--password ", "password: ", "Authorization:", "Cookie: ", "# ", " a"]
+
+
+@given(
+    st.lists(st.sampled_from(_OPENS), max_size=6).map("".join),
+    st.sampled_from(_KEYS),
+    st.lists(st.sampled_from(_TYPED), max_size=6).map("".join),
+    st.sampled_from([";", "|", "\n", "\r", "`", "$("]),
+    st.sampled_from(["", "'", '"']),
+)
+def test_a_command_behind_a_key_is_shown_whatever_was_open_before(
+    before: str, key: str, typed: str, separator: str, after: str
+) -> None:
+    command = separator + "rm -rf /srv"
+    if command in redact(typed + command + after):
+        assert command in redact(before + key + typed + command + after)
+
+
+_VALUE_PARTS = [
+    "token:",
+    "password=",
+    "--password",
+    "bearer",
+    "Cookie:",
+    "Authorization:",
+    "'a b'",
+    '"it\'s"',
+    "''",
+    '""',
+    "$(id)",
+    "`id`",
+    "${y:-a b}",
+    "\\ ",
+    "\\\n",
+    "a",
+    "=",
+    "[",
+    "]",
+]
+_PARTS = st.lists(st.sampled_from(_VALUE_PARTS), max_size=4).map("".join)
+_BEFORE_A_COMMAND = st.builds(
+    "{}{}{}".format, st.sampled_from(["x", "TOKEN", "_a1"]), st.sampled_from(["=", "+="]), _PARTS
+) | st.builds(
+    "{}{}{}".format,
+    st.sampled_from([">", ">>", "2>", "< ", "<<<", "&>", ">|"]),
+    st.just("f"),
+    _PARTS,
+)
+
+
+@given(
+    st.lists(_BEFORE_A_COMMAND, min_size=1, max_size=3),
+    st.sampled_from([" ", "  ", " \\\n"]),
+    st.sampled_from(["command", "script", "data", ""]),
+    st.integers(min_value=0, max_value=10**18),
+)
+def test_the_command_behind_assignments_and_redirects_is_shown(
+    words: list[str], blank: str, field: str, nonce: int
+) -> None:
+    secret = _marker(nonce)
+    command = f"rm -rf '/srv/a b' --token {secret}"
+    shown = redact(blank.join([*words, command]), field=field)
+    assert shown.endswith(f"{blank}rm -rf '/srv/a b' --token {patterns.REDACTION_PLACEHOLDER}")
+
+
+_JSON_PARTS = [
+    *_VALUE_PARTS,
+    *"'\"\\,:{} \n",
+    "token='",
+    "-----BEGIN PRIVATE KEY-----",
+    "http://u:p@",
+]
+
+
+@given(
+    st.dictionaries(
+        st.sampled_from(["PATH", "TOKEN", "A", "DB_PASSWORD", "COOKIE", "BASH_ENV"]),
+        st.lists(st.sampled_from(_JSON_PARTS), max_size=5).map("".join),
+    ),
+    st.sampled_from([(",", ":"), (", ", ": "), (" , ", " : ")]),
+)
+def test_every_variable_of_env_json_is_shown(env: dict[str, str], separators: tuple) -> None:
+    text = json.dumps(env, separators=separators)
+    shown = redact_args({"env_json": text}, max_len=len(text) + 200)["env_json"]
+    for name in env:
+        assert f'"{name}"{separators[1]}' in shown, (text, shown)
 
 
 # --- redact_args: structural properties -------------------------------------

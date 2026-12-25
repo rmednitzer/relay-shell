@@ -364,7 +364,7 @@ def test_new_rules_stay_linear(unit: str) -> None:
 
 def test_patterns_version_includes_v19_classification() -> None:
     # v20 and v21 extend redaction only. The classification corpus above still applies.
-    assert patterns.PATTERNS_VERSION == "21"
+    assert patterns.PATTERNS_VERSION == "22"
 
 
 # --- review: the HTTP rules match anywhere; no fix lowers a tier v18 caught ------------
