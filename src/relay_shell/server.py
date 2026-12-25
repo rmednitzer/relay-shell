@@ -39,6 +39,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
@@ -677,6 +679,8 @@ def _policy_text_ssh_keyscan(hosts: str) -> str:
 # Audit output of a call whose caller went away while it waited for an execution
 # slot (ADR 0017): it never started, so it has no effects.
 _CANCELLED_QUEUED = "[CANCELLED - not started: queued for an execution slot]"
+# The same, for a caller that went away while the call was still being admitted.
+_CANCELLED_UNSTARTED = "[CANCELLED - not started]"
 # Shown in place of session input that may be a secret.
 _WITHHELD = "[REDACTED: secret prompt]"
 
@@ -696,6 +700,29 @@ def _queue_full_text(max_queued: int, *, confirm_consumed: bool = False) -> str:
         f"[REFUSED - not started: every execution slot is busy and {max_queued} calls "
         f"already wait (RELAY_SHELL_MAX_QUEUED_CALLS); {retry}]"
     )
+
+
+async def _finish_in_thread[*Ts, T](
+    func: Callable[[*Ts], T], *args: *Ts
+) -> tuple[T, asyncio.CancelledError | None]:
+    """Run ``func`` in a worker thread and keep its result if the caller cancels.
+
+    A cancellation, however often it is repeated, is held back until ``func`` returns
+    and then handed over for the caller to raise once it has acted on the result.
+    """
+    pending = asyncio.get_running_loop().run_in_executor(None, func, *args)
+    cancelled: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+    try:
+        await checkpoint_if_cancelled()
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    return pending.result(), cancelled
 
 
 class Relay:
@@ -842,6 +869,8 @@ class Relay:
         shell_fields = _shell_fields(tool, audit_args)
         red = redact_args(audit_args, shell_fields=shell_fields)
         mode = self.settings.policy_mode
+        confirm_action = ""
+        binding = ContentBinding()
 
         async def record(
             *,
@@ -880,6 +909,20 @@ class Relay:
                         outcome=outcome,
                     )
 
+        async def record_cancelled(
+            tier: int, *, output: str = "[CANCELLED]", action: str = "cancelled"
+        ) -> None:
+            # A cancelled call keeps its record wherever it stops, and one that had
+            # used a confirmation token says so.
+            await record(
+                output=output,
+                tier=tier,
+                action=action,
+                content=binding.audit_view() if confirm_action else None,
+                confirm_consumed=bool(confirm_action),
+                outcome=action,
+            )
+
         if len(policy_text) > self.settings.max_input:
             # Bound classification work even when it runs in a worker. The audit
             # view above is shortened for display and cannot stand in for policy text.
@@ -894,8 +937,11 @@ class Relay:
         # The local scripts a command runs are classified with it (ADR 0022). Reading them
         # touches the filesystem and a large input takes a while to scan, so both run off
         # the event loop; a short command for another tool is classified in place.
+        interrupted: asyncio.CancelledError | None = None
         if tool in _SCRIPT_TOOLS or len(policy_text) > _INLINE_CLASSIFY_LIMIT:
-            decision = await asyncio.to_thread(
+            # A caller that goes away must not take a refusal with it: the decision is
+            # reached and recorded either way. ``max_input`` bounds the work.
+            decision, interrupted = await _finish_in_thread(
                 self._classify, tool, policy_text, min_tier, audit_args, opaque
             )
         else:
@@ -904,7 +950,12 @@ class Relay:
             body = f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): {decision.reason}]"
             await record(output=body, tier=int(decision.tier), denied=True, outcome="denied")
             mark_failed()
+            if interrupted is not None:
+                raise interrupted
             return body
+        if interrupted is not None:
+            await record_cancelled(int(decision.tier), output=_CANCELLED_UNSTARTED)
+            raise interrupted
 
         # Tier-3 confirmation gate (ADR 0009). Opt-in: skipped when `self.broker`
         # is None (the default). When enabled, an IRREVERSIBLE op that already
@@ -914,8 +965,6 @@ class Relay:
         # `operation_confirm`, then re-issue the exact same call. A retry whose
         # armed token is found is executed and tagged `confirm_execute`. An added
         # safeguard, never a bypass: deny list and mode policy ran above.
-        confirm_action = ""
-        binding = ContentBinding()
         bind_args: dict[str, Any] = {}
         if self.broker is not None and decision.tier == Tier.IRREVERSIBLE:
             # The local files the command runs or reads are part of what is confirmed
@@ -923,7 +972,11 @@ class Relay:
             # the plan needs a new confirmation. Hashing reads files: off the loop.
             listed = policy_text if listing_text is None else listing_text
             bind_args = _binding_args(tool, audit_args, listed)
-            binding = await asyncio.to_thread(bind_content, tool, bind_args)
+            try:
+                binding = await asyncio.to_thread(bind_content, tool, bind_args)
+            except asyncio.CancelledError:
+                await record_cancelled(int(decision.tier), output=_CANCELLED_UNSTARTED)
+                raise
             signed_args = audit_args | (approval_args or {})
             op_key = _confirm_op_key(policy_text, signed_args)
             if binding:
@@ -1065,42 +1118,38 @@ class Relay:
             except asyncio.CancelledError:
                 # The caller went away before the call started: nothing ran. A
                 # confirmation token consumed above stays consumed (fails closed).
-                await record(
-                    output=_CANCELLED_QUEUED,
-                    tier=int(decision.tier),
-                    action="cancelled_queued",
-                    content=binding.audit_view() if confirm_action else None,
-                    confirm_consumed=bool(confirm_action),
-                    outcome="cancelled_queued",
+                await record_cancelled(
+                    int(decision.tier), output=_CANCELLED_QUEUED, action="cancelled_queued"
                 )
                 raise
             self.metrics.observe_execution_wait(waited)
+
+        def release_slot() -> None:
+            nonlocal lane
+            if lane is not None:
+                lane.release()
+                lane = None
+
         try:
             # Recheck after the execution lane (ADR 0020). Either writer
             # can wait on a lock during intent, so check again after it.
             bound = bool(confirm_action and binding.refs)
             current = binding
             changed: list[str] = []
-            if bound:
-                current = await asyncio.to_thread(bind_content, tool, bind_args)
-                changed = binding.changed(current)
-            if not changed and self.settings.audit_intent:
-                try:
+            try:
+                if bound:
+                    current = await asyncio.to_thread(bind_content, tool, bind_args)
+                    changed = binding.changed(current)
+                if not changed and self.settings.audit_intent:
                     await record(output="", tier=int(decision.tier), action="intent", outcome=None)
                     if bound:
                         current = await asyncio.to_thread(bind_content, tool, bind_args)
                         changed = binding.changed(current)
-                except asyncio.CancelledError:
-                    # The intent append finished but work never started.
-                    await record(
-                        output="[CANCELLED]",
-                        tier=int(decision.tier),
-                        outcome="cancelled",
-                        action="cancelled",
-                        content=binding.audit_view() if confirm_action else None,
-                        confirm_consumed=bool(confirm_action),
-                    )
-                    raise
+            except asyncio.CancelledError:
+                # Work never started, whether or not an intent record was written.
+                release_slot()
+                await record_cancelled(int(decision.tier))
+                raise
             if changed:
                 body = (
                     f"[DENIED tier {int(decision.tier)} ({decision.tier.name}): "
@@ -1133,13 +1182,10 @@ class Relay:
                 # A client disconnect, an MCP cancellation or a transport timeout
                 # cancels the call mid-flight. The executors tear their child down
                 # on cancellation, but the call must still leave an audit record
-                # (the work may already have had effects), then propagate.
-                await record(
-                    output="[CANCELLED]",
-                    tier=int(decision.tier),
-                    action="cancelled",
-                    outcome="cancelled",
-                )
+                # (the work may already have had effects), then propagate. The slot is
+                # freed first: the append can wait on a slow sink or the chain lock.
+                release_slot()
+                await record_cancelled(int(decision.tier))
                 raise
             except RelayError as exc:
                 body, exit_code = fmt_exc(exc), None
@@ -1152,8 +1198,7 @@ class Relay:
         finally:
             # Keep the slot through preflight and work. A normal completion
             # is truncated and audited after the slot is released.
-            if lane is not None:
-                lane.release()
+            release_slot()
 
         # A contained failure or a timeout reaches the client with the protocol's
         # isError flag as well as its documented text (ADR 0016). The check runs on
@@ -1338,12 +1383,24 @@ def http_transport_kwargs(settings: Settings) -> dict[str, Any]:
     are no longer constructor arguments; they are passed per transport at
     run time. Kept here beside the server so the serve entrypoint does not
     have to know which options the HTTP transport takes.
+
+    ``json_cancel_on_disconnect``: without it the SDK does not watch for a
+    disconnect while it builds a JSON response, so a call whose client is gone
+    runs on and keeps its execution slot. The SDK applies it to protocol
+    revision 2026-07-28 requests only, where closing the connection is how a
+    client cancels. Under earlier revisions a disconnect is not a cancellation:
+    those calls run to their end.
+
+    The server notices a close only while it reads the connection. Bytes that
+    arrive while the call runs, such as a pipelined second request, stop that
+    reading: a later close goes unnoticed and the call runs to its end.
     """
     return {
         "host": settings.http_host,
         "port": settings.http_port,
         "stateless_http": True,
         "json_response": True,
+        "json_cancel_on_disconnect": True,
     }
 
 

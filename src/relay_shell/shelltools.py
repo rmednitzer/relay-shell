@@ -15,6 +15,8 @@ import os
 import shlex
 import signal
 import sys
+from collections.abc import Coroutine
+from typing import Any
 
 from . import seccomp
 from .errors import fmt_exc
@@ -57,6 +59,27 @@ def _kill_tree(proc: asyncio.subprocess.Process) -> None:
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError, OSError):
         proc.kill()
+
+
+def _kill_spawned(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    if not spawn.cancelled() and spawn.exception() is None:
+        _kill_tree(spawn.result())
+
+
+async def _spawn(
+    creating: Coroutine[Any, Any, asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Await a child's creation without letting a cancel interrupt it.
+
+    Cancelled part-way, asyncio kills the direct child only, so whatever a shell had
+    already started would run on. The spawn finishes instead and its group is killed.
+    """
+    spawn = asyncio.create_task(creating)
+    try:
+        return await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        spawn.add_done_callback(_kill_spawned)
+        raise
 
 
 async def _feed_stdin(proc: asyncio.subprocess.Process, data: bytes | None) -> None:
@@ -186,15 +209,21 @@ async def run_command(
         try:
             if extras and monitor is not None:
                 target = ["/bin/sh", "-c", command] if use_shell else argv
-                proc = await asyncio.create_subprocess_exec(
-                    *monitor.wrap_argv(target),
-                    **common,  # type: ignore[arg-type]
-                    **extras,  # type: ignore[arg-type, misc]
+                proc = await _spawn(
+                    asyncio.create_subprocess_exec(
+                        *monitor.wrap_argv(target),
+                        **common,  # type: ignore[arg-type]
+                        **extras,  # type: ignore[arg-type, misc]
+                    )
                 )
             elif use_shell:
-                proc = await asyncio.create_subprocess_shell(command, **common, **extras)  # type: ignore[arg-type]
+                proc = await _spawn(
+                    asyncio.create_subprocess_shell(command, **common, **extras)  # type: ignore[arg-type]
+                )
             else:
-                proc = await asyncio.create_subprocess_exec(*argv, **common, **extras)  # type: ignore[arg-type, misc]
+                proc = await _spawn(
+                    asyncio.create_subprocess_exec(*argv, **common, **extras)  # type: ignore[arg-type, misc]
+                )
             if extras and monitor is not None:
                 await monitor.wait_exec(proc)
         except (OSError, ValueError) as exc:
