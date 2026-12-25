@@ -35,7 +35,7 @@ import struct
 import termios
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from . import patterns, seccomp
 from .errors import SessionError
@@ -46,6 +46,7 @@ __all__ = [
     "Session",
     "SessionRegistry",
     "Transport",
+    "TypedLine",
     "typed_lines",
     "typed_reasons",
 ]
@@ -62,6 +63,17 @@ _ENTER = "\n\r"
 _DISCARD = "\x03\x15"
 _ERASE = "\x08\x7f"
 _WERASE = "\x17"
+# Behind these an Enter may not submit the line: every control character that is not modelled
+# above, and an escape sequence without its end. bash takes the Enter for a part of the key
+# after Ctrl-V, Ctrl-X, Ctrl-] and Esc, and other programs do so after others.
+_TAKES_ENTER = r"(?:[\x00-\x02\x04-\x07\t\x0b\x0c\x0e-\x14\x16\x18-\x1f]|\x1b(?:\[[ -?]*|O))"
+_OPEN_KEY = re.compile(_TAKES_ENTER + r"\Z")
+# A line break, in a group if it submits the line. In a bracketed paste most line editors
+# take it as text.
+_LINE_BREAK = re.compile(
+    rf"\x1b\[200~.*?(?:\x1b\[201~|\Z)|{_TAKES_ENTER}[\r\n]|([\r\n])", re.DOTALL
+)
+_PASTE, _PASTE_END = "\x1b[200~", "\x1b[201~"
 # Marks a pending line longer than _PENDING_MAX: its start was dropped, so it is unknown.
 _TRUNCATED = "\x00"
 _UNMODELLED = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -77,8 +89,7 @@ def typed_lines(pending: str, typed: str) -> tuple[list[str], str]:
     """The lines a terminal submits, and the line left pending, when ``typed`` is written
     after the partial line ``pending``, with BS/DEL, Ctrl-W, Ctrl-U and Ctrl-C applied.
 
-    Linear in ``typed``. The pending line is bounded: a longer one keeps its end behind a
-    marker that makes it unknown (:data:`REASON_LINE_EDIT`), which an erase never removes.
+    Linear in ``typed``. The line left pending is whole: the call that types it may submit it.
     """
     lines: list[str] = []
     line = list(pending)
@@ -98,10 +109,7 @@ def typed_lines(pending: str, typed: str) -> tuple[list[str], str]:
                 line.pop()
         else:
             line.append(ch)
-    rest = "".join(line)
-    if len(rest) > _PENDING_MAX:
-        rest = _TRUNCATED + rest[-_PENDING_MAX:].lstrip(_TRUNCATED)
-    return lines, rest
+    return lines, "".join(line)
 
 
 def typed_reasons(pending: str, typed: str) -> tuple[str, ...]:
@@ -117,20 +125,88 @@ def typed_reasons(pending: str, typed: str) -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def _advance_line(pending: str, typed: str) -> str:
-    """The partial line left on a PTY after ``typed`` is written after ``pending``."""
-    return typed_lines(pending, typed)[1]
+def _advance_keys(keys: str, cut: bool, typed: str) -> tuple[str, bool]:
+    """What was sent since the last Enter once ``typed`` follows, and whether that is ``cut``
+    because it is longer than the pending line may be.
+
+    Keys that edit the line stay as they were sent: what they do is up to the program that
+    reads them, and an operator who signs has to see that (ADR 0015). A Ctrl-C or Ctrl-U
+    with nothing before it is dropped.
+    """
+    text = keys + typed
+    start, last = 0, ""
+    for m in _LINE_BREAK.finditer(text):
+        last = m[0]
+        if m[1]:
+            start, cut = m.end(), False
+    keys = text[start:]
+    if not cut:
+        keys = keys.lstrip(_DISCARD)
+        if len(keys) <= _PENDING_MAX:
+            return keys, False
+    # Keep only what decides how a line break that follows is read: whether a paste is open,
+    # and a key that may take it. No mark of a paste is longer than what is kept of that key.
+    pasting = last.startswith(_PASTE) and not last.endswith(_PASTE_END)
+    key = _OPEN_KEY.search(keys)
+    return (_PASTE if pasting else "") + (key[0][:8] if key else ""), True
+
+
+def _advance_line(pending: str, typed: str, limit: int = _PENDING_MAX) -> str:
+    """The partial line left on a PTY after ``typed`` is written after ``pending``.
+
+    One longer than ``limit`` keeps its end behind a marker that makes it unknown to the next
+    call (:data:`REASON_LINE_EDIT`), which an erase never removes.
+    """
+    rest = typed_lines(pending, typed)[1]
+    if len(rest) > limit:
+        rest = _TRUNCATED + rest[-limit:].lstrip(_TRUNCATED)
+    return rest
 
 
 _TAIL_BYTES = 512
-# CSI and OSC escape sequences, stripped before looking at the prompt text.
-_ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# CSI, OSC, character-set and keypad-mode escape sequences, stripped before looking at
+# the prompt text.
+_ANSI_RE = re.compile(
+    rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]"
+)
+# The masked echo of a typed secret (`*`, bullet, black circle) and how it is redrawn.
+_MASKED_ECHO_RE = re.compile(_ANSI_RE.pattern + rb"|[*\x08]|\xe2\x80\xa2|\xe2\x97\x8f")
 
 
-def _looks_like_secret_prompt(tail: bytes) -> bool:
-    text = _ANSI_RE.sub(b"", tail).decode("utf-8", "replace").rstrip(" \t")
+def _looks_like_secret_prompt(tail: bytes, *, answering: bool = False) -> bool:
+    # A trailing `*`, bullet, black circle or backspace is the masked echo of a partly typed
+    # secret. A trailing carriage return only moves the cursor back over the prompt line (a
+    # submitted line ends in a newline). While a secret is being typed (``answering``) a
+    # newline can also be the masked echo wrapping at the right margin.
+    text = _ANSI_RE.sub(b"", tail).decode("utf-8", "replace")
+    text = text.rstrip(" \t\r\x08*\u2022\u25cf" + ("\n" if answering else ""))
     last = re.split(r"[\r\n]", text)[-1]
     return bool(patterns.SECRET_PROMPT_PATTERN.search(last))
+
+
+def _termios_reads_secret(iflag: int, oflag: int, lflag: int) -> bool:
+    """True if this terminal state is one in which a program may be reading a secret.
+
+    ECHO off alone says nothing: a line editor (bash, zsh, fish, the Python and node
+    REPLs) echoes by itself and keeps ECHO off while it waits for any command. A secret
+    reader that takes whole lines leaves ICANON on. One that takes single characters
+    (``read -s -n``, masked input) keeps ISIG on, does not set INLCR, and either leaves
+    both newline translations on (ICRNL, and ONLCR output), as in a cooked terminal, or
+    switches both off, as a full-screen password dialog does. With ISIG off and no ONLCR
+    output the terminal is raw: a client (ssh, tmux, screen, script) passes the keys on
+    to a terminal that cannot be seen from here, so a secret may be read behind it. Any
+    other state is left to the prompt text.
+    """
+    if lflag & termios.ECHO:
+        return False
+    if lflag & termios.ICANON:
+        return True
+    nl_to_crnl = bool(oflag & termios.OPOST and oflag & termios.ONLCR)
+    if not lflag & termios.ISIG:
+        return not nl_to_crnl
+    if iflag & termios.INLCR:
+        return False
+    return bool(iflag & termios.ICRNL) == nl_to_crnl
 
 
 def _utf8_cut(data: bytes | bytearray, limit: int) -> int:
@@ -199,7 +275,7 @@ _HANGUP_AFTER = 0.5
 
 
 def _set_winsize(fd: int, cols: int, rows: int) -> None:
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):  # ValueError: closed, the number is -1
         # Clamp to unsigned short: above 65535 struct.pack raises struct.error
         # (not OSError), which would leak the pty fds in spawn().
         packed = struct.pack("HHHH", min(max(1, rows), 0xFFFF), min(max(1, cols), 0xFFFF), 0, 0)
@@ -219,6 +295,9 @@ class LocalPtyTransport:
         self._proc = proc
         self._monitor = monitor
         self._closed = False
+        self._writable: asyncio.Future[None] | None = None  # what a blocked `write` waits for
+        self._ended = False  # no program has the terminal open any more, or it is closed here
+        self.written = 0  # bytes that the terminal has taken
         # start_new_session makes the child a group leader (pgid == pid). Kept
         # because os.getpgid(pid) fails once the leader is reaped while
         # descendants in the group may still run.
@@ -275,34 +354,55 @@ class LocalPtyTransport:
     async def write(self, data: bytes) -> None:
         loop = asyncio.get_running_loop()
         view = memoryview(data)
-        while view:
+        # Once the program is gone, a full terminal reports that it can be written and
+        # still takes nothing, so only `_ended` stops this loop.
+        while view and not self._ended:
             try:
-                written = os.write(self._fd, view)
-                view = view[written:]
+                taken = os.write(self._fd, view)
+                self.written += taken
+                view = view[taken:]
             except BlockingIOError:
-                fut: asyncio.Future[None] = loop.create_future()
-
-                def _ready(f: asyncio.Future[None] = fut) -> None:
-                    if not f.done():
-                        f.set_result(None)
-
-                loop.add_writer(self._fd, _ready)
+                self._writable = loop.create_future()
+                loop.add_writer(self._fd, self._wake)
                 try:
-                    await fut
+                    await self._writable
                 finally:
-                    loop.remove_writer(self._fd)
+                    if self._fd >= 0:
+                        loop.remove_writer(self._fd)
             except OSError:
-                return
+                break
+        if view:
+            raise SessionError("the session ended before all of the text was sent")
+
+    def _wake(self) -> None:
+        if self._writable is not None and not self._writable.done():
+            self._writable.set_result(None)
+
+    def _end(self) -> None:
+        self._ended = True
+        with contextlib.suppress(RuntimeError):  # the loop it waits in may be gone (shutdown)
+            self._wake()
+
+    def _release(self) -> None:
+        """Close the terminal. The number of its descriptor can belong to another file from
+        now on, so it is not used again."""
+        fd, self._fd = self._fd, -1
+        with contextlib.suppress(OSError, RuntimeError):
+            asyncio.get_running_loop().remove_writer(fd)
+        self._end()
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
     def resize(self, cols: int, rows: int) -> None:
         _set_winsize(self._fd, cols, rows)
 
-    def echo_off(self) -> bool:
-        """True while the terminal has ECHO cleared (a password is being read)."""
+    def reads_secret(self) -> bool:
+        """True while the terminal is set up for reading a secret."""
         try:
-            return not termios.tcgetattr(self._fd)[3] & termios.ECHO
+            iflag, oflag, _cflag, lflag, *_ = termios.tcgetattr(self._fd)
         except (termios.error, OSError, ValueError):
             return False
+        return _termios_reads_secret(iflag, oflag, lflag)
 
     def signal(self, sig: int) -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -335,6 +435,7 @@ class LocalPtyTransport:
         finally:
             with contextlib.suppress(OSError, ValueError):
                 loop.remove_reader(self._fd)
+            self._end()
 
     def _group_alive(self) -> bool:
         try:
@@ -395,13 +496,20 @@ class LocalPtyTransport:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._proc.wait(), 2)
         finally:
-            with contextlib.suppress(OSError):
-                os.close(self._fd)
+            self._release()
             if self._monitor is not None:
                 # The supervisor has already drained (the notify fd hangs up when
                 # the filtered task tree dies); this joins its thread and releases
                 # its fds. Idempotent.
                 await self._monitor.astop()
+
+
+class TypedLine(NamedTuple):
+    """The line that is being typed into a session."""
+
+    pending: str = ""  # as the model of :func:`typed_lines` has it
+    keys: str | None = ""  # as it was sent; None if that is too long to keep
+    secret: bool = False  # it may hold input that was withheld from the audit record
 
 
 @dataclass
@@ -421,6 +529,8 @@ class Session:
     exit_code: int | None = None
     _event: asyncio.Event = field(default_factory=asyncio.Event)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Held for one `send`: a long text goes out in pieces while the program reads it.
+    _writing: asyncio.Lock = field(default_factory=asyncio.Lock)
     _reader: asyncio.Task[None] | None = None
     # Number of `recv()` calls long-polling this session. A live waiter means
     # the session is in use, so the idle sweep must not reap it: a
@@ -432,22 +542,56 @@ class Session:
     # policy classifies this plus the next send, so a destructive command split
     # across several `session_send` calls is seen whole.
     pending: str = ""
+    # The same line as it was sent, and whether it was cut: see `_advance_keys`.
+    keys: str = ""
+    keys_cut: bool = False
+    # True while `keys` may hold input that was withheld from the audit record.
+    pending_secret: bool = False
     # The last few hundred bytes the session produced, kept (independently of the
     # recv buffer, which `recv` drains) so the registry can tell whether the
-    # session is sitting at a secret prompt. Cleared when input is sent.
+    # session is sitting at a secret prompt. Cleared when input submits the line.
     tail: bytearray = field(default_factory=bytearray)
+    # True after withheld input that did not submit the line: more of it may follow.
+    answering: bool = False
+
+    def typed(self) -> TypedLine:
+        """The line that is being typed."""
+        return TypedLine(self.pending, None if self.keys_cut else self.keys, self.pending_secret)
+
+    def follow(self, data: bytes, secret: bool, limit: int) -> bool:
+        """Work out the line that is being typed after ``data``. Whether Enter submitted it and
+        nothing follows, so that the prompt, if there was one, is answered."""
+        typed = data.decode("utf-8", "replace")
+        self.pending = _advance_line(self.pending, typed, limit)
+        self.keys, self.keys_cut = _advance_keys(self.keys, self.keys_cut, typed)
+        # A reader that returns without Enter (`read -n`) leaves the secret in both.
+        self.pending_secret = self.keys != "" and (secret or self.pending_secret)
+        answered = not self.pending and any(ch in _ENTER for ch in typed)
+        # A secret may arrive in several sends, or be erased and retyped, at the same prompt.
+        self.answering = secret and not answered
+        return answered
 
 
 class SessionRegistry:
-    """Owns all live sessions and enforces the resource envelope."""
+    """Owns all live sessions and enforces the resource envelope.
 
-    def __init__(self, max_sessions: int, idle_timeout: float, buffer_cap: int) -> None:
+    ``line_max`` bounds what is kept of a line that several calls type.
+    """
+
+    def __init__(
+        self,
+        max_sessions: int,
+        idle_timeout: float,
+        buffer_cap: int,
+        line_max: int = _PENDING_MAX,
+    ) -> None:
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
         self._teardowns: set[asyncio.Future[Any]] = set()
         self._max = max_sessions
         self._idle = idle_timeout
         self._cap = buffer_cap
+        self._line_max = line_max
 
     async def add(
         self,
@@ -480,7 +624,10 @@ class SessionRegistry:
                 sess.dropped += overflow
                 del sess.buffer[:overflow]
             sess.buffer += data if size <= self._cap else data[size - self._cap :]
-            if size >= _TAIL_BYTES:
+            if sess.answering:
+                # Without the mask, or a long secret would push its own prompt out.
+                sess.tail[:] = _MASKED_ECHO_RE.sub(b"", sess.tail + data)[-_TAIL_BYTES:]
+            elif size >= _TAIL_BYTES:
                 sess.tail[:] = data[-_TAIL_BYTES:]
             else:
                 sess.tail += data
@@ -513,16 +660,20 @@ class SessionRegistry:
 
     async def pending_input(self, sid: str) -> str:
         """The partial line already typed into the session (never raises)."""
+        return (await self.pending_line(sid)).pending
+
+    async def pending_line(self, sid: str) -> TypedLine:
+        """:meth:`pending_input` and what else is known about that line (never raises)."""
         async with self._lock:
             sess = self._sessions.get(sid)
-        return sess.pending if sess is not None else ""
+        return TypedLine() if sess is None else sess.typed()
 
     async def awaiting_secret(self, sid: str) -> bool:
         """True if the session is at a prompt for a secret (never raises).
 
         Two independent signals: the last output line reads like a password
-        prompt (works for local and SSH sessions), or the local PTY has echo
-        switched off (what ``sudo``/``ssh``/``passwd`` do while reading one).
+        prompt (works for local and SSH sessions), or the local PTY is in the
+        state a secret is read in (what ``sudo``/``ssh``/``passwd`` set up).
         Used so the audit trail can withhold the next input, which has no
         keyword for pattern redaction to find.
         """
@@ -530,19 +681,49 @@ class SessionRegistry:
             sess = self._sessions.get(sid)
         if sess is None:
             return False
-        echo_off = getattr(sess.transport, "echo_off", None)
-        if callable(echo_off):
+        reads_secret = getattr(sess.transport, "reads_secret", None)
+        if callable(reads_secret):
             with contextlib.suppress(Exception):
-                if echo_off():
+                if reads_secret():
                     return True
-        return _looks_like_secret_prompt(bytes(sess.tail))
+        return _looks_like_secret_prompt(bytes(sess.tail), answering=sess.answering)
 
-    async def send(self, sid: str, data: bytes) -> None:
+    async def send(
+        self, sid: str, data: bytes, *, secret: bool = False, line: TypedLine | None = None
+    ) -> None:
+        """Write ``data``. ``secret`` says the audit record withholds it. ``line`` is the line
+        it was checked behind: if that is another one by now, nothing is written."""
         sess = await self._get(sid)
         sess.last_used = time.monotonic()
-        sess.pending = _advance_line(sess.pending, data.decode("utf-8", "replace"))
-        sess.tail.clear()  # the prompt (if any) is being answered now
-        await sess.transport.write(data)
+        async with sess._writing:
+            await self._get(sid)  # it may have been closed in the meantime
+            if line is not None and line != sess.typed():
+                raise SessionError(
+                    "the line typed into this session has changed since this call was checked; "
+                    "nothing was sent. Issue the call again, with a new confirmation if it used one"
+                )
+            await self._write(sess, data, secret)
+        # An SSH channel has taken the text by now. The wait until it left holds up no other call.
+        drain = getattr(sess.transport, "drain", None)
+        if callable(drain):
+            await drain()
+
+    async def _write(self, sess: Session, data: bytes, secret: bool) -> None:
+        """Write ``data``. The line that is being typed holds what the program was given of it."""
+        line = sess.pending, sess.keys, sess.keys_cut, sess.pending_secret, sess.answering
+        prompt = bytes(sess.tail)
+        written = getattr(sess.transport, "written", 0)
+        answered = sess.follow(data, secret, self._line_max)
+        if answered:
+            sess.tail.clear()  # before the program can print the next prompt
+        try:
+            await sess.transport.write(data)
+        except BaseException:  # refused, cancelled or closed
+            sess.pending, sess.keys, sess.keys_cut, sess.pending_secret, sess.answering = line
+            sent = data[: getattr(sess.transport, "written", 0) - written]
+            if not (sent and sess.follow(sent, secret, self._line_max)) and answered:
+                sess.tail[:] = (prompt + sess.tail)[-_TAIL_BYTES:]
+            raise
 
     async def recv(self, sid: str, timeout: float, max_bytes: int) -> str:
         sess = await self._get(sid)
@@ -589,6 +770,8 @@ class SessionRegistry:
     async def kill(self, sid: str, sig: int) -> None:
         sess = await self._get(sid)
         sess.transport.signal(sig)
+        if sig == signal.SIGINT:  # as Ctrl-C does, it makes most shells drop the line
+            sess.keys, sess.keys_cut = _advance_keys(sess.keys, sess.keys_cut, "\x03")
         sess.last_used = time.monotonic()
 
     async def close(self, sid: str) -> None:

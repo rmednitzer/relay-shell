@@ -294,6 +294,11 @@ class Policy:
         self._allow = re.compile(allow) if allow else None
         self.opaque_tier = opaque_tier
 
+    @property
+    def restricts(self) -> bool:
+        """Whether any call can be refused for its text (ADR 0013: by default none is)."""
+        return self.mode != "open" or self._deny is not None
+
     def check(
         self,
         tool: str,

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import pty
 import re
 import signal
 import time
+import tty
 from collections.abc import Callable
 from pathlib import Path
 
@@ -391,3 +393,246 @@ async def test_close_with_an_empty_group_does_not_wait_for_the_grace(
     elapsed, rc = await _timed_close(["/bin/sleep", "30"])
     assert elapsed < 1.0
     assert rc == -signal.SIGTERM
+
+
+# --- Two calls that type into one session at the same time (A24-S18) --------
+
+
+async def test_two_texts_sent_at_once_arrive_one_after_the_other(tmp_path: Path) -> None:
+    """A long text is written in pieces while the program reads it."""
+    reg = SessionRegistry(8, 60, 65536)
+    first, second = b"a" * 60_000, b"b" * 60_000
+    got = tmp_path / "got"
+    script = f"stty raw -echo; printf ready; sleep 0.5; head -c 120000 > {got}; printf done"
+    try:
+        sid = await _spawn(reg, ["/bin/sh", "-c", script])
+        seen = ""
+        while "ready" not in seen:
+            seen += await reg.recv(sid, timeout=5, max_bytes=4096)
+        # Neither write may be left waiting for a program that has long read on.
+        await asyncio.wait_for(asyncio.gather(reg.send(sid, first), reg.send(sid, second)), 20)
+        while "done" not in seen:
+            seen += await reg.recv(sid, timeout=5, max_bytes=4096)
+        assert got.read_bytes() == first + second
+    finally:
+        await reg.shutdown()
+
+
+async def _raw_terminal() -> tuple[LocalPtyTransport, int, int]:
+    """A transport, its descriptor, and the end that a program would read."""
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    os.set_blocking(master, False)
+    proc = await asyncio.create_subprocess_exec("/bin/sleep", "30", start_new_session=True)
+    return LocalPtyTransport(master, proc), master, slave
+
+
+async def test_a_text_that_waits_for_the_program_ends_with_its_session(tmp_path: Path) -> None:
+    transport, master, slave = await _raw_terminal()
+    opened = {slave}
+    try:
+        # This end stays open and nobody reads it, so no hang-up wakes the writer.
+        waiting = asyncio.create_task(transport.write(b"a" * 300_000))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        await transport.aclose()
+        # Else the next session that gets this descriptor number could not be read.
+        assert not asyncio.get_running_loop().remove_writer(master)
+        with pytest.raises(SessionError, match="session ended before all"):
+            await asyncio.wait_for(waiting, 5)
+        # The number of the closed descriptor can belong to another file by now.
+        other = tmp_path / "other"
+        fd = os.open(other, os.O_WRONLY | os.O_CREAT)
+        opened |= {fd, os.dup2(fd, master)}
+        with pytest.raises(SessionError, match="session ended before all"):
+            await transport.write(b"late")
+        assert other.read_bytes() == b""
+        terminals = pty.openpty()
+        opened |= {*terminals, os.dup2(terminals[1], master)}
+        transport.resize(33, 44)
+        assert os.get_terminal_size(terminals[1]).columns != 33
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+async def test_a_text_that_waits_for_the_program_ends_with_the_program() -> None:
+    transport, _, slave = await _raw_terminal()
+    reader = asyncio.create_task(transport.read_loop(lambda data: None))
+    try:
+        waiting = asyncio.create_task(transport.write(b"a" * 300_000))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        os.close(slave)
+        with pytest.raises(SessionError, match="session ended before all"):
+            await asyncio.wait_for(waiting, 5)
+        await asyncio.wait_for(reader, 5)
+    finally:
+        reader.cancel()
+        await transport.aclose()
+
+
+async def test_a_terminal_that_cannot_be_written_is_an_ended_session() -> None:
+    transport, master, slave = await _raw_terminal()
+    null = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(null, master)
+        with pytest.raises(SessionError, match="session ended before all"):
+            await transport.write(b"ls\n")
+    finally:
+        os.close(null)
+        os.close(slave)
+        await transport.aclose()
+
+
+async def test_the_line_holds_only_what_the_program_was_given() -> None:
+    """A24-S18: the next text is checked behind this line."""
+    reg = SessionRegistry(8, 60, 65536, line_max=1 << 20)
+    transport, master, slave = await _raw_terminal()
+    sess = await reg.add(kind="local", title="t", transport=transport, cols=80, rows=24)
+    try:
+        await reg.send(sess.id, b"echo ")
+        sess.tail[:] = b"Password: "
+        waiting = asyncio.create_task(reg.send(sess.id, b"a" * 300_000 + b"\x15b\n"))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert not asyncio.get_running_loop().remove_writer(master)
+        assert 5 < transport.written < 300_000
+        typed = "echo " + "a" * (transport.written - 5)
+        assert (await reg.pending_line(sess.id))[:2] == (typed, None)
+        assert await reg.awaiting_secret(sess.id)
+        got = b""
+        while len(got) < transport.written:
+            got += os.read(slave, 65536)
+        assert got.decode() == typed
+    finally:
+        os.close(slave)
+        await reg.shutdown()
+
+
+async def test_a_refused_text_is_not_a_part_of_the_line() -> None:
+    reg = SessionRegistry(8, 60, 65536)
+    transport = _Gated()
+    transport.gate.set()
+    sess = await reg.add(kind="ssh", title="t", transport=transport, cols=80, rows=24)
+    await reg.send(sess.id, b"rm -rf ")
+    line = await reg.pending_line(sess.id)
+    sess.tail[:] = b"Password: "
+    transport.refuses = True
+    for text in (b"\x15", b"\x03", b"\n", b"x"):
+        with pytest.raises(SessionError, match="not reading"):
+            await reg.send(sess.id, text)
+        assert await reg.pending_line(sess.id) == line
+        assert await reg.awaiting_secret(sess.id)  # nothing answered the prompt
+    await reg.shutdown()
+
+
+async def test_a_prompt_stays_answered_by_the_part_that_was_given() -> None:
+    class _Ends(_Gated):
+        written = 0
+
+        async def write(self, data: bytes) -> None:
+            self.written += len(data) // 2
+            raise SessionError("the session ended before all of the text was sent")
+
+    reg = SessionRegistry(8, 60, 65536)
+    sess = await reg.add(kind="local", title="t", transport=_Ends(), cols=80, rows=24)
+    sess.tail[:] = b"Password: "
+    with pytest.raises(SessionError, match="ended before all"):
+        await reg.send(sess.id, b"one\ntwo\n", secret=True)
+    assert not await reg.awaiting_secret(sess.id)
+    assert (await reg.pending_line(sess.id)).pending == ""
+    await reg.shutdown()
+
+
+async def test_a_text_does_not_wait_until_an_earlier_one_has_left() -> None:
+    """The remote end does not read. Both texts are queued, and both calls wait at once."""
+    reg = SessionRegistry(8, 60, 65536)
+    transport = _Gated()
+    transport.gate.set()
+    transport.left.clear()
+    sess = await reg.add(kind="ssh", title="t", transport=transport, cols=80, rows=24)
+    sends = [asyncio.create_task(reg.send(sess.id, text)) for text in (b"echo a\n", b"\x03")]
+    await asyncio.sleep(0.05)
+    assert transport.got == b"echo a\n\x03"
+    assert transport.draining == 2
+    transport.left.set()
+    await asyncio.wait_for(asyncio.gather(*sends), 5)
+    await reg.shutdown()
+
+
+class _Gated:
+    """A transport that writes the second half of a text once ``gate`` is open. What it wrote
+    has left once ``left`` is set."""
+
+    returncode = None
+
+    def __init__(self) -> None:
+        self.got = b""
+        self.gate = asyncio.Event()
+        self.left = asyncio.Event()
+        self.left.set()
+        self.draining = 0
+        self.refuses = False
+
+    async def drain(self) -> None:
+        self.draining += 1
+        await self.left.wait()
+
+    async def write(self, data: bytes) -> None:
+        if self.refuses:
+            raise SessionError("remote is not reading input")
+        half = len(data) // 2
+        self.got += data[:half]
+        await self.gate.wait()
+        self.got += data[half:]
+
+    def resize(self, cols: int, rows: int) -> None:
+        pass
+
+    def signal(self, sig: int) -> None:
+        pass
+
+    async def read_loop(self, sink: object) -> None:
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_a_text_is_checked_against_the_line_it_will_follow() -> None:
+    reg = SessionRegistry(8, 60, 65536)
+    transport = _Gated()
+    sess = await reg.add(kind="ssh", title="t", transport=transport, cols=80, rows=24)
+    line = await reg.pending_line(sess.id)
+    first = asyncio.create_task(reg.send(sess.id, b"echo ", line=line))
+    late = asyncio.create_task(reg.send(sess.id, b"rm -rf ./victim\n", line=line))
+    await asyncio.sleep(0.05)
+    transport.gate.set()
+    await first
+    with pytest.raises(SessionError, match="nothing was sent"):
+        await late
+    assert transport.got == b"echo "
+    # Behind the line as it is now, and from a caller that checked nothing, it is sent.
+    await reg.send(sess.id, b"a", line=await reg.pending_line(sess.id))
+    await reg.send(sess.id, b"b\n")
+    assert transport.got == b"echo ab\n"
+    await reg.shutdown()
+
+
+async def test_a_text_that_waited_is_not_written_after_the_session_closed() -> None:
+    reg = SessionRegistry(8, 60, 65536)
+    transport = _Gated()
+    sess = await reg.add(kind="ssh", title="t", transport=transport, cols=80, rows=24)
+    first = asyncio.create_task(reg.send(sess.id, b"echo a\n"))
+    late = asyncio.create_task(reg.send(sess.id, b"echo b\n"))
+    await asyncio.sleep(0.05)
+    await reg.close(sess.id)
+    transport.gate.set()
+    await first
+    with pytest.raises(SessionError, match="unknown session"):
+        await late
+    assert transport.got == b"echo a\n"

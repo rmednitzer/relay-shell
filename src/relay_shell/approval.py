@@ -69,10 +69,11 @@ MAX_SIGNATURE_CHARS = 16_384
 CHALLENGE_ARGS_CHARS = 4096
 _MAX_ARGS_CHARS = CHALLENGE_ARGS_CHARS
 # The arguments that say what runs, where and on what: the command line, script,
-# interpreter, stdin, text typed into a session, the target host(s), the working
-# directory and the paths or forward spec a transfer acts on. They are rendered first, in
-# this order, and in full: when they alone do not fit in CHALLENGE_ARGS_CHARS the
-# challenge is refused (ChallengeTooLarge), never signed cut (ADR 0015, CS-8).
+# interpreter, stdin, text typed into a session and the line it continues, the target
+# host(s), the working directory and the paths or forward spec a transfer acts on. They
+# are rendered first, in this order, and in full: when they alone do not fit in
+# CHALLENGE_ARGS_CHARS the challenge is refused (ChallengeTooLarge), never signed cut
+# (ADR 0015, CS-8).
 CHALLENGE_EFFECT_FIELDS: tuple[str, ...] = (
     "host",
     "hosts",
@@ -81,6 +82,7 @@ CHALLENGE_EFFECT_FIELDS: tuple[str, ...] = (
     "interpreter",
     "stdin",
     "data",
+    "line",
     "cwd",
     "local",
     "remote",
@@ -96,10 +98,11 @@ CHALLENGE_DATA_CHARS = 500
 class ChallengeTooLarge(ValueError):
     """The effect-bearing arguments alone do not fit in the challenge line."""
 
-    def __init__(self, rendered: int) -> None:
+    def __init__(self, rendered: int | None = None) -> None:
+        size = "more characters" if rendered is None else f"{rendered} characters, more"
         super().__init__(
-            f"the command, script or target of this call renders to {rendered} characters, "
-            f"more than the {_MAX_ARGS_CHARS} a signed challenge shows"
+            f"the command, script or target of this call renders to {size} "
+            f"than the {_MAX_ARGS_CHARS} a signed challenge shows"
         )
         self.rendered = rendered
 
