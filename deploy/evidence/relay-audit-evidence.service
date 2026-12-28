@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Bound verification and all three transfers. A live SSH peer can still stall rsync.
+TimeoutStartSec=45min
+TimeoutStopSec=30s
 User=relay-shell
 Group=relay-shell
 EnvironmentFile=-/etc/relay-shell/audit-evidence.env

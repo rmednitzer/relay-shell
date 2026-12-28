@@ -12,7 +12,8 @@ A genesis reset that follows an older retained segment is fail-closed: it is
 accepted only when its exact first record timestamp appears in a root-owned
 approval ledger. This avoids broad date cutoffs and keeps each exception
 reviewable. A log that starts again at genesis with no older segment left needs
-no entry, so watch `latest_epoch`.
+no entry for local verification. **Not in v0.7.0.** Replacing a different
+off-host epoch in pull mode needs its own [review](#reviewing-an-epoch-change).
 
 ## Install
 
@@ -57,12 +58,25 @@ strictly). Retention, the remote check and the rsync path are described below.
 
 The verifier reads every `audit.jsonl*` file in `RELAY_AUDIT_LOG_DIR`, so the relay's log must
 be named `audit.jsonl` there (the default `RELAY_SHELL_AUDIT_PATH`). The audit chain must be
-on (`RELAY_SHELL_AUDIT_CHAIN=true`). A history without any chained record fails the run, and so
-does an unchained record that follows chained ones in the same file. A file that holds only
-unchained records is skipped without an error, so confirm after a configuration change that
-`latest_seq` in the anchor still grows.
-When several
-relay processes share the chained log (ADR 0019), the directory also holds the lock file
+on (`RELAY_SHELL_AUDIT_CHAIN=true`). A history without any chained record fails the run.
+
+**Not in v0.7.0.** Every archive must contain a chained record. Legacy JSON records
+may precede the first retained genesis in that same file. A later unchained record,
+including one before a rotation's first chained record, stops the sync. A new
+`audit.jsonl` can be empty or have only its first append in progress if a retained
+archive establishes the chain.
+
+Use regular files for segments, the ledger, checkpoints, verification history and
+anchors. The verifier rejects final symbolic links and refuses to write through
+multiply linked files. The operator must protect parent directories and prevent
+replacement between verification and rsync. These are separate reads.
+
+Before upgrading, check the matching files. Preserve any pre-chain archives
+separately, outside the `audit.jsonl*` set, after verifying their provenance.
+If verification fails, preserve the affected files and investigate before
+restarting the sync. Check that the next valid anchor reaches the destination.
+
+When several relay processes share the chained log (ADR 0019), the directory also holds the lock file
 `.audit.jsonl.lock`; its leading dot keeps it out of `audit.jsonl*`, so it is neither verified
 nor copied, and the records of all processes form one chain.
 
@@ -94,6 +108,37 @@ The verifier requires:
 The timestamp identifies the first record of the new genesis segment exactly.
 Do not approve a range, a date, or a host-wide bypass. Preserve incident
 evidence outside this file and put a concise evidence reference in `reason`.
+
+### Reviewing an epoch change
+
+**Not in v0.7.0.** When `latest_epoch` changes, pull mode stops before sending
+any files. Keep the remote snapshot and a separate copy of the local evidence.
+Check both histories and establish why the chain restarted. A historical reset
+timestamp or approval of a pruned head only explains a local seam. A repeated
+JSON field name in either anchor or the ledger stops the run. Check the
+original evidence to resolve the ambiguity.
+
+After review, add an `approved_epoch_changes` array to the same version 1
+ledger, preserving the existing entries. Each entry has this shape. Replace
+the example values with the remote anchor's `latest_chain`, the local anchor's
+`latest_epoch` (both 64 lowercase hex characters) and the review details.
+
+```json
+{
+  "remote_chain": "1111111111111111111111111111111111111111111111111111111111111111",
+  "local_epoch": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "approved_at": "2026-02-01T12:00:00+00:00",
+  "reason": "Compared the retained snapshot with the reviewed replacement chain."
+}
+```
+
+Rerun the whole sync so verification and comparison use the same ledger.
+A changed remote tip requires another review. If the local epoch is unknown
+(`null`), recover it from independent evidence before replacing a known one.
+When both epochs are unknown, the sequence and fork checks still apply.
+Retire the entry after verifying the off-host copy. It can be reused if that
+exact remote tip is restored. Keep one publisher per destination since the
+remote anchor can still change between the pull and the write.
 
 ## Retention and pruning
 
@@ -169,6 +214,12 @@ A valid anchor requires:
 - a beginning for the retained history that is either genesis-anchored or a verified
   continuation after logrotate pruned older segments (see "Retention and pruning").
 
+**Not in v0.7.0.** Both readers reject malformed UTF-8, repeated JSON keys,
+non-finite numbers, nesting deeper than 512 objects and arrays, and incomplete
+or ill-typed chain fields. Chained timestamps need an offset and must convert
+to UTC. A newline ends a record, so even the last line fails if it is damaged
+and ends in a newline. Check existing logs before upgrading both verifiers.
+
 Problems are reported per line and the verifier keeps checking the rest of the segment: a
 line that is not UTF-8 or not JSON, a hash mismatch, a sequence or `prev` break. Two cases
 have their own message:
@@ -178,8 +229,8 @@ have their own message:
   degraded, and continues the chain, so the fragment is one `invalid JSON` error. The next
   record's sequence and `prev` are not checked against the record before the fragment:
   the record it lost is reported once, not as three breaks. The run still fails, because a
-  record is missing. Only the last line of the live `audit.jsonl` is tolerated as an append
-  in progress (`torn_tails` in the evidence).
+  record is missing. Only an unfinished last record of the live `audit.jsonl`
+  can count as an append in progress (`torn_tails` in the evidence).
 - **A lone surrogate.** A relay before 0.6.0 wrote an undecodable file name (from a Tier-3
   content binding) or a client's lone `\udcff` escape as a JSON escape and hashed it
   lossily. The chain hash is strict UTF-8 (ADR 0007, "Lone surrogates"), so such a record is
@@ -215,20 +266,57 @@ the off-host copy. Before publishing, the wrapper therefore pulls the remote
 `latest-anchor.json` and runs `relay-audit-evidence --check-remote-anchor` on it
 (`RELAY_AUDIT_REMOTE_CHECK=pull`, the default). Within one chain epoch it refuses (exit 4) a
 local anchor whose `latest_seq` is behind the remote one, or whose `latest_chain` differs at
-the same sequence. A different epoch is a new chain and is not compared, whether or not a
-reset was approved, and its files replace off-host files of the same name. Compare every
-change of `latest_epoch` with a snapshot from before it. If the
-remote anchor does not exist yet (first sync: rsync reports only a missing source file) the
-check is skipped with a message. Every other pull failure stops the run, including a generic
-rsync exit 23 for a permission or I/O error, an oversized anchor (the pull is capped at 64 KiB
+the same sequence. **Not in v0.7.0.** A different epoch requires a
+[matching review](#reviewing-an-epoch-change) or the sync exits 4. An invalid or
+incomplete anchor stops the run (exit 2). If the
+remote anchor does not exist yet, the first sync skips comparison with a message.
+**Not in v0.7.0.** The pull needs rsync support for `--ignore-missing-args` and
+`--stats`. Only a successful pull with zero source files, no diagnostics and no
+local copy of the remote anchor qualifies. Any transfer error stops the run,
+including rsync exit 23. The wrapper also refuses an oversized anchor (the pull is capped at 64 KiB
 and the parser at the same size) and an unknown `RELAY_AUDIT_REMOTE_CHECK` value (only `pull`
 and `off` are accepted). A write-only destination cannot be read back, so it needs
 `RELAY_AUDIT_REMOTE_CHECK=off` set explicitly. A local chain that is ahead is accepted without
 proving that the remote anchor is its ancestor. This check
 protects the history that is already off-host; it does not make the destination append-only.
 
-The sync has no network timeout of its own. A destination that stops answering holds the run,
-and the timer starts no new one meanwhile. Alert on the age of the last anchor.
+**Not in v0.7.0.** The hourly oneshot has 45 minutes to verify, pull and publish.
+On timeout systemd stops the unit with a 30-second stop grace. The timer can
+start a later run once the old one stops. Size `TimeoutStartSec` for the slowest
+expected transfer if using a drop-in. Leave room before the next hourly run.
+
+On each pass SSH allows 30 seconds for connection and handshake. After 30
+seconds without incoming data it sends an encrypted liveness request over
+that connection, with `ServerAliveCountMax=3`. These command-line options
+override per-host settings. A peer can answer them while rsync stalls.
+Running the wrapper outside the service needs a separate overall deadline.
+
+Alert on the age of the last anchor and on service failures. After a timeout
+check the last independent snapshot, the receiver's files and both anchors.
+An interrupted push can already have replaced some files. Reconcile them
+before retrying. The wrapper never retries a failed pass or publishes the
+anchor after a failed payload.
+
+### Two-host rehearsal
+
+On 2026-12-27 the wrapper ran between two disposable Linux guests on an isolated
+link using OpenSSH 10.0p2, an unprivileged receiver and rsync 3.5.0 at both ends.
+To repeat with synthetic data, pin the receiver's host key and keep pull mode on.
+
+1. Start with an empty destination directory. Publish a valid chain, repeat it
+   and then extend it. After each success, compare all four files byte for byte
+   with the sender's live segment, verification history, checkpoints and anchor.
+2. Try a mismatched host key and a read-only destination. Require failure with
+   no change to the destination. Restore the original settings.
+3. Offer a shorter chain in the same epoch and then a different tip at the same
+   sequence. Both must exit 4 and leave all four files unchanged. Return to a
+   valid extension and confirm the next run succeeds.
+
+The rehearsal passed these checks. It does not qualify a production receiver,
+its forced command or its snapshot policy. The paired rsync regression test in
+`tests/test_evidence_deploy.py` runs without SSH and also checks an oversized anchor.
+
+### Destination controls
 
 Harden the destination as well:
 
