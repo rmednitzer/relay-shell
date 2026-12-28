@@ -23,7 +23,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from relay_shell import patterns
-from relay_shell.policy import Tier, classify
+from relay_shell.policy import Policy, Tier, classify
 from relay_shell.redaction import SHELL_FIELDS, redact, redact_args
 
 # --- profiles ---------------------------------------------------------------
@@ -464,3 +464,21 @@ def test_classify_readonly_tools_stay_tier_zero(text: str) -> None:
     for tool in ("server_info", "ssh_hosts", "ssh_check", "session_list", "audit_tail"):
         tier = classify(tool, text)
         assert tier is Tier.READ_ONLY, f"{tool} escaped tier 0 with command={text!r}"
+
+
+@given(
+    st.sampled_from(["open", "guarded", "readonly"]),
+    st.sampled_from(["", "report ", "rep\\\nort ", "sh -c 'report' ", "systemctl restart "]),
+    _TEXT,
+)
+def test_logical_deny_can_only_restrict(mode: str, prefix: str, value: str) -> None:
+    raw = Policy(mode, deny="^session_send report", allow="^session_send systemctl")
+    extra = Policy(
+        mode, deny="^session_send report", allow="^session_send systemctl", deny_logical=True
+    )
+    before = raw.check("session_send", prefix + value, also=(value,))
+    after = extra.check("session_send", prefix + value, also=(value,))
+    assert before.allowed or not after.allowed
+    assert (before.tier, before.basis) == (after.tier, after.basis)
+    if before != after:
+        assert not after.allowed and after.reason == "matched RELAY_SHELL_POLICY_DENY"

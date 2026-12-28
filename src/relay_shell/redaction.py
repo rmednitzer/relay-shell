@@ -24,7 +24,9 @@ compact ``-p<value>`` rule requires a MySQL-family CLI to avoid masking
 SSH ports. Command-specific rules also cover positional passwords for
 ``htpasswd -b`` and ``wpa_passphrase``, inline curl cookies, simple
 password pipes to ``sudo -S`` and ``chpasswd``, and password records fed
-directly to ``chpasswd`` (v20). These depend on visible command syntax.
+directly to ``chpasswd`` (v20). A direct ``sudo -S`` also masks the first input
+record. A literal ``sh -c`` argument can be read after removing one level of
+quotes. These depend on visible command syntax.
 They cannot infer the expansion of a variable or a shell alias.
 
 Beyond those syntaxes, a set of *structurally anchored* provider token
@@ -33,9 +35,9 @@ a log line, not just behind a known prefix. These track the canonical
 secret-scanning rulesets (gitleaks / GitHub secret scanning): GitHub PAT
 and ``gh[pousr]_`` tokens, OpenAI ``sk-`` (including the
 ``sk-proj-``/``sk-svcacct-``/``sk-admin-`` prefixes), AWS access key ids,
-Slack ``xox*`` tokens and incoming-webhook URLs, Google API keys (``AIza``)
-and OAuth tokens (``ya29.``), Stripe ``sk_``/``rk_`` keys, GitLab ``glpat-``
-tokens, npm ``npm_`` tokens, PyPI ``pypi-`` upload tokens, Anthropic
+Slack ``xox*`` and ``xapp-`` tokens and incoming-webhook URLs, Google API keys (``AIza``)
+and OAuth tokens (``ya29.``), Stripe ``sk_``/``rk_`` keys, GitLab access, runner,
+deploy and OAuth tokens, npm ``npm_`` tokens, PyPI ``pypi-`` upload tokens, Anthropic
 ``sk-ant-`` keys, HuggingFace ``hf_`` tokens, and JWTs. The anchor is the
 prefix and a length floor, never the value's character class, so the rule
 survives a provider rotating its alphabet.
@@ -63,7 +65,8 @@ for the command, so the next word is none of ``TOKEN= reboot``, ``x=token: reboo
 ``>token: reboot``, and in ``TOKEN="" gh api "x"`` the second quote opens no value. Outside
 quotes a value ends at the first blank, a header value behind its credential. ``stdin`` and
 here-documents can be YAML or an environment file, where ``x=token: abc`` holds a value.
-There, and in quotes, only the forms with ``TOKEN=`` are kept apart.
+There, and in quotes, only the forms with ``TOKEN=`` are kept apart. For a standalone
+shell, a plain input stream and a single literal here-document instead use script rules.
 
 In text typed into a session (``data``) a control character is a key (v22). The terminal or
 line editor acts on Backspace, Ctrl-U or Ctrl-C before a shell sees the quote around it. So
@@ -119,11 +122,12 @@ from functools import cached_property
 from itertools import zip_longest
 from typing import Any
 
-from . import patterns
+from . import patterns, shellsyntax
 
 __all__ = [
     "SHELL_FIELDS",
     "IncompleteScan",
+    "MaskReview",
     "redact",
     "redact_args",
     "redact_args_counted",
@@ -158,6 +162,8 @@ _WHOLE_MATCH_HINTS = (
     "sk-",
     "hf_",
     "AKIA",
+    "ASIA",
+    "xapp-",
     "xox",
     "hooks.slack.com/services/",
     "AIza",
@@ -165,6 +171,9 @@ _WHOLE_MATCH_HINTS = (
     "sk_",
     "rk_",
     "glpat-",
+    "glrt-",
+    "gldt-",
+    "gloas-",
     "npm_",
     "pypi-",
     "ey",
@@ -352,12 +361,12 @@ def _edited(text: str, edits: _Edits) -> str:
     return "".join((*out, text[pos:]))
 
 
-def _mark_data(text: str, states: bytearray, start: int, end: int) -> int:
-    """Mark ``text[start:end]`` as data, up to the first key in it. Return its place, else -1."""
+def _mark_data(text: str, states: bytearray, start: int, end: int, state: int = _DATA) -> int:
+    """Mark a quoted span up to its first editing key. Return the key's place, else -1."""
     key = _KEY.search(text, start, end)
     if key:
         end = key.start()
-    states[start:end] = bytes([_DATA]) * (end - start)
+    states[start:end] = bytes([state]) * (end - start)
     return end if key else -1
 
 
@@ -527,7 +536,8 @@ def _lex(
             if not plain or (not quoted and _PARENTHESIS.search(plain[0])):
                 return j  # `"${x#'"'}"`, `((1 ' ))`: it is not certain which quotes are a pair
             i = plain.end()
-            states[j:i] = bytes([_DQ]) * (i - j)
+            if (key := _mark_data(text, states, j, i, _DQ)) >= 0:
+                return key
         elif quoted and c in "<>":
             if param:  # bash runs the `<(...)` in `"${x#<(...)}"`
                 states[j] = _LIVE
@@ -772,7 +782,49 @@ def _perhaps_before_commands(text: str, start: int) -> Iterator[int]:
         word = m.end()
 
 
-def _read(text: str, typed: bool, script: bool) -> _Reading:
+def _shell_input(text: str, *, document: bool = False) -> str | None:
+    """A standalone, literal shell reader. Return its document or "" for stdin.
+
+    With a wrapper, an option taking a value, a script name or another
+    command there can be a different reader. Keep the data rules then.
+    """
+    if len(text) > _REDACT_SCAN_MARGIN or "sh" not in text:
+        return None
+    header = text.partition("<<")[0] if document else text
+    if not re.fullmatch(r"[a-z/ \t-]+\n?", header):
+        return None
+    parsed = shellsyntax.lex(text)
+    if not parsed.parsed or parsed.unread or len(parsed.lines) != 1:
+        return None
+    words = parsed.lines[0]
+    body = ""
+    if document:
+        if len(words) < 3 or words[-2] != ("<<", shellsyntax.OP):
+            return None
+        delimiter, kind = words[-1]
+        if kind != shellsyntax.QUOTED or not isinstance(delimiter, shellsyntax.Word):
+            return None
+        doc = delimiter.heredoc
+        if doc is None or not doc.quoted or doc.strip_tabs:
+            return None
+        if text.partition("\n")[2].removesuffix("\n") != doc.body + doc.delimiter:
+            return None
+        body = doc.body
+        words = words[:-2]
+    if not words or words != [(arg, shellsyntax.WORD) for arg in header.split()]:
+        return None
+    name = words[0][0]
+    if not re.fullmatch(r"(?:/(?:usr/)?bin/)?(?:ba|da|z|k|mk|a)?sh", name):
+        return None
+    for option, _ in words[1:]:
+        if name.endswith("bash") and option in {"--norc", "--noprofile"}:
+            continue
+        if not re.fullmatch(r"-[esu]+", option):
+            return None
+    return body
+
+
+def _read(text: str, typed: bool, script: bool, *, document: bool = True) -> _Reading:
     """Read ``text`` as a shell does, which gets it from a terminal if it is ``typed``."""
     states = bytearray(len(text))  # every character starts _LIVE
     bodies: _Spans = []
@@ -789,6 +841,22 @@ def _read(text: str, typed: bool, script: bool) -> _Reading:
         states[start:end] = command.states
         bodies += ((start + first, start + last) for first, last in command.bodies)
         commands.update(start + pos for pos in command.commands)
+    if document and script and not typed and len(bodies) == 1 and not inner:
+        # Only a single quoted here-document, with independent agreement
+        # on its exact extent. Read the body once, without further descent.
+        start, end = bodies[0]
+        body = _shell_input(text, document=True)
+        if (
+            body
+            and end == len(text)
+            and start == text.find("\n") + 1
+            and text.startswith(body, start)
+        ):
+            nested = _read(body, False, True, document=False)
+            states[start : start + len(body)] = nested.states
+            commands.update(start + pos for pos in nested.commands)
+            bodies = [(start + i, start + j) for i, j in nested.bodies]
+            bodies.append((start + len(body), end))
     bodies.sort()
     return _Reading(text, states, bodies, commands)
 
@@ -824,6 +892,17 @@ _FIELD_SOURCES = {
 }
 
 
+@dataclass(slots=True)
+class MaskReview:
+    """Whether an actual replacement could cover several words. Keep no input."""
+
+    broad: bool = False
+
+    def observe(self, value: str) -> None:
+        if not self.broad and any(c.isspace() or c in ";&|()`<>$" for c in value):
+            self.broad = True
+
+
 class _Text:
     """One version of a text: what the rules search in it, and how a shell reads it.
 
@@ -833,7 +912,8 @@ class _Text:
     ``text``.
     """
 
-    def __init__(self, text: str, source: _Source) -> None:
+    def __init__(self, text: str, source: _Source, review: MaskReview | None = None) -> None:
+        self.review = review
         self.text = text
         self.source = source
         key = _KEY_OR_ENTER if source.typed else _KEY_OR_LONE_CR
@@ -855,7 +935,12 @@ class _Text:
 
         A marker can cover a `#` or a quote, which a new reading would miss.
         """
-        new = _Text(_edited(self.text, edits), self.source)
+        if self.review is not None:
+            for start, end, _ in edits:
+                self.review.observe(self.text[start:end])
+                if self.review.broad:
+                    break
+        new = _Text(_edited(self.text, edits), self.source, self.review)
         if self.source.shell:
             new.readings = [reading.edited(edits) for reading in self.readings]
         elif self.source.json:
@@ -1283,10 +1368,55 @@ def redact(text: str, *, shell: bool = True, field: str = "") -> str:
     return redact_counted(text, shell=shell, field=field)[0]
 
 
-def redact_counted(text: str, *, shell: bool = True, field: str = "") -> tuple[str, int]:
+def redact_counted(
+    text: str, *, shell: bool = True, field: str = "", review: MaskReview | None = None
+) -> tuple[str, int]:
     """:func:`redact`, plus the number of spans it replaced."""
+    if shell and field in ("", "command", "script") and "sh" in text:
+        match = patterns.SHELL_COMMAND_STRING.fullmatch(text)
+        if match:
+            nested = _literal_program(text, match, review)
+            if nested is not None:
+                return nested
+    return _redact_text(text, shell, field, review)
+
+
+def _literal_program(
+    text: str, match: re.Match[str], review: MaskReview | None
+) -> tuple[str, int] | None:
+    """One static ``sh -c`` argument. Read it once after removing the outer quotes.
+
+    Do not infer the result of expansions. Require an exact quote round trip
+    so an edit cannot rewrite any unrelated part of the command.
+    """
+    parsed = shellsyntax.lex(text)
+    if not parsed.parsed or parsed.unread or len(parsed.lines) != 1 or len(parsed.lines[0]) != 3:
+        return None
+    program, kind = parsed.lines[0][-1]
+    if (
+        kind != shellsyntax.QUOTED
+        or not isinstance(program, shellsyntax.Word)
+        or program.substitutions
+    ):
+        return None
+    original = match["argument"]
+    quote = original[0]
+
+    def render(value: str) -> str:
+        if quote == '"':
+            value = value.translate(str.maketrans({ch: "\\" + ch for ch in '\\`"$'}))
+        return quote + value + quote
+
+    if render(program) != original:
+        return None
+    shown, count = _redact_text(program, True, "script", review)
+    start, end = match.span("argument")
+    return text[:start] + render(shown) + text[end:], count
+
+
+def _redact_text(text: str, shell: bool, field: str, review: MaskReview | None) -> tuple[str, int]:
     placeholder = patterns.REDACTION_PLACEHOLDER
-    view, total = _Text(text, _source(shell, field)), 0
+    view, total = _Text(text, _source(shell, field), review), 0
     if shell:
         view, total = _redact_positionals(view)
     for pat in (patterns.URL_CREDS_PATTERN, patterns.URL_TOKEN_USERINFO_PATTERN):
@@ -1297,18 +1427,19 @@ def redact_counted(text: str, *, shell: bool = True, field: str = "") -> tuple[s
     # credential syntax can occur (notably large PowerShell command lines).
     # Keep the hints in the same order as REDACTION_PREFIX_PATTERNS and fail
     # closed on table growth: an unlisted pattern is always evaluated.
+    names = ("key", "secret", "token", "pass", "pwd", "credential", "session", "assertion", "psk")
     prefix_hints = (
         ("authorization",),
         ("cookie",),
         ("bearer",),
-        ("key", "secret", "token", "pass", "pwd", "credential"),
-        ("key", "secret", "token", "pass", "pwd", "credential"),
+        names,
+        names,
         ("secret",),
         ("key",),
         ("sig=",),
         ("key=",),
         ("signature=",),
-        ("pass", "pwd", "secret", "token", "key", "credential"),
+        names,
         ("convertto-securestring",),
     )
     lowered = view.text.lower()
@@ -1371,6 +1502,7 @@ class IncompleteScan(ValueError):
 class _Scan:
     require_full_scan: bool
     replaced: int = 0
+    review: MaskReview | None = None
 
 
 def _scrub_str(
@@ -1381,6 +1513,7 @@ def _scrub_str(
     *,
     field: str = "",
     password_records: bool = False,
+    sudo_password: bool = False,
 ) -> str:
     scanned = text[: max_len + _REDACT_SCAN_MARGIN]
     tail = len(text) - len(scanned)
@@ -1390,12 +1523,23 @@ def _scrub_str(
         raise IncompleteScan(
             f"the command, script or target exceeds the {len(scanned)}-character redaction scan"
         )
+    if sudo_password:
+        first = scanned.partition("\n")[0].removesuffix("\r")
+        if first:
+            scanned = patterns.REDACTION_PLACEHOLDER + scanned[len(first) :]
+            if scan is not None and first != patterns.REDACTION_PLACEHOLDER:
+                scan.replaced += 1
+                if scan.review is not None:
+                    scan.review.observe(first)
+    review = scan.review if scan else None
     if password_records:
-        records, count = _sub(patterns.CHPASSWD_RECORD, _Text(scanned, _source(shell, field)))
+        records, count = _sub(
+            patterns.CHPASSWD_RECORD, _Text(scanned, _source(shell, field), review)
+        )
         scanned = records.text
         if scan is not None:
             scan.replaced += count
-    red, replaced = redact_counted(scanned, shell=shell, field=field)
+    red, replaced = redact_counted(scanned, shell=shell, field=field, review=review)
     if scan is not None:
         scan.replaced += replaced
     overflow = len(red) - max_len  # redacted chars beyond the cap (scanned part)
@@ -1445,6 +1589,7 @@ def redact_args_counted(
     shell_fields: frozenset[str] = SHELL_FIELDS,
     *,
     require_full_scan: bool = False,
+    review: MaskReview | None = None,
 ) -> tuple[dict[str, Any], int]:
     """:func:`redact_args` with a caller-chosen value cap, plus the number of spans replaced.
 
@@ -1453,7 +1598,7 @@ def redact_args_counted(
     that what they sign is not the full text. With ``require_full_scan`` an unscanned
     tail raises :class:`IncompleteScan`. The caller still checks the rendered size.
     """
-    scan = _Scan(require_full_scan)
+    scan = _Scan(require_full_scan, review=review)
     out = {}
     command = args.get("command")
     for key, value in args.items():
@@ -1464,9 +1609,15 @@ def redact_args_counted(
             and value
             and isinstance(command, str)
             and len(command) <= _REDACT_SCAN_MARGIN
-            and patterns.CHPASSWD_COMMAND.fullmatch(command)
         ):
-            out[key] = _scrub_str(value, max_len, scan, field=key, password_records=True)
+            out[key] = _scrub_str(
+                value,
+                max_len,
+                scan,
+                field="script" if _shell_input(command) is not None else key,
+                password_records=bool(patterns.CHPASSWD_COMMAND.fullmatch(command)),
+                sudo_password=bool(patterns.SUDO_STDIN_COMMAND.fullmatch(command)),
+            )
         else:
             out[key] = _scrub(value, max_len, scan, key in shell_fields, key)
     return out, scan.replaced

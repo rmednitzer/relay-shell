@@ -359,23 +359,22 @@ async def test_server_signed_approval_end_to_end(tmp_path: Path) -> None:
     assert victim.exists()
 
     # The client alone cannot arm it, with or without a made-up signature.
-    r2 = _text((await mcp.call_tool("operation_confirm", {"token": token})).content)
-    assert "operator approval required" in r2
+    missing = await mcp.call_tool("operation_confirm", {"token": token})
+    assert "operator approval required" in _text(missing.content)
+    assert missing.is_error
     forged = _sign(_key(), line)
-    r3 = _text(
-        (await mcp.call_tool("operation_confirm", {"token": token, "signature": forged})).content
-    )
-    assert "does not verify" in r3
+    invalid = await mcp.call_tool("operation_confirm", {"token": token, "signature": forged})
+    assert "does not verify" in _text(invalid.content)
+    assert invalid.is_error
     r4 = _text((await mcp.call_tool("shell_exec", {"command": cmd})).content)
     assert "CONFIRM REQUIRED" in r4 and victim.exists()
 
     # The operator signs the newest challenge; that arms exactly this call.
     token, line = _plan(r4)
     good = _sign(key, line + "\n")
-    r5 = _text(
-        (await mcp.call_tool("operation_confirm", {"token": token, "signature": good})).content
-    )
-    assert "armed by operator@example" in r5
+    armed = await mcp.call_tool("operation_confirm", {"token": token, "signature": good})
+    assert "armed by operator@example" in _text(armed.content)
+    assert not armed.is_error
     r6 = _text((await mcp.call_tool("shell_exec", {"command": cmd})).content)
     assert "CONFIRM REQUIRED" not in r6
     assert not victim.exists()
@@ -391,10 +390,9 @@ async def test_server_signed_approval_end_to_end(tmp_path: Path) -> None:
     # A replayed signature does not arm the next plan of the same command.
     r7 = _text((await mcp.call_tool("shell_exec", {"command": f"rm -rf {victim}"})).content)
     token2, _ = _plan(r7)
-    r8 = _text(
-        (await mcp.call_tool("operation_confirm", {"token": token2, "signature": good})).content
-    )
-    assert "does not verify" in r8
+    replay = await mcp.call_tool("operation_confirm", {"token": token2, "signature": good})
+    assert "does not verify" in _text(replay.content)
+    assert replay.is_error
 
 
 async def test_server_challenge_shows_what_runs(tmp_path: Path) -> None:
@@ -606,3 +604,100 @@ async def test_a_long_script_without_signature_approval_is_unchanged(
     body = _text((await mcp.call_tool("shell_script", {"script": script})).content)
     assert body.startswith("[CONFIRM REQUIRED tier 3") and 'token="' in body
     assert victim.exists()
+
+
+async def test_sudo_stdin_is_hidden_in_audit_and_signed_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+
+    async def no_exec(*args: object, **kwargs: object) -> None:
+        pytest.fail("a plan must not launch a command")
+
+    monkeypatch.setattr("relay_shell.server.run_command", no_exec)
+    args = {"command": "sudo -S reboot", "stdin": "SAMPLE VALUE\necho visible\n"}
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", args)).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert body["redacted"] == 1 and "SAMPLE" not in line
+    assert "whitespace" in body["mask_warning"]
+    assert json.loads(body["args"])["stdin"] == "[REDACTED]\necho visible\n"
+    assert "SAMPLE" not in Path(cfg.audit_path).read_text()
+    assert _records(cfg.audit_path)[-1]["action"] == "confirm_plan"
+
+
+@pytest.mark.parametrize(
+    ("value", "warn"),
+    [
+        ("SAMPLE", False),
+        ("SAMPLE VALUE", True),
+        ("SAMPLE;echo", True),
+        ("SAMPLE\tVALUE", True),
+        ("SAMPLE | next", True),
+    ],
+)
+async def test_signature_warns_about_a_mask_over_whitespace_or_syntax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, warn: bool
+) -> None:
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+
+    async def no_exec(*args: object, **kwargs: object) -> None:
+        pytest.fail("the command in a plan must not run")
+
+    monkeypatch.setattr("relay_shell.server.run_command", no_exec)
+    args = {"command": "sh", "stdin": f'x=token: reboot\necho --token "{value}"\n'}
+    token, line = _plan(_text((await mcp.call_tool("shell_exec", args)).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert "reboot" in body["args"] and "SAMPLE" not in line
+    assert "SAMPLE" not in Path(cfg.audit_path).read_text()
+    assert body["redacted"] == 1 and ("mask_warning" in body) is warn
+    if warn:
+        assert "whitespace" in body["mask_warning"]
+        changed = line.replace("whitespace", "spaces")
+        bad = _sign(key, changed)
+        result = await mcp.call_tool("operation_confirm", {"token": token, "signature": bad})
+        assert "does not verify" in _text(result.content)
+
+
+async def test_signed_mask_warning_distinguishes_a_literal_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_exec(*args: object, **kwargs: object) -> None:
+        pytest.fail("the command in a plan must not run")
+
+    monkeypatch.setattr("relay_shell.server.run_command", no_exec)
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+    args = {"command": """sh -c 'echo --token "SAMPLE VALUE"; reboot'"""}
+    _, nested = _plan(_text((await mcp.call_tool("shell_exec", args)).content))
+    assert "mask_warning" in json.loads(nested[len(CHALLENGE_PREFIX) :])
+    assert "SAMPLE" not in nested and "reboot" in nested
+
+    for value, expected in (("SAMPLE VALUE", True), ("[REDACTED]", False)):
+        args = {"command": f'echo --token "{value}"; reboot'}
+        _, line = _plan(_text((await mcp.call_tool("shell_exec", args)).content))
+        body = json.loads(line[len(CHALLENGE_PREFIX) :])
+        assert ("mask_warning" in body) is expected
+        assert "SAMPLE" not in line
+
+
+async def test_warning_only_for_actual_replacements_in_effect_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_exec(*args: object, **kwargs: object) -> None:
+        pytest.fail("the command in a plan must not run")
+
+    monkeypatch.setattr("relay_shell.server.run_command", no_exec)
+    key = _key()
+    cfg = _signed_settings(tmp_path, _signers_file(tmp_path, ("operator@example", key)))
+    mcp = build_server(cfg)
+    # Environment data is bound but is outside the displayed effect group.
+    args = {"command": "echo '[REDACTED]'; reboot", "env_json": '{"TOKEN":"SAMPLE VALUE"}'}
+    _, line = _plan(_text((await mcp.call_tool("shell_exec", args)).content))
+    body = json.loads(line[len(CHALLENGE_PREFIX) :])
+    assert "SAMPLE" not in line and body["redacted"] == 1
+    assert "mask_warning" not in body

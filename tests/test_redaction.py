@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from helpers import assert_linear_text
 from relay_shell.redaction import _scrub_str, redact, redact_args, redact_args_counted
 
 
@@ -230,13 +231,7 @@ def test_win1_convertto_securestring_is_redos_bounded() -> None:
     # The ConvertTo-SecureString rule skips leading switches with a bounded
     # `{0,8}?` gap (RED-7 discipline); a large argument that repeats the cmdlet
     # with only switches (never an operand) must stay linear.
-    import time
-
-    payload = "ConvertTo-SecureString -AsPlainText " * 100000  # ~3.6 MB, no operand
-    t0 = time.perf_counter()
-    redact(payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0, f"redact() took {elapsed:.1f}s — possible ReDoS regression"
+    assert_linear_text(redact, "ConvertTo-SecureString -AsPlainText " * 100_000)
 
 
 def test_redact_cli_flag_handles_backslash_escaped_space() -> None:
@@ -400,8 +395,6 @@ def test_red5_dict_keys_are_scrubbed() -> None:
 
 # --- v12 (audit 2026-10-04, M1): paired under-scrub / over-scrub tests --------
 
-import time  # noqa: E402
-
 import pytest  # noqa: E402
 
 from relay_shell import patterns  # noqa: E402
@@ -473,19 +466,20 @@ def test_v12_unterminated_quoted_value_cannot_leak_through_truncation() -> None:
 
 
 def test_v12_new_rules_are_linear_on_adversarial_input() -> None:
-    budget = 1.0
     for blob in (
         "curl " * 4000,
+        "sh <<'EOF'\n" + "x=token: echo ok\n" * 900 + "EOF\n",
         "sshpass " * 3000,
+        "sudo -S printf" + " arg" * 4_000 + " <<< sample",
+        'bash -c "' + r"\"" * 8_000,
+        "client_assertion_type=" * 850,
         "docker login " * 2000,
         "--a-" * 6000,
         "-" + "a-" * 8000,
         'password="' + "x" * 50_000,
         "://u:" + "@" * 20_000,
     ):
-        t0 = time.perf_counter()
-        redact(blob[:20_000])
-        assert time.perf_counter() - t0 < budget, blob[:20]
+        assert_linear_text(redact, blob[:20_000])
 
 
 def test_v12_patterns_version_bumped() -> None:
@@ -497,3 +491,177 @@ def test_unicode_ignorecase_password_is_not_skipped_by_prefix_gate() -> None:
     # Python re.IGNORECASE equates long-s with ASCII s; lower() does not.
     assert "hunter2" not in redact("pa\u017f\u017fword=hunter2")
     assert "[REDACTED]" in redact("pa\u017f\u017fword=hunter2")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo -S id",
+        "sudo --stdin id",
+        "/usr/bin/sudo -u user -kS id",
+        "sudo -S",
+        "sudo -S -p '' id",
+        "sudo -S printf" + " arg" * 100,
+    ],
+)
+def test_sudo_stdin_masks_the_first_record_only(command: str) -> None:
+    for ending in ("\n", "\r\n", ""):
+        tail = ending + ("echo visible\n" if ending else "")
+        args = {"command": command, "stdin": "SAMPLE VALUE" + tail}
+        shown, count = redact_args_counted(args, 4096)
+        assert count == 1
+        assert shown == redact_args(args) == {"command": command, "stdin": "[REDACTED]" + tail}
+    assert redact_args({"command": command, "stdin": "\necho ok"})["stdin"] == "\necho ok"
+    assert "SAMPLE" not in redact_args({"command": command, "stdin": "SAMPLE" * 5000})["stdin"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo id",
+        "sudo cat -S",
+        "echo sudo -S id",
+        "sudo -p -S id",
+        "sudo -- id -S",
+        "sudo -S id < file",
+        "sudo -S id; cat",
+        "not-sudo -S id",
+        "sudo -s id",
+    ],
+)
+def test_sudo_stdin_does_not_infer_a_password_from_an_argument(command: str) -> None:
+    assert redact_args({"command": command, "stdin": "visible"})["stdin"] == "visible"
+
+
+def test_sudo_stdin_and_chpasswd_keep_both_credentials_out() -> None:
+    args = {"command": "sudo -S chpasswd", "stdin": "SAMPLE\nuser:SECOND\n"}
+    shown, count = redact_args_counted(args, 4096)
+    assert shown["stdin"] == "[REDACTED]\nuser:[REDACTED]\n"
+    assert count == 2
+
+
+def test_sudo_stdin_here_string_preserves_the_next_command() -> None:
+    assert redact('sudo -S id <<< "SAMPLE VALUE"; echo ok') == "sudo -S id <<< [REDACTED]; echo ok"
+    for command in ("sudo id", "echo sudo -S id", "sudo cat -S"):
+        line = f"{command} <<< visible"
+        assert redact(line) == line
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            r'bash -lc "tool --password \"SAMPLE VALUE\"; echo visible"',
+            'bash -lc "tool --password [REDACTED]; echo visible"',
+        ),
+        (
+            r'/bin/sh -c "tool --token=\"SAMPLE VALUE\" && echo ok"',
+            '/bin/sh -c "tool --token=[REDACTED] && echo ok"',
+        ),
+        (
+            """dash -c 'tool --passphrase "SAMPLE VALUE"; echo ok'""",
+            """dash -c 'tool --passphrase [REDACTED]; echo ok'""",
+        ),
+        (
+            r'sh -c "tool --token-file \"SAMPLE VALUE\""',
+            r'sh -c "tool --token-file \"SAMPLE VALUE\""',
+        ),
+        (r'sh -c "echo \"nested\""', r'sh -c "echo \"nested\""'),
+    ],
+)
+def test_credential_in_a_literal_shell_command(raw: str, expected: str) -> None:
+    assert redact(raw, field="command") == expected
+    shown, replaced = redact_args_counted({"command": raw}, 4096)
+    assert shown["command"] == expected
+    assert replaced == int("[REDACTED]" in expected)
+
+
+def test_credential_names_in_json_keep_the_next_key() -> None:
+    args = {"env_json": '{"SESSION_ID":"SAMPLE value","SESSION_IDLE":"keep"}'}
+    assert redact_args(args)["env_json"] == '{"SESSION_ID":"[REDACTED]","SESSION_IDLE":"keep"}'
+    assert redact("openssl enc -pass env:NAME -in f") == "openssl enc -pass env:NAME -in f"
+
+
+def test_nested_shell_requires_a_literal_program_and_exact_round_trip() -> None:
+    for command in (
+        r'sh -c "echo \$name $name"',
+        r'/tmp/sh -c "echo \"nothing\""',
+        r'sh -c "echo $(echo hello)"',
+        r'sh -c "echo hello" arg',
+        r'sh -c "unclosed',
+    ):
+        assert redact(command, field="command") == command
+    hidden = "SAMPLE " * 5000
+    shown = redact_args({"command": 'tool --client-assertion "' + hidden + '"'})
+    assert "SAMPLE" not in shown["command"] and "[REDACTED]" in shown["command"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["sh", "/bin/sh", "/usr/bin/bash -s", "bash --noprofile -eu", "dash -s", "zsh", "ksh"],
+)
+def test_shell_stdin_keeps_commands_after_assignments(command: str) -> None:
+    value = 'x=token: reboot\n>token: echo visible\necho --password "SAMPLE VALUE"\n'
+    args = {"command": command, "stdin": value}
+    expected = "x=token: reboot\n>token: echo visible\necho --password [REDACTED]\n"
+    assert redact_args(args)["stdin"] == expected
+    shown, count = redact_args_counted(args, 4096)
+    assert shown["stdin"] == expected and count == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat",
+        "sh -c echo",
+        "sh setup",
+        "env -i sh",
+        "/tmp/sh",
+        "bash < file",
+        "echo bash",
+        "bash; cat",
+        "sh -c",
+        "bash -o option",
+        "bash -i",
+        "bash &&",
+        "$SHELL",
+    ],
+)
+def test_shell_stdin_ambiguous_reader_still_masks_data(command: str) -> None:
+    args = {"command": command, "stdin": "x=token: SAMPLE\n"}
+    assert redact_args(args)["stdin"] == "x=token: [REDACTED]\n"
+
+
+def test_shell_stdin_literal_here_document_uses_the_receiving_program() -> None:
+    program = "x=token: reboot\necho --token SAMPLE\n"
+    for shell in ("sh", "/bin/bash -s"):
+        raw = f"{shell} <<'END'\n{program}END\n"
+        assert redact(raw, field="script") == raw.replace("SAMPLE", "[REDACTED]")
+    for header in ("cat <<'END'", "sh -c echo <<'END'", "sh <<END"):
+        text = f"{header}\nx=token: SAMPLE\nEND\n"
+        assert "SAMPLE" not in redact(text, field="script")
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["  ", "sh\\", "sh\ncat", "sh --norc", "sh -s extra", "sh -s\t<in", "sh " + " " * 16_384],
+    ids=["blank", "escape", "lines", "option", "arg", "redirect", "over-bound"],
+)
+def test_shell_stdin_requires_a_complete_simple_reader(command: str) -> None:
+    args = {"command": command, "stdin": "x=token: SAMPLE\n"}
+    assert "SAMPLE" not in redact_args(args)["stdin"]
+
+
+def test_shell_stdin_literal_here_document_requires_agreement_on_extent() -> None:
+    for raw in (
+        "sh <<'END'\nx=token: SAMPLE\nEND\necho next",
+        "sh <<-'END'\n\tx=token: SAMPLE\nEND\n",
+        "sh <<'END'\nx=token: SAMPLE\n",
+        "sh <<'A' <<'B'\nx=token: SAMPLE\nA\n2\nB\n",
+    ):
+        assert "SAMPLE" not in redact(raw, field="script")
+    complete = "sh <<'END'\nx=token: echo visible\nEND"
+    assert redact(complete, field="script") == complete
+    # The caller can designate all fields as data.
+    args = {"command": "sh", "stdin": "x=token: SAMPLE\n"}
+    assert "SAMPLE" not in redact_args(args, shell_fields=frozenset())["stdin"]

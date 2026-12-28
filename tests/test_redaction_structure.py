@@ -15,13 +15,12 @@ secrets only.
 from __future__ import annotations
 
 import re
-import time
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from helpers import audit_lines
+from helpers import assert_linear, assert_linear_text, audit_lines
 from relay_shell import patterns
 from relay_shell.config import Settings
 from relay_shell.redaction import (
@@ -1417,30 +1416,38 @@ def test_patterns_version_bumped() -> None:
         "chpasswd <<< a" + "\x15echo b" * 25_000,
         "<<E\n" + "\\" * 180_000,
         "\\\x7f" * 90_000,
-        "$(" * 60_000 + "\x7f" * 60_000,
+        ("$(" * 15_000 + "\x7f" * 15_000, "$(" * 60_000 + "\x7f" * 60_000),
         "x:;chpasswd <<E\n" * 12_000,
         # A24-S16: a match that starts at a closing quote runs on over later words.
         "TOKEN='' a 'b' " * 12_000,
         "'x=token=\"' b 'c' " * 11_000,
         "x=token: y " * 16_000,
         "TOKEN=a x\n" * 18_000,
-        "x=" + "`a`" * 60_000 + " token: y",
+        ("x=" + "`a`" * 15_000 + " token: y", "x=" + "`a`" * 60_000 + " token: y"),
         "a=1\x7f" + "'a " * 60_000,
         "# a=1 `b` c\n" * 15_000,
         "x=token: a `b 'c' \\`d e\\`` " * 7_000,
         "x=token: a `" + "\\`b " * 45_000,
         "x=token: " + "# 'a' " * 30_000,
-        "x=token: " + "$(<<E " * 30_000 + ")" * 30_000,
+        (
+            "x=token: " + "$(<<E " * 7500 + ")" * 7500,
+            "x=token: " + "$(<<E " * 30_000 + ")" * 30_000,
+        ),
     ],
 )
-def test_v19_rules_stay_linear(payload: str) -> None:
-    started = time.perf_counter()
-    redact(payload)
-    redact(payload, shell=False)
-    redact(payload[:90_000], shell=False, field="env_json")
-    _scrub_str(payload, 4096)
-    _scrub_str(payload, 4096, field="data")
-    assert time.perf_counter() - started < 3.0
+def test_v19_rules_stay_linear(payload: str | tuple[str, str]) -> None:
+    def scan(text: str) -> None:
+        redact(text)
+        redact(text, shell=False)
+        redact(text[:90_000], shell=False, field="env_json")
+        _scrub_str(text, 4096)
+        _scrub_str(text, 4096, field="data")
+
+    # A shorter prefix would omit the closing text or the second repeated run.
+    if isinstance(payload, tuple):
+        assert_linear(scan, *payload)
+    else:
+        assert_linear_text(scan, payload)
 
 
 # --- Review R1: a backslash-escaped character is part of a bare password ---------------
@@ -1697,8 +1704,9 @@ def test_an_expansion_that_can_hold_a_command_stops_the_reading(value: str) -> N
 
 
 def test_many_here_documents_before_many_substitutions_stay_linear() -> None:
-    head = "cat " + "<<E " * 8192
-    text = head + "$()" * ((65536 - len(head) - 12) // 3) + "\npassword=x"
-    start = time.perf_counter()
-    redact(text, field="command")
-    assert time.perf_counter() - start < 2.0
+    def scan(size: int) -> None:
+        head = "cat " + "<<E " * (size // 8)
+        text = head + "$()" * ((size - len(head) - 12) // 3) + "\npassword=x"
+        redact(text, field="command")
+
+    assert_linear(scan, 16_384, 65_536)

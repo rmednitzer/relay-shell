@@ -7,12 +7,11 @@ record. Synthetic secrets only.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
+from helpers import assert_linear
 from relay_shell import patterns
-from relay_shell.redaction import _scrub_str, redact
+from relay_shell.redaction import _REDACT_SCAN_MARGIN, _scrub_str, redact
 
 SECRET = "S3cr3tVALUE"
 
@@ -110,6 +109,5 @@ def test_patterns_version_bumped() -> None:
     ],
 )
 def test_operator_aware_values_stay_linear(payload: str) -> None:
-    started = time.perf_counter()
-    _scrub_str(payload, 500)
-    assert time.perf_counter() - started < 1.0
+    quarter = min(len(payload), 500 + _REDACT_SCAN_MARGIN) // 4
+    assert_linear(lambda text: _scrub_str(text, 500), payload[:quarter], payload)
