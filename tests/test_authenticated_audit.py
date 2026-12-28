@@ -50,7 +50,7 @@ def _settings(tmp_path: Path, *, auth_enabled: bool = True) -> Settings:
     )
 
 
-def _call(request_id: int, *, tool: str = "server_info") -> dict:
+def _call(request_id: int | str, *, tool: str = "server_info") -> dict:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -134,7 +134,22 @@ async def test_http_authentication_attribution_and_context_isolation(
     assert first.access_token not in raw and second.access_token not in raw
 
 
-async def test_unprotected_http_does_not_trust_caller_identity(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("request_id", "logged"),
+    [
+        (3, "3"),
+        ("ordinary-correlation-01", "ordinary-correlation-01"),
+        ("é" * 128, "é" * 128),
+        ("é" * 129, "[REDACTED]"),
+        ("a" * 4096, "[REDACTED]"),
+        ("password=synthetic-value", "[REDACTED]"),
+        ("two\nlines", "[REDACTED]"),
+    ],
+    ids=["number", "plain", "boundary", "multibyte", "oversize", "sensitive", "control"],
+)
+async def test_unprotected_http_does_not_trust_caller_identity(
+    tmp_path: Path, request_id: int | str, logged: str
+) -> None:
     cfg = _settings(tmp_path, auth_enabled=False)
     mcp = build_server(cfg)
     app = mcp.streamable_http_app(stateless_http=True, json_response=True)
@@ -149,9 +164,30 @@ async def test_unprotected_http_does_not_trust_caller_identity(tmp_path: Path) -
             },
         ) as client,
     ):
-        response = await client.post("/mcp", json=_call(3))
+        response = await client.post("/mcp", json=_call(request_id))
         assert response.status_code == 200
+        assert response.json()["id"] == request_id
     records = [json.loads(line) for line in Path(cfg.audit_path).read_text().splitlines()]
     record = next(item for item in records if item["tool"] == "server_info")
-    assert record["request_id"] == "3"
+    assert record["request_id"] == logged
+    assert "synthetic-value" not in Path(cfg.audit_path).read_text()
     assert record.get("client_id", "") == ""
+
+
+def test_oversized_request_id_never_reaches_the_redactor(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("unbounded redaction")
+
+    monkeypatch.setattr("relay_shell.server.redact_counted", unexpected, raising=False)
+    context = SimpleNamespace(request_id="x" * 100_000)
+    assert _ctx_ids(context) == ("[REDACTED]", "")
+
+
+def test_redaction_failure_keeps_the_verified_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*args: object, **kwargs: object) -> None:
+        raise ValueError("synthetic redaction failure")
+
+    token = AccessToken(token="fixture", client_id="verified-client", scopes=["mcp:tools"])
+    monkeypatch.setattr("relay_shell.server.get_access_token", lambda: token)
+    monkeypatch.setattr("relay_shell.server.redact_counted", broken, raising=False)
+    assert _ctx_ids(SimpleNamespace(request_id="example")) == ("[REDACTED]", "verified-client")

@@ -18,12 +18,12 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from helpers import assert_linear
 from relay_shell import audit as audit_mod
 from relay_shell.audit import (
     AuditLogger,
@@ -288,11 +288,18 @@ def test_tail_of_large_records_is_linear(tmp_path: Path) -> None:
     with path.open("w", encoding="utf-8") as fh:
         for _ in range(24):
             fh.write(record + "\n")
-    started = time.perf_counter()
-    out = _tail_path(path, 24)
-    elapsed = time.perf_counter() - started
-    assert len(out.splitlines()) == 24
-    assert elapsed < 3.0, f"tail of 24 MB took {elapsed:.1f}s"
+
+    assert _tail_path(path, 24).splitlines() == [record] * 24
+
+    # Measure the backward scan itself. Allocating a second list of decoded
+    # strings here would measure page faults in the test as well as the scan.
+    width = len(record.encode()) + 1
+    with path.open("rb") as fh:
+
+        def read_tail(lines: int) -> None:
+            assert len(audit_mod._tail_bytes(fh, lines, None)) == lines * width
+
+        assert_linear(read_tail, 6, 24)
 
 
 def test_tail_reads_at_most_the_byte_ceiling(

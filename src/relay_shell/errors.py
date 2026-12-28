@@ -22,11 +22,11 @@ class ForwardError(RelayError):
 
 
 class OutcomeUnknownError(RelayError):
-    """Raised when a remote command may have run but its result was lost.
+    """Raised when a command or transfer may have taken effect but its result was lost.
 
-    The SSH connection failed after the command could have been sent, so the
+    The SSH connection or channel failed after the command could have been sent, so the
     command may not have started, may still be running, or may have finished.
-    Only a refusal before dispatch proves a command did not run (ADR 0018).
+    A transfer can leave a partial copy at either destination (ADR 0018).
     """
 
 

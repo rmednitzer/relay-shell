@@ -26,7 +26,7 @@ import pytest
 from relay_shell.audit import verify_chain
 from relay_shell.config import Settings
 from relay_shell.inventory import Inventory
-from relay_shell.server import Relay
+from relay_shell.server import Relay, build_server
 from relay_shell.shelltools import run_command
 from relay_shell.sshpool import SshPool
 from relay_shell.util import sha256_hex
@@ -418,3 +418,78 @@ async def test_offloaded_write_failure_stays_visible(
     await _run(relay, _success)
     assert [r["seq"] for r in _records(settings)] == [0, 2]
     assert not verify_chain(settings.audit_path).ok
+
+
+@pytest.mark.parametrize("lookup", ["awaiting_secret", "pending_line", "check_signature"])
+@pytest.mark.parametrize("offload", [False, True])
+async def test_cancellation_during_read_only_preparation_has_one_record_and_no_effect(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, lookup: str, offload: bool
+) -> None:
+    mcp = build_server(settings.model_copy(update={"audit_offload": offload}))
+    relay = mcp.relay
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    loop = asyncio.get_running_loop()
+    effects = []
+
+    async def hold(_sid: str) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def send(*args: object, **kwargs: object) -> None:
+        effects.append("sent")
+
+    class Broker:
+        requires_signature = True
+
+        def check_signature(self, *_args: str) -> str:
+            loop.call_soon_threadsafe(started.set)
+            try:
+                assert release.wait(10)
+                return "operator"
+            finally:
+                finished.set()
+
+        def arm_signed(self, *_args: str) -> str:
+            effects.append("armed")
+            return "operator"
+
+    if lookup == "check_signature":
+        monkeypatch.setattr(relay, "broker", Broker())
+        tool = "operation_confirm"
+        args = {"token": "token-fixture", "signature": "signature-fixture"}
+    else:
+        monkeypatch.setattr(relay.sessions, lookup, hold)
+        monkeypatch.setattr(relay.sessions, "send", send)
+        tool = "session_send"
+        args = {"session_id": "session-fixture", "data": "input-fixture"}
+
+    task = asyncio.create_task(mcp.call_tool(tool, args))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    if lookup == "check_signature":
+        assert await asyncio.to_thread(finished.wait, 5)
+    assert effects == []
+    (record,) = _records(settings)
+    assert record["tool"] == tool
+    assert record["action"] == "cancelled"
+    assert record["args"] == {}
+    assert record["output_sha256"] == sha256_hex("[CANCELLED - not started]")
+    assert not record.get("confirm_consumed")
+    assert "-fixture" not in Path(settings.audit_path).read_text()
+    counters = relay.metrics.snapshot_counters()["relay_shell_tool_calls_total"]
+    cancellations = [
+        value
+        for labels, value in counters.items()
+        if dict(labels)["tool"] == tool and dict(labels)["outcome"] == "cancelled"
+    ]
+    assert cancellations == [1]

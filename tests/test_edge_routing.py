@@ -1,4 +1,4 @@
-"""Exercise the shipped edge with Caddy, without TLS or a real relay service."""
+"""Exercise the shipped edge with Caddy on loopback and a recording upstream."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -39,7 +40,12 @@ def _caddy(tmp_path: Path) -> str:
 
 @contextmanager
 def _edge(
-    tmp_path: Path, caddy: str, *, allowlisted: bool, upstream_handler: type[BaseHTTPRequestHandler]
+    tmp_path: Path,
+    caddy: str,
+    *,
+    allowlisted: bool,
+    upstream_handler: type[BaseHTTPRequestHandler],
+    tls: bool = False,
 ) -> Iterator[tuple[int, Path]]:
     """Run the shipped Caddyfile on a free port in front of ``upstream_handler``."""
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler)
@@ -50,8 +56,13 @@ def _edge(
         port = sock.getsockname()[1]
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("RELAY_SHELL_")}
+    scheme = "https" if tls else "http"
     env.update(
-        RELAY_SHELL_EDGE_DOMAIN=f"http://127.0.0.1:{port}",
+        HOME=str(tmp_path),
+        XDG_CONFIG_HOME=str(tmp_path / "config"),
+        XDG_DATA_HOME=str(tmp_path / "data"),
+        RELAY_SHELL_EDGE_DOMAIN=f"{scheme}://127.0.0.1:{port}",
+        RELAY_SHELL_EDGE_ACME_CA="https://127.0.0.1:1/directory",
         RELAY_SHELL_EDGE_ACME_EMAIL="test@example.org",
         RELAY_SHELL_EDGE_UPSTREAM=f"127.0.0.1:{upstream.server_port}",
     )
@@ -59,8 +70,16 @@ def _edge(
         # The loopback test client is outside this allowlist.
         env["RELAY_SHELL_EDGE_CLIENT_CIDRS"] = "192.0.2.0/24"
     template = (ROOT / "deploy" / "Caddyfile").read_text()
-    # Keep routing unchanged. Isolate admin, persistence, access log and TLS.
-    template = template.replace("{\n\temail", "{\n\tadmin off\n\tpersist_config off\n\temail", 1)
+    # Keep routing unchanged. Never install a test root or use a public CA.
+    options = "admin off\n\tpersist_config off"
+    site = "bind 127.0.0.1"
+    if tls:
+        options += "\n\tskip_install_trust\n\tauto_https disable_redirects"
+        site += "\n\ttls internal"
+    marker = "{$RELAY_SHELL_EDGE_DOMAIN} {"
+    assert template.count(marker) == template.count("{\n\temail") == 1
+    template = template.replace("{\n\temail", "{\n\t" + options + "\n\temail", 1)
+    template = template.replace(marker, marker + "\n\t" + site, 1)
     access_log = tmp_path / "access.log"
     template = template.replace("/var/log/caddy/relay-shell-access.log", access_log.as_posix())
     config = tmp_path / "Caddyfile"
@@ -76,7 +95,12 @@ def _edge(
             deadline = time.monotonic() + 10
             while True:
                 try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5) as conn:
+                        if tls:
+                            with _test_trust(tmp_path).wrap_socket(
+                                conn, server_hostname="127.0.0.1"
+                            ):
+                                pass
                         break
                 except OSError:
                     if process.poll() is not None or time.monotonic() >= deadline:
@@ -90,6 +114,12 @@ def _edge(
             upstream.shutdown()
             upstream.server_close()
             thread.join(timeout=5)
+
+
+def _test_trust(tmp_path: Path) -> ssl.SSLContext:
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.load_verify_locations(tmp_path / "data/caddy/pki/authorities/local/root.crt")
+    return trust
 
 
 def _recording_upstream(received: list[tuple[str, int]]) -> type[BaseHTTPRequestHandler]:
@@ -113,6 +143,44 @@ def _recording_upstream(received: list[tuple[str, int]]) -> type[BaseHTTPRequest
             pass
 
     return Upstream
+
+
+@pytest.mark.parametrize("allowlisted", [False, True])
+def test_local_tls_trust_and_routing(tmp_path: Path, allowlisted: bool) -> None:
+    caddy = _caddy(tmp_path)
+    received: list[tuple[str, int]] = []
+    public = "/.well-known/oauth-authorization-server"
+    with _edge(
+        tmp_path,
+        caddy,
+        allowlisted=allowlisted,
+        upstream_handler=_recording_upstream(received),
+        tls=True,
+    ) as (port, _log):
+        # The same endpoint must fail without this test's private trust root.
+        empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        untrusted = HTTPSConnection("127.0.0.1", port, context=empty, timeout=5)
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                untrusted.request("GET", public)
+        finally:
+            untrusted.close()
+        assert received == []
+
+        trust = _test_trust(tmp_path)
+        for path, expected in ((public, 200), ("/mcp", 200 if allowlisted else 403)):
+            connection = HTTPSConnection("127.0.0.1", port, context=trust, timeout=5)
+            try:
+                connection.request("GET", path)
+                reply = connection.getresponse()
+                assert reply.status == expected
+                assert reply.getheader("Strict-Transport-Security") == (
+                    "max-age=63072000; includeSubDomains; preload"
+                )
+                assert reply.read() == (b"Forbidden" if expected == 403 else b"upstream")
+            finally:
+                connection.close()
+    assert received == ([(public, 0), ("/mcp", 0)] if allowlisted else [(public, 0)])
 
 
 @pytest.mark.parametrize("allowlisted", [False, True])
@@ -193,3 +261,54 @@ def test_access_log_does_not_record_the_authorize_redirect_target(tmp_path: Path
     assert "SECRETCODE" not in text
     record = json.loads(text.splitlines()[-1])
     assert "Location" not in (record.get("resp_headers") or {})
+
+
+def test_only_the_access_log_filters_state_and_session_ids(tmp_path: Path) -> None:
+    caddy = _caddy(tmp_path)
+    received: list[tuple[str, str | None]] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            received.append((self.path, self.headers.get("Mcp-Session-Id")))
+            self.send_response(200)
+            self.send_header("MCP-Session-ID", "response-fixture")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    query = "/authorize?client_id=client-fixture&state=state-one&%73tate=state-two"
+    with _edge(tmp_path, caddy, allowlisted=True, upstream_handler=Upstream) as (port, access_log):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                query,
+                headers={
+                    "mCp-session-ID": "request-fixture",
+                    "Referer": (
+                        "https://relay.example.org/authorize"
+                        "?state=referrer-state&client_id=client-fixture"
+                    ),
+                },
+            )
+            response = conn.getresponse()
+            response.read()
+            assert response.status == 200
+            assert response.getheader("Mcp-Session-Id") == "response-fixture"
+        finally:
+            conn.close()
+        deadline = time.monotonic() + 5
+        while not (access_log.exists() and access_log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert received == [(query, "request-fixture")]
+    text = access_log.read_text()
+    record = json.loads(text.splitlines()[-1])
+    assert record["status"] == 200
+    assert record["request"]["uri"] == "/authorize?client_id=client-fixture"
+    assert record["request"]["headers"]["Referer"] == [
+        "https://relay.example.org/authorize?client_id=client-fixture"
+    ]
+    markers = ("state-one", "state-two", "referrer-state", "request-fixture", "response-fixture")
+    for marker in markers:
+        assert marker not in text

@@ -13,12 +13,16 @@ together touch process-global state that is awkward to roll back in-process.
 
 from __future__ import annotations
 
+import itertools
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from relay_shell import __version__
+from relay_shell.__main__ import _build_arg_parser
 
 
 def _run_main(
@@ -230,3 +234,86 @@ def test_main_returns_two_on_invalid_config_without_check_flag(tmp_path: Path) -
     )
     assert proc.returncode == 2
     assert "invalid configuration" in proc.stderr
+
+
+_MODES = (
+    ("--check-config",),
+    ("--verify-deploy",),
+    ("--verify-audit",),
+    ("--auth-list",),
+    ("--auth-import-client", "https://client.example.org/app.json", "reviewed.json"),
+    ("--auth-approve", "example"),
+    ("--auth-reject", "example"),
+)
+
+
+@pytest.mark.parametrize(("first", "second"), itertools.permutations(_MODES, 2))
+def test_distinct_cli_modes_conflict_in_either_order(
+    first: tuple[str, ...], second: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _build_arg_parser().parse_args([*first, *second])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err.splitlines()[-1]
+    assert first[0] in error and second[0] in error
+
+
+def test_conflicting_checks_exit_before_initialization(tmp_path: Path) -> None:
+    audit = tmp_path / "audit.jsonl"
+    proc = _run_main(
+        ["--check-config", "--verify-audit", "--audit-path", str(audit)],
+        cwd=tmp_path,
+        env_extra={"RELAY_SHELL_AUDIT_PATH": str(audit)},
+    )
+    assert proc.returncode == 2
+    assert "--check-config" in proc.stderr and "--verify-audit" in proc.stderr
+    assert "relay_shell starting" not in proc.stderr
+    assert not audit.exists()
+
+
+def test_http_access_log_keeps_path_without_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Uvicorn's ordinary handler and its access formatter both see safe arguments."""
+    import logging
+    from types import SimpleNamespace
+
+    from uvicorn.logging import AccessFormatter
+
+    from relay_shell import __main__ as cli
+    from relay_shell.config import Settings
+
+    access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access, "filters", [])
+    monkeypatch.setattr(access, "handlers", [])
+    monkeypatch.setattr(access, "propagate", True)
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level(logging.INFO)
+    config = Settings(_env_file=None, transport="http")
+    monkeypatch.setattr(cli, "_configure_logging", lambda: None)
+    monkeypatch.setattr(cli, "_install_sigterm_handler", lambda: None)
+    monkeypatch.setattr(cli, "get_settings", lambda: config)
+
+    def serve(**options: object) -> None:
+        assert options["transport"] == "streamable-http"
+        fmt = '%s - "%s %s HTTP/%s" %d'
+        access.info(fmt, "local", "GET", "/prefix/authorize?state=one&%73tate=two", "1.1", 302)
+        access.info(fmt, "local", "POST", "/other?field=value?more", "1.1", 400)
+        access.info(fmt, "local", "GET", "/path%3Fpart", "1.1", 404)
+        access.info("unrecognized request %s", "/other?state=three")
+        logging.getLogger("uvicorn.error").error("fixture error")
+
+    monkeypatch.setattr(cli, "build_server", lambda _: SimpleNamespace(run=serve))
+    assert cli.main([]) == 0
+    records = [r for r in caplog.records if r.name == "uvicorn.access"]
+    assert records[0].args == ("local", "GET", "/prefix/authorize", "1.1", 302)
+    formatter = AccessFormatter("%(request_line)s %(status_code)s", use_colors=False)
+    assert [formatter.format(r) for r in records] == [
+        "GET /prefix/authorize HTTP/1.1 302 Found",
+        "POST /other HTTP/1.1 400 Bad Request",
+        "GET /path%3Fpart HTTP/1.1 404 Not Found",
+    ]
+    assert all("?" not in r.getMessage() for r in caplog.records)
+    assert 'local - "GET /prefix/authorize HTTP/1.1" 302' in caplog.text
+    assert "unexpected Uvicorn access log format" in caplog.text
+    assert ("uvicorn.error", logging.ERROR, "fixture error") in caplog.record_tuples

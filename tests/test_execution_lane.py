@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from helpers import audit_lines, text
+from relay_shell import shelltools
 from relay_shell.config import Settings
 from relay_shell.lanes import EXECUTION_LANE_TOOLS, ExecutionLane, LaneFull
 from relay_shell.metrics import (
@@ -16,6 +20,7 @@ from relay_shell.metrics import (
     EXECUTION_QUEUED_TOTAL,
 )
 from relay_shell.server import build_server
+from relay_shell.sessions import LocalPtyTransport
 from relay_shell.util import sha256_hex
 
 # --- the lane on its own ---------------------------------------------------
@@ -310,3 +315,48 @@ async def test_slot_is_released_when_the_running_call_is_cancelled(
     assert lane.in_flight == 0
     ok = await asyncio.wait_for(mcp.call_tool("shell_exec", {"command": "true"}), timeout=2)
     assert text(ok.content).startswith("[exit 0]")
+
+
+@pytest.mark.parametrize("tool", ["shell_exec", "shell_spawn"])
+async def test_control_and_cancel_during_argument_split(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    mcp = build_server(settings)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop_thread = threading.get_ident()
+    parser_threads: list[int] = []
+
+    def split(command: str) -> list[str]:
+        parser_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(started.set)
+        if threading.get_ident() != loop_thread:
+            assert release.wait(10)
+        return ["echo", "unused"]
+
+    # Replace only the executor's splitter. Admission must run normally.
+    monkeypatch.setattr(shelltools, "shlex", SimpleNamespace(split=split))
+    spawn = AsyncMock(side_effect=AssertionError("unexpected launch"))
+    args: dict[str, object] = {"command": "echo " + "word " * 4000}
+    if tool == "shell_exec":
+        args["use_shell"] = False
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    else:
+        monkeypatch.setattr(LocalPtyTransport, "spawn", spawn)
+    task = asyncio.create_task(mcp.call_tool(tool, args))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        assert loop_thread not in parser_threads
+        info = await asyncio.wait_for(mcp.call_tool("server_info", {}), 5)
+        assert not info.is_error and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    spawn.assert_not_called()
+    assert mcp.relay.lane.in_flight == 0  # type: ignore[attr-defined]
