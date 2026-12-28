@@ -179,3 +179,52 @@ Review refinement: the sealed manifest includes the ordered absolute target mapp
 recovery rejects even a same-sized reordered/replaced target contract. Apply the
 reader's byte bound to serialized metadata before publication, so an oversized
 snapshot cannot become an unresolved transaction that the reader can never admit.
+
+### 2026-12-27 · Local controlling terminals (A24-S9)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The relay owns the PTY master. A fresh session leader starts
+on its slave and claims that slave as its controlling terminal before target
+execution, with or without syscall auditing. The kernel delivers terminal
+signals to the foreground process group. A program may change the foreground
+group, disable signals or restore echo. A PTY cannot guarantee secrecy.
+
+Extend the launch constraints of this decision and ADR 0012.
+
+- L-1 and H-1, unaccounted execution. UCA-14 and CS-14, a failed terminal
+  setup or a delayed launch report leads to an unsupervised target or two
+  attempts. SC-16 requires one launch, no fallback after a failed claim and
+  bounded confirmation. A timeout or cancellation ends the owned group.
+  Check the negative path with a pipe in place of the slave and exercise
+  missing and denied executables with and without a monitor.
+- L-2 and H-3, lost control or capacity. UCA-15 and CS-15, the relay accepts
+  input before the program has a terminal, or a startup callback deadlocks
+  after fork. SC-17 requires a fresh isolated interpreter, a close-on-exec
+  status pipe and the original session leader through exec. Verify foreground
+  ownership, Ctrl-C delivery and shutdown with real terminals. Terminal
+  control lasts until hangup or reassignment, independently of monitor teardown.
+- L-3, disclosure of interactive input. H-4, a reader falls back to echoing
+  input. UCA-16 and CS-16, starting without `/dev/tty` leaves a reader unable
+  to suppress echo. SC-18 requires a successful claim without stealing a
+  terminal. Exercise a direct reader with echo off and check both the PTY
+  output and the audit log. Clients must still wait for the intended prompt.
+
+Use the installed launcher by absolute path with `-I -S`. Keep caller-controlled
+working directories and Python imports out of setup and pass argv without
+shell evaluation. The existing unsandboxed authority and filter refusal rules
+remain. If startup reports an unknown result, inspect the target before any
+retry. Reverting restores the need to run an interactive shell first. It
+cannot recall output or stop processes which left the original group.
+
+### Failure while preparing a transaction (2026-12-27, A24-D5)
+
+<span class="rs-unreleased">Not in v0.7.0</span> SC-14/SC-15 still cover an interrupted begin that has
+already published its pending record. UCA-17 would recur if the installer
+assumed that a failed begin never published the record (for example after
+rename but before directory sync). Conversely, reporting a failed restore
+before publication sends an operator to recover a transaction that never
+existed. The EXIT trap skips restoration only during preparation and only
+when neither a pending entry nor a dangling link is visible. A later missing
+record, a damaged record or a link still requires investigation. Preserve the
+private snapshot and original failure code. The transaction tests inject
+failures on both sides of publication and a signal in between. The boundary
+is the managed target set. Account creation and build work can precede it.

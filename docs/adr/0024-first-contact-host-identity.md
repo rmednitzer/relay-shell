@@ -145,3 +145,39 @@ is a first contact. Use `strict` for every host whose identity matters.
   file.
 - **Connect without checks and compare the key afterwards.** By then the relay
   has authenticated to the wrong host.
+
+### 2026-12-27 · Preserve the route of an alias (A24-S4)
+
+<span class="rs-unreleased">Not in v0.7.0</span> An exact inventory name still wins. Otherwise `user@name`
+selects the same entry as `name`, with the supplied user. Explicit call options
+still take precedence. Checking the inline user and retaining the existing
+admission tier for an explicit user are independent of inventory resolution.
+
+When the literal alias maps to another name, resolve the six documented
+options with asyncssh's reader on a new dial. Use the original name and
+requested user and port. Pass the selected options to the connection to the
+resolved hostname. This retains settings that apply only to that hostname.
+A `ProxyJump none` disables that jump. Relay Shell still selects a single
+identity file. The list of aliases remains a static view, with no commands
+executed to populate it. The operator owns both files and any includes.
+
+- L-1, H-1. UCA-5 and CS-10, resolving a user and host in the wrong order,
+  reusing a connection with a different identity or reading quotes differently
+  directs credentials to the wrong service. SC-5 requires preserving the
+  configured route, key and verification mode for the whole connection lifetime.
+  Separate cache entries by alias even in `ignore` mode. The same inventory
+  resolver supplies the audit mode. Verify strict refusal before authentication,
+  explicit overrides, tabs, includes, `Match`, and cache isolation.
+- L-2, H-4. UCA-6 and CS-11, reinterpreting every keyword in the original alias
+  either blocks a valid login or starts an unexpected local helper. SC-6 limits
+  the reader to the six options and their selectors. A damaged selected option
+  must stop the dial. Exercise the unused timeout directive, unavailable second
+  key, and malformed alias with and without verification.
+
+An operator's `Match exec` can run during alias resolution, including in
+`ignore` mode. It is trusted local code outside the network timeout. Cache
+hits do not run it. Do not rely on a config edit to revoke an existing
+connection. Close cached transports and reload the inventory after changes.
+The first contact and file replacement races above remain. Rolling back
+restores the earlier lookup rules. Inspect any previously learned entries
+independently before using a different route.

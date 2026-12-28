@@ -173,3 +173,24 @@ widened; repudiation is not affected because the record is unchanged; no new ele
 - Tests: `tests/test_notices.py`; the notice is exercised through the real tool wrappers.
 - Rollback: revert the commit, or set `RELAY_SHELL_UNSAFE_NOTICES=false` to silence the
   notices without a code change.
+
+## 2026-12-28 · OAuth posture and lifetimes (A24-A4)
+
+<span class="rs-unreleased">Not in v0.7.0</span> L-2 and H-2 include an operator relying on a
+registration gate that is disabled. UCA-A4 is omitting a warning at
+startup and in `server_info`, or issuing a credential with an excessive
+lifetime. CS-A4 is an old environment override retained during a
+migration, with a client still able to request new tokens. A long
+refresh lifetime on repeated rotation can maintain access.
+
+SC-A4. For HTTP with OAuth, report disabled operator approval and
+disabled single-client lockdown independently of rate limits. Enforce
+upper bounds when settings load, before any issuance. Access tokens
+are limited to one day, refresh tokens to 90 days per rotation and
+codes to ten minutes. Defaults are unchanged. Test inclusive limits,
+rejection at startup, both gates and inactive transports. No warning
+changes a grant. A previously issued token keeps its stored expiry.
+The operator can review clients, revoke affected grants and check the
+effective settings before restarting. A rollback restores the old
+warning and lifetime behavior. Review commitments to existing clients
+before changing configured values.

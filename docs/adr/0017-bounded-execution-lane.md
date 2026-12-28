@@ -240,7 +240,78 @@ The tests are in `tests/test_http_cancel.py` and use a real uvicorn listener on 
   ([ADR 0012](0012-cancel-safe-session-teardown.md)). A cancelled transfer can leave part of a file.
 - If the client disconnects after a session has started but before it has the answer, the session
   stays open. `session_list` shows it.
-- `session_send` and `operation_confirm` look up the session or check the signature before they
-  reach the runner. A call cancelled there sends and arms nothing, and leaves no record (A24-R10).
+- In v0.7.0 a cancellation during an early session lookup or signature check can leave
+  no record. See the change below (A24-R10).
 
 To roll back, revert the change. No stored state changes.
+
+### Read-only preparation (2026-12-27, A24-R10)
+
+<span class="rs-unreleased">Not in v0.7.0</span> Extend SC-11 (H-3, UCA-11) to the session prompt and line
+lookups and the signature check. A disconnect at any of these awaits previously
+left no feedback. No input has been sent and no token armed. A read-only
+worker can finish after cancellation, but only the later runner can authorize
+a state change. Record one cancellation using the base tool tier and no tool
+arguments. Preparation has not established which arguments may be recorded.
+Count the call and propagate cancellation. Never let a late result advance
+the call. The cancellation tests hold each lookup, cancel, release it and
+check the effect, metrics and record with both audit modes. A lost process
+or a broken sink can still lose the record.
+
+### 2026-12-28 · Argument splitting and control calls (A24-R7)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A control call can miss its chance to stop work (L-3, H-2,
+UCA-2) even with an empty queue. In CS-R7 the event loop spends seconds
+splitting an admitted local command. SC-R7 puts that work in a thread for
+`shell_exec` without a shell and for `shell_spawn`. The worker gets only
+the command string. The awaiting task alone may arm a monitor or start a
+process, after parsing succeeds. Cancellation while awaiting the split
+discards the result. A running parser can finish but has no authority to
+launch anything. `test_control_and_cancel_during_argument_split` pauses
+each parser and checks both control access and absence of a launch.
+
+This preserves the full policy input and the existing lane membership.
+It gives no response deadline. Long scans can occupy the interpreter,
+worker threads can be busy, and the execution timeout starts after launch.
+If feedback is late, check the audit trail and session list before retrying.
+Reverting the scheduling change restores the delay without migrating state.
+
+### 2026-12-28 · Cancellation during local launch (RUN-1)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A process can already be running while asyncio connects
+its pipes. In CS-launch the runner returned its slot and recorded cancellation
+before a callback could kill that process. The next caller started work in
+the same slot (H-1, UCA-1). A second cancellation could also interrupt
+cleanup (H-3, UCA-11).
+
+SC-launch keeps the launch and its cleanup in the owning call. This covers
+`shell_exec`, `shell_script` and the local `ssh_keyscan` program. A late launch
+failure preserves the cancellation. If a handle arrives the relay signals
+its process group and waits up to three seconds, as on timeout. A successful
+group signal needs no second signal to the leader. A second signal can
+collect its exit status ahead of the asyncio child watcher.
+
+The slot still returns before the final record. The control tools never wait
+for it. A stuck launch, an uninterruptible child or a process that left the
+group still needs operator attention. Reconcile effects before retrying.
+`test_cancelled_launch_keeps_its_slot` holds a real launch or a late error,
+cancels twice and checks the next call, controls and audit. Drain active calls
+before reverting. There is no state migration.
+
+## Implementation note, 2026-12-28 · Optional legacy HTTP cancellation (A24-R9)
+
+<span class="rs-unreleased">Not in v0.7.0</span> Keep stateless HTTP as the default. Older clients
+can reuse request IDs across sessions. Matching a cancellation by ID
+alone could stop another client's work. With OAuth and explicit opt-in,
+use the SDK dispatcher for one protocol session and check its owner
+on every request. Bind the SDK subject to the grant, falling back to
+the individual token for older records. The subject identifies no
+human user. Keep terminal and forwarding permissions unchanged.
+
+A stalled session can occupy a slot. Limit the process to 32 slots,
+disable standalone GET streams and expire idle sessions after five
+minutes. A timeout on a tool is still necessary. Filter SDK session
+identifiers in server logs and [verify the proxy and client](../runbook.md#26-resource-bounds-and-timeouts)
+before enabling the option. The checks in `tests/test_http_sessions.py`
+and `tests/test_http_cancel.py` cover repeated IDs in different sessions,
+wrong grants, saturation, expiry, an in-flight DELETE and shutdown.

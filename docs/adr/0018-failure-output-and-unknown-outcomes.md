@@ -189,3 +189,46 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
   the existing prefix and `isError` behaviour and names the case in the exception type.
 - **Treat every connection error as unknown, including a refused channel.** Safer still, but it
   hides a definite answer the server gave; a refused channel proves the command did not start.
+
+## Transfers and late replies (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-S5 applies H-2 to an SFTP destination on either host. An
+upload or download may already have changed it when the connection drops. A client
+acting on an ordinary connection error can repeat a write (CS-3, UCA-2, L-1 and L-2).
+The SSH server can also hold an execution slot by accepting the login but leaving
+channel setup unanswered (CS-4, denial of service, ADR 0012 L-2).
+
+- **SC-7.** After SSH login, one positive timeout covers opening the SFTP client
+  and copying. A refused channel can use only the remaining budget on the second
+  connection. Login and bounded cleanup keep their own limits. Zero still disables
+  the transfer deadline.
+- **SC-8.** An expired open must never trigger a late copy (UCA-6, too late).
+  Retain ownership of the open until its reply can be discarded and the channel
+  closed. Once a copy could have started, a lost reply must report an unknown
+  outcome. Never retry that copy. Keep a definite file error distinguishable.
+
+The pool enforces both rules even if the client disconnects. The operator must
+check the destination and reconcile partial files before retrying. No new file
+contents enter the audit log. See the stalled channel and lost transfer cases in
+`tests/test_ssh_channels.py` and the budget and file error cases in
+`tests/test_sshpool_unit.py`.
+
+## Lost SSH command replies (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-S10 extends SC-2 and SC-3 to the loss of just one
+channel. The connection can still serve other calls. AsyncSSH 2.25.0 reports
+the same session request error for an explicit rejection and for a channel
+closed before the reply. A remote command can already have taken effect in
+the latter case. Treating it as a refusal can prompt a second execution
+(CS-5, H-2 → UCA-2, UCA-3 → L-1, L-2).
+
+Record channel loss at the process callback. Check it when session creation
+fails, before cleanup closes the channel. Report an unknown outcome when the
+reply was lost, including during PTY creation. Never replay a command after
+the request. An explicit rejection on a live channel remains a definite
+failure. If a rejection and closure arrive together, err on the side of
+reconciliation. Neither the peer's honesty nor remote termination is assured.
+Inspect the target before repeating a mutation.
+
+`tests/test_ssh_channels.py` exercises both replies with a loopback server,
+counts requests, checks pin release and reuses the surviving connection.

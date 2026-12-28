@@ -126,3 +126,18 @@ Two commands cover day-to-day operation. They live here rather than in
     `relay-shell --verify-deploy` (see `deployment.md` §10) for a byte-for-byte
     comparison against the shipped template when the question is whether someone
     hand-edited the file.
+
+## Access log correlation data (2026-12-27, A24-D6)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The edge forwards OAuth state and MCP session IDs. A log
+reader should not learn those values from the request query or session
+headers (L-LOG, unwanted disclosure or correlation). H-LOG is persisting
+them through a successful or rejected request. UCA-LOG includes dropping
+them from forwarded traffic and breaking the protocol. SC-LOG limits the
+change to the access log encoder. Keep the existing redirect filter and
+remove the state parameter from URI and Referer queries and remove the
+request and response session headers. Check
+the real edge with repeated and encoded query keys and mixed-case headers.
+Keep all logging destinations restricted. Other headers and request fields
+can still hold sensitive data and changing the filter does not erase existing
+logs.

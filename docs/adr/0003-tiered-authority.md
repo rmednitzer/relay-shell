@@ -267,3 +267,75 @@ may survive failing, the directory is not known); the startup file of `bash --rc
 read like a script; `/usr/../tmp/x` is not a system path. SC-3 is extended accordingly, verified by `tests/test_binding_v19.py`
 (ADR 0020 and ADR 0022 amendments). This note changes no tier table; the audit
 corrections above do.
+
+## 2026-12-27 — Malformed SSH targets (A24-R4)
+
+The runner owns the decision and the terminal audit record. If constructing
+the probe raises on a host token, the operator loses the record (L-3).
+Skipping the original text or a later host could also miss a configured
+deny (H-3, L-1). Keep the original text and continue checking the other
+tokens. Apply SC-3 and SC-4 without DNS or an unbounded conversion to an
+integer. The existing runner still checks size and policy first. Reject
+invalid targets before a connection, a scan or a new listener can start.
+
+Exercise malformed inputs, a mixed host list and an equivalent numeric
+address in `tests/test_admission_guards.py`. No tier table changes.
+The check cannot predict a resolver's answer. Reverting can leave a
+failed call unrecorded again and cannot reconstruct earlier records.
+
+### 2026-12-28 · Options before a verb (A24-C2)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The server must decide before a command runs. A
+client can omit context and a model can mistake the value of an option
+for an action. If an install or a high-impact Git, service or infrastructure
+operation reads too low (L-1, H-1, UCA-1, CS-1), the operator can lose a
+refusal or confirmation. If a value looks like a verb (L-2, H-2, UCA-2,
+CS-2), refusing a harmless read encourages overly broad allow rules.
+
+SC-1 through SC-4 apply to the approved spellings. Read up to six global
+options, consuming a known value with its flag. Stop at an unescaped
+command break or a positional word. Avoid ambiguous choices between a
+valued and a boolean flag. Preserve the existing order of explicit deny,
+mode and confirmation checks. Exercise paired changes and reads, flags at
+the bound, repeated input, the full-regex reference and the earlier tier
+corpus in `tests/test_classifier_v19.py` and `tests/test_classifier_scan_gates.py`.
+
+This is a discrete check. Delay matters if a scan keeps other calls from
+completing. A seventh option, an unknown option's arity, quoting, aliases,
+text supplied as data and future CLI changes can still change the result.
+Check actual target and arguments before approval. Use host permissions
+for a hard boundary. Reverting the pattern table restores earlier misses.
+Review outstanding challenges and allow rules when changing versions.
+
+### 2026-12-28 · Optional logical deny probes (A24-C5)
+
+<span class="rs-unreleased">Not in v0.7.0</span> In CS-C5.1 the operator's deny expression matches the
+command they see, but the client submits a continuation or a nested command
+(H-3, L-1). With `RELAY_SHELL_POLICY_DENY_LOGICAL=true` use the logical lines
+and bounded command strings the classifier already sees. Keep the tool name
+and the original probes. The expression and the tiers stay the same.
+
+SC-C5.2 prevents a nested allow from admitting its enclosing call. Never
+extend the allow probe. Keep locally read files out of the extra checks
+and never echo the extra text in the decision. Data can resemble commands
+(H-2, L-2), and dynamic expansion can still hide them. `tests/test_policy.py`
+checks positive and near matches, interactive readings, mode precedence,
+script data, raw fallback and the audited refusal. Disable the switch to
+restore the original behavior.
+
+### 2026-12-28 · Deletion of backups, volumes and guests (A24-C4)
+
+<span class="rs-unreleased">Not in v0.7.0</span> In CS-C4.1 a model proposes a routine cleanup. The
+operator may lose data or a guest if the relay rates the action Tier 1
+and skips configured checks (L-1, H-1, UCA-1). Some tools distinguish
+removing a reference from reclaiming space. Rate both steps Tier 3 for
+the [listed commands](../runbook.md#storage-backup-and-guest-deletion).
+Recovery depends on the tool, version and remaining copies.
+
+Keep SC-1 through SC-4. Use command position and bounded global options.
+A name supplied to an inspection command or an option can look like a
+deletion verb (CS-C4.2, H-2, L-2, UCA-2). Check the paired examples and
+repeated options in `tests/test_patterns.py`. Check admission before
+confirmation with a stub executor in `tests/test_policy.py` (CS-C4.3).
+Open mode still admits these commands. Returning to the earlier table
+loses this detection. It cannot restore deleted data.

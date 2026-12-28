@@ -542,3 +542,132 @@ Residual risk:
 
 Rollback: revert the change. The record and the line then hide commands typed at an
 interactive prompt again.
+
+### 2026-12-27 note on terminal feedback
+
+The terminal can send control sequences after the prompt and while it redraws a mask.
+If the relay treats them as text, it can record an answer or show it to an approver
+(L-3, UCA-12 / CS-13). If it discards visible text, it can hide a command instead
+(H-4, UCA-10 / CS-11). Apply SC-6 and SC-8 to the same output in both checks.
+Skip complete CSI sequences including private parameters. Keep ordinary text, and
+stop relying on the prompt when the line is submitted or other text follows.
+
+Exercise the reader in fish as well as a terminal with no local state. Check the
+audit record, the continuation of an answer and the next ordinary command. A missing
+or stale prompt can still mislead this heuristic. Reverting restores the earlier
+matcher. It cannot remove a value from a record or a signed line already shared.
+If disclosure is suspected, restrict access to the copies and rotate the credential.
+
+## 2026-12-28 · Independent views of interactive input (A24-C6)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The client supplies text. The relay decides whether
+to send it to a local or SSH session, and the operator can refuse a
+signature. Neither the client nor the relay can verify what a terminal
+or a program consumed. These additional checks extend SC-14 and SC-15.
+
+- **UCA-22 / CS-23** (L-1, L-2, H-3). A reader takes a partial line
+  without Enter. A signal, an erase key or the terminal's own length
+  limit leaves a different prefix than the one the relay expects. The
+  relay misses a deny or confirmation, or reuses an approval for another
+  sequence. **SC-18** Check the new input and the input since the last
+  modelled Enter as sent, as well as the edited text. Keep the highest
+  tier, let any deny win and require a guarded exception for each risky
+  view. Bind confirmation to the actual input and the unfinished line.
+  Check before writing, including on retry. Repeat the unfinished-line
+  comparison inside the writer lock. As in SC-15, cancellation after a
+  partial write need not undo the bytes delivered.
+- **UCA-23 / CS-24** (L-2, H-4). A key changes earlier quoting. A value
+  masked in typing order can hide part of a command from the signer.
+  **SC-19** Refuse a signature-required operation with both an editing
+  key and a masked or withheld value before minting or consuming a token.
+  Refuse if the necessary scan is incomplete. Keep the extra policy
+  texts out of audit arguments, listings and the operator's display.
+  Test the refusal, near misses, both audit modes and absence of writes
+  in `tests/test_session_secret_audit.py`. The audit action for a refusal
+  under this rule is `confirm_ambiguous`.
+
+Admission is discrete. A stalled scan delays the decision. Bound each
+view and move large checks off the event loop. Missing history when
+checks are enabled must block the send. Without controls the usual
+4,096-character retention limit still applies. A stale prompt, a different
+line editor or an earlier complete command can still change the result.
+A digest can still allow guessing a weak value. Do not enter credentials
+as commands. Host permissions remain the boundary.
+
+A refusal can leave a partly typed command at the terminal. Check the
+session and its effects before continuing. Close it with `session_kill`
+when safe, then start a fresh session. An editing key or another Enter
+can run the line. Reverting the software restores the earlier decisions.
+Discard outstanding plans when switching versions. A revert cannot
+undo a write or erase a disclosure.
+
+## 2026-12-28 · Credential recognition (A24-C3)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The client supplies untrusted arguments. The runner
+prepares a bounded audit view and the operator's signed view before a
+tool can run. The server can recognize syntax, not the contents of a
+credential store or the state of a cached sudo authorization.
+
+**UCA-24 / CS-25** (L-3, H-4). A keyword or provider prefix is missed,
+a receiving command gets a password directly on standard input, or
+an outer shell removes the escapes around a quoted secret. An operator
+or log reader sees the value. Overly broad matching can instead hide
+a command. **SC-20** Recognize specific names and formats with matching
+fast paths. Treat the first line for a simple `sudo -S` as sensitive, keep
+subsequent lines, and never infer this from an unrelated mention of
+`sudo`. Read one literal shell command string after quote removal with
+`shellsyntax`. Keep commands and live operators visible. Test paired
+examples, long input, audit and signing views in `tests/test_patterns.py`,
+`tests/test_redaction.py` and `tests/test_confirm_signature.py`.
+
+Redaction is a discrete transformation. It must precede writing or
+showing a line. Limits, mixed quoting, shell expansions, cached
+credentials, redirects and other readers can still defeat the
+assumptions. In particular a program may use a masked first line as
+code. Avoid credentials on command lines. Refuse approval if the effect
+of a hidden value is unclear. Changing the rules cannot recall logs or
+a signed file. Restrict access to earlier copies and rotate an exposed
+credential. A revert restores the earlier omissions.
+
+## 2026-12-28 · Editing keys inside nested quotes (A24-S14)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A nightly property check found that the
+SC-11 rule also needs to cover simple strings inside arithmetic and parameter
+expansions. **UCA-15 / CS-16** still applies when a terminal editing key interrupts
+one of those strings. Mark the quoted span only up to the first key and stop the
+lexical reading there, using the same rule as ordinary quoted values. Preserve
+the script reading, where a control character is literal data. Verify visible
+commands after every editing key, masked synthetic values before and after the
+key, ordinary nested strings, the audit copy and the signed description. Keep the
+existing fuzz assertion and policy defaults.
+
+This transformation cannot determine what a terminal actually executed. Earlier
+audit records and signed descriptions remain unchanged after upgrade or revert.
+Review retained records and rotate any credential exposed in an earlier record.
+A revert restores the earlier omission.
+
+## 2026-12-28 · What an input mask can hide (A24-C8)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The operator sees a bounded description. A client
+can describe code as data, and the program reading it can differ from
+what the relay inferred. The broker binds the original operation and
+requires a signature over the server's own description.
+
+**UCA-25 / CS-26** (L-2, L-3, H-4). A shell reads standard input as
+code but the redactor treats an assignment as a record. A mask can
+swallow a command. Conversely, treating every input as a script can
+expose a data value. **SC-21** Use `shellsyntax` to recognize a
+standalone shell reader. Only then apply script rules to its input.
+For a mask over whitespace or shell syntax in an effect field, include
+a warning in the signed line, before the operator decides. Do not copy
+matched text into the warning. Keep ordinary single-value signatures
+unchanged. Check the warning, signature binding and negative cases in
+`tests/test_confirm_signature.py` and `tests/test_redaction.py`.
+
+Signing is discrete. A stale or edited description must not authorize
+a retry. Incomplete scans keep the existing refusal. Neither a warning
+nor its absence proves safety. A single hidden word can be code, and
+aliases, here-documents, wrappers and other interpreters can still
+change the reading. Decline an unclear plan and ask for a separate,
+inspectable script. Discard outstanding plans across a rollback. A
+revert cannot undo an operation or remove existing audit records.

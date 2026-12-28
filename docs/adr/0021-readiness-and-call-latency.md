@@ -131,3 +131,45 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
   request; a cache adds staleness and a thread for no gain.
 - **Labels `tier` and `mode` on the histogram.** Multiplies series for little analytic value;
   the counter carries them.
+
+## A record can fail before the handler sees it (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-R3 extends SC-1 to record preparation. If the formatter
+raises before handing the line to the file handler, a handler error callback
+cannot tell the operator that the observation is missing (CS-3, H-1 → UCA-1
+→ L-1). The emitting logger must mark itself degraded before returning. Keep
+the first reason and use a fixed message since the exception could include
+record fields (H-4, UCA-4). Calls and liveness continue (UCA-3).
+
+Do not advance the chain for an unformatted record or clear an earlier
+failed-append flag. A subsequent valid chain alone cannot reveal an omitted
+record. Alert on readiness, preserve independent evidence and reconcile the
+affected interval before restarting. A successful later append leaves the
+warning in place. `tests/test_readiness_latency.py` injects a formatter
+failure and checks the call, health signals and subsequent append.
+
+## Malformed HTTP replies (2026-12-27, A24-D7)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A malformed status line or a truncated chunked reply can
+abort a collection and leave the last good sample on disk. A faulty or
+untrusted endpoint can hide other failures (L-1/L-2, H-1/H-2) or inject text
+into the journal (H-4). The unsafe action is omitting fresh feedback or
+copying a reply into a diagnostic. Apply the collector's SC-7 to all five
+HTTP probes. Count the error, keep that probe's result at zero, identify
+the error class without its payload and continue. The deployment tests
+exercise every probe, stale data and recovery. Keep the age alert since
+collector or filesystem failures can still leave an old sample.
+
+## Exporter network counters (2026-12-27, A24-D3)
+
+<span class="rs-unreleased">Not in v0.7.0</span> L-3, H-3. A successful scrape can hide absent network
+traffic and neighbour counts. Blocking local netlink sockets caused the ARP
+and network device collectors to fail while other collectors succeeded. The
+unsafe action is relying on that partial result to assess capacity or
+diagnose an outage. Allow `AF_NETLINK` only in the node exporter drop-in.
+This exposes additional kernel interfaces to the exporter. The family
+restriction cannot limit the type of netlink request. Keep its non-root
+identity, empty capabilities, no-new-privileges setting and private listener.
+This change does not add a remote destination. Verify the unit contract and
+compare collector success, interface counters and a known neighbour in an
+isolated guest. Alert on failed collectors even if the scrape succeeds.

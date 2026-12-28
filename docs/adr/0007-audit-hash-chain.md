@@ -361,3 +361,136 @@ rotation.
 
 Verification: `tests/test_audit_integrity.py` and the AU-2 / AU-5 tests in
 `tests/test_evidence_deploy.py`.
+
+## Retained segments at the publication gate (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-E2 extends the audit evidence controls in
+[ADR 0019](0019-shared-audit-chain.md). The verifier tells the sync wrapper whether
+the retained history is fit to copy. Its exit status gates publication. A stale
+or incomplete result can hide a gap (H-3, L-1) or leave the operator without
+usable evidence (L-2).
+
+- **CS-7 / UCA-13.** If the verifier drops an entire unchained archive, the
+  neighbouring segments can still join. **SC-13** requires a chain record in
+  every archive. A new live file may still be empty or hold just a torn first
+  append. Only the segment that begins the retained chain at genesis may have
+  a legacy JSON prefix. A separate unchained file has no chain position to
+  verify. Its name, timestamps and modification time cannot establish one.
+- **CS-8 / UCA-14.** A link can redirect a read or a write. A FIFO can stall
+  the check. **SC-14** requires nonblocking opens without following a final
+  symlink and a regular-file check on the descriptor in use, including for
+  compressed segments. Reject invalid inputs before updating checkpoints or
+  publishing. Inspect the reported file and preserve the original evidence
+  before repair.
+
+Run `tests/test_evidence_deploy.py` with valid rotations, mixed records, linked
+files and special files. This protects the verifier against path substitution
+at open. The operator still controls parent directories. The later rsync reads
+the paths again, so verification and publication do not form one snapshot.
+
+## Publishing a different chain epoch (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The evidence sync decides whether to replace files on the backup host.
+The verifier sees retained local segments. A first genesis there does not
+tell it whether the destination already holds another history. The operator
+needs the last independent snapshot to investigate a break. Losses and
+hazards follow [ADR 0019](0019-shared-audit-chain.md).
+
+- **CS-9 / UCA-15 (H-3 → L-1, L-2).** After local history disappears, a new
+  chain can verify. Publishing it immediately can erase evidence. A count of
+  past approvals or a matching reset time alone cannot identify the copy
+  about to be replaced. If a second writer advances the destination, a
+  previous review can be stale.
+- **SC-15.** In pull mode, compare valid anchors before sending any payload.
+  Reject duplicate names in an anchor or the ledger. Two readers could
+  otherwise select different values for the same field.
+  At an epoch change require a root-reviewed ledger entry naming the exact
+  remote tip and local epoch. Recheck the ledger against the digest from the
+  local verification. Preserve both copies on refusal. A delayed or omitted
+  copy leaves evidence at risk of local rotation. Alert on anchor age and
+  investigate before retention expires. Review the snapshot before approving
+  a transition, then rerun the comparison.
+
+`tests/test_evidence_deploy.py` checks refusal before the first write, a
+matching review, stale feedback and malformed inputs. The operator must
+serialize publishers and protect snapshots. The pull and the write are
+separate operations. This cannot prove ancestry of a longer chain or guard
+against a compromised root, a missing first anchor or an explicit write-only
+configuration.
+
+## 2026-12-27 — Malformed records (A24-E3)
+
+The operator relies on local verification and the sync relies on the standalone
+verifier. An ambiguous record or a parser failure can make a damaged trail look
+intact (H-3, L-1) or leave only a stale anchor (L-2). In CS-10, a verifier skips
+an incomplete chain header as legacy data or stops before reporting the damage
+(UCA-16). A successful check must refer to the current input.
+
+SC-16 requires unambiguous UTF-8 JSON objects, complete chain fields with the
+writer's types and a usable timestamp on chained records. An object without
+any chain fields can still be a legacy record. Reject invalid records with
+their line number and without the data. A parse error on a newline-terminated
+record is final. Only an unterminated last fragment of the active file can
+still be an append in progress for the standalone verifier.
+
+The paired cases in `tests/test_evidence_deploy.py` run both readers. They
+also check that subsequent damage remains visible and that a valid chain
+with a legacy prefix still verifies. This checks the chain envelope, not the
+meaning of tool arguments or the completeness of retained history. Preserve
+the failing files, compare with independent copies and rerun before trusting
+the trail. Reverting the readers restores their previous acceptance rules
+and does not repair evidence.
+
+## 2026-12-27 — First mirror pull (A24-E5)
+
+In pull mode the sync decides whether to replace off-host evidence. Treating a
+failed read as a first sync can lose the earlier trail (H-3, L-1). Requiring
+one exact set of error messages for a missing file can block a new mirror
+indefinitely (L-2). In CS-11, rsync 3.5.0 reports both a missing source and
+a broken pipe for the same pull. Neither error authorizes a write (UCA-17).
+
+SC-17 requires a successful pull. Use rsync's missing-source option and
+require an explicit count of zero source files, no diagnostics and no local
+anchor before skipping comparison. A file larger than the cap still counts.
+A present regular file must pass comparison. A transfer error, unexpected
+file type or ambiguous absence stops the run before the first write. This
+uses the same single pull and the same host verification.
+
+The rsync protocol and failure cases in `tests/test_evidence_deploy.py`
+exercise these decisions. The destination must report its files honestly.
+Keep independent snapshots and serialize mirror writers. Inspect both
+copies after a failed push. Reverting can again block the first sync and
+does not undo a successful transfer.
+
+## 2026-12-27 — Bound the off-host job (A24-E6)
+
+The hourly timer does not restart an active unit. In CS-11 a destination can
+accept the connection and then stop answering. An unlimited oneshot leaves
+the independent copy stale even as local history rotates (H-3, L-1 and L-2).
+An SSH peer can also answer transport requests while its file copy is stuck.
+
+Bound the connect and handshake on every pass and use encrypted liveness
+requests on the existing SSH session. Bound the service as a whole,
+including local verification and a responsive but stalled receiver. Allow
+45 minutes plus a 30-second stop grace within the hourly schedule. Check
+the age of the last successful anchor independently of the service exit.
+
+A timeout can interrupt either write after the receiver changed files.
+Do not retry within the job or proceed from a failed payload to the anchor
+(UCA-17, SC-17). Inspect both copies and preserve the last good snapshot
+before recovery. Reverting the unit and wrapper removes these bounds. It
+does not undo a partial transfer. `tests/test_evidence_deploy.py` checks the
+unit, the SSH arguments on each pass and the failed-transfer sequence.
+
+## Client request IDs (2026-12-27, A24-R5)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A caller can supply a large or sensitive identifier which
+may be repeated in every syscall observation of the call. Unbounded work or
+disclosure (L-ID) can occur before an otherwise valid record is chained
+(H-ID). UCA-ID is persisting raw, unreviewed metadata as a trusted identity.
+SC-ID screens the request ID before it reaches either the call or the syscall
+recorders, bounds work before scanning and withholds the entire value on a
+match or scan error. Tests use synthetic IDs and verify response correlation
+and independent OAuth attribution. Masked IDs can collide. Even an ordinary
+ID is not authentication, and arbitrary bare secrets may evade heuristics.
+Existing records and the JSON-RPC response are unaffected.
