@@ -118,6 +118,7 @@ def _edge(
 
 def _test_trust(tmp_path: Path) -> ssl.SSLContext:
     trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.minimum_version = ssl.TLSVersion.TLSv1_2
     trust.load_verify_locations(tmp_path / "data/caddy/pki/authorities/local/root.crt")
     return trust
 
@@ -159,6 +160,7 @@ def test_local_tls_trust_and_routing(tmp_path: Path, allowlisted: bool) -> None:
     ) as (port, _log):
         # The same endpoint must fail without this test's private trust root.
         empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        empty.minimum_version = ssl.TLSVersion.TLSv1_2
         untrusted = HTTPSConnection("127.0.0.1", port, context=empty, timeout=5)
         try:
             with pytest.raises(ssl.SSLCertVerificationError):
