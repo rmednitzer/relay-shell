@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from configparser import ConfigParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,3 +71,21 @@ def test_evidence_unit_keeps_what_the_job_needs() -> None:
     assert evidence["User"] == "relay-shell"
     # ... and keeps the stricter umask for the evidence it writes.
     assert evidence["UMask"] == "0077"
+
+
+def test_node_exporter_can_query_network_state_without_capabilities() -> None:
+    # ExecStart is reset before being set again in this drop-in.
+    parser = ConfigParser(interpolation=None, strict=False)
+    parser.read(ROOT / "deploy/monitoring/prometheus-node-exporter.service.d/override.conf")
+    service = parser["Service"]
+    assert set(service["RestrictAddressFamilies"].split()) == {
+        "AF_UNIX",
+        "AF_INET",
+        "AF_INET6",
+        "AF_NETLINK",
+    }
+    assert service["NoNewPrivileges"] == "yes"
+    assert service["CapabilityBoundingSet"] == service["AmbientCapabilities"] == ""
+    assert "--web.listen-address=192.0.2.10:9100" in service["ExecStart"]
+    for path in (METRICS, EVIDENCE):
+        assert "AF_NETLINK" not in _service_settings(path)["RestrictAddressFamilies"].split()

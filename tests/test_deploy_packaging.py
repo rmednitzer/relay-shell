@@ -393,3 +393,82 @@ def test_shipped_texts_carry_no_deployment_addresses() -> None:
                 continue
             found.append(f"{path.relative_to(ROOT)}: {addr}")
     assert found == []
+
+
+@pytest.mark.parametrize(
+    ("path", "metric"),
+    [
+        ("/", "relay_http_redirect_ok"),
+        ("/.well-known/oauth-authorization-server", "relay_oauth_metadata_ok"),
+        ("/authorize", "relay_authorize_validation_ok"),
+        ("/mcp", "relay_mcp_unauthenticated_rejected"),
+        ("/readyz", "relay_app_ready"),
+    ],
+)
+def test_malformed_http_reply_replaces_stale_metrics_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    path: str,
+    metric: str,
+) -> None:
+    from http.client import BadStatusLine
+    from unittest.mock import MagicMock
+    from urllib.parse import urlsplit
+
+    module = _load_metrics()
+    monkeypatch.setattr(module, "service_active", lambda _name: 1.0)
+    monkeypatch.setattr(module.socket, "create_connection", MagicMock())
+    context = MagicMock()
+    context.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = {
+        "notAfter": "Jan  1 00:00:00 2030 GMT"
+    }
+    monkeypatch.setattr(module.ssl, "create_default_context", lambda: context)
+    anchor = tmp_path / "anchor.json"
+    anchor.write_text(
+        '{"evidence_type":"relay_shell_audit_anchor","valid":true,"records":1,"latest_seq":0,'
+        '"generated_at":"2026-01-01T00:00:00Z","latest_record_ts":"2026-01-01T00:00:00Z"}'
+    )
+    out = tmp_path / "relay.prom"
+    out.write_text("stale 1\n")
+    monkeypatch.setenv("RELAY_MONITOR_DOMAIN", "relay.example.org")
+    monkeypatch.setenv("RELAY_MONITOR_TEXTFILE", str(out))
+    monkeypatch.setenv("RELAY_MONITOR_AUDIT_ANCHOR", str(anchor))
+    monkeypatch.delenv("RELAY_MONITOR_READY_URL", raising=False)
+    replies = {
+        "/": (308, {"Location": "https://relay.example.org/"}, b""),
+        "/.well-known/oauth-authorization-server": (
+            200,
+            {},
+            b'{"issuer":"https://relay.example.org/",'
+            b'"authorization_endpoint":"https://relay.example.org/authorize",'
+            b'"token_endpoint":"https://relay.example.org/token"}',
+        ),
+        "/authorize": (400, {}, b""),
+        "/mcp": (401, {}, b""),
+        "/readyz": (200, {}, b'{"ready":true}'),
+    }
+    seen: list[str] = []
+    malformed = True
+
+    def fake(url: str) -> tuple[int, object, bytes]:
+        current = urlsplit(url).path
+        seen.append(current)
+        if malformed and current == path:
+            raise BadStatusLine("untrusted response text")
+        return replies[current]
+
+    monkeypatch.setattr(module, "request", fake)
+    assert module.main() == 0
+    text = out.read_text()
+    assert set(seen) == set(replies)
+    assert "stale " not in text
+    assert "untrusted response text" not in text + capsys.readouterr().err
+    assert "relay_monitor_collection_success 0.000000" in text
+    assert "relay_monitor_collection_errors 1.000000" in text
+    assert f"{metric} 0.000000" in text
+    malformed = False
+    assert module.main() == 0
+    text = out.read_text()
+    assert "relay_monitor_collection_success 1.000000" in text
+    assert f"{metric} 1.000000" in text
