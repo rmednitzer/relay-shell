@@ -22,8 +22,8 @@ code review.
   the output itself.
 - A refused, failed or timed-out call returns bounded text flagged `isError`. A lost SSH
   result is an unknown outcome, never "not run". Preserve cancellation and cleanup.
-- Validate and bound input. Use async I/O in tool paths; `requests` and `urllib3` are
-  banned there.
+- Validate and bound input. Use async I/O in tool paths. Ruff flags `requests`,
+  `urllib3`, `anyio.open_process` and `anyio.run_process`. Also inspect indirect calls.
 - Keep TLS and SSH host verification on. Keep secrets out of code, command lines, logs,
   fixtures and artifacts. Tests use synthetic secrets.
 - Keep hash-locked dependencies, actions pinned to a commit and every required check.
