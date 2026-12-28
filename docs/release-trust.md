@@ -5,11 +5,10 @@ description: "How release tags are verified, the signing evidence per release, a
 # Release signing trust and historical verification
 
 The production release verifier loads authorized SSH signing keys from the
-protected main branch rather than the tagged checkout. Release commits must
-be ancestors of protected main. Tag creation is owner-restricted, updates
-and deletion are denied, and immutable GitHub releases are enabled. These
-repository settings were [last rechecked on 2026-12-24](#verification-update-2026-12-24);
-they are external controls, not properties established by checking out the source.
+protected main branch. Release commits must be ancestors of protected main.
+GitHub enforces tag creation and integrity rules outside the checkout.
+See the [latest checks](#dependency-review-2026-12-28) and the
+[2026-12-24 settings review](#verification-update-2026-12-24).
 
 ## Verify a release yourself
 
@@ -232,6 +231,27 @@ The release rehearsal ran outside CI on the PR #341 head
 `f57b8d75c87af60eb1a196f6a9e23ff4baa6dfd5`, whose tree is identical to the release commit's. All
 four files have the digests above. That is one rebuild in one other environment with the same
 locked tooling, not a general reproducibility claim.
+
+## Dependency review · 2026-12-28 { #dependency-review-2026-12-28 }
+
+The latest public release remains [v0.7.0](#verification-update-2026-12-25-v070).
+Rechecking its annotated tag against the signing file on `main` confirmed
+the signature, tag object and target recorded above. The target is an ancestor
+of `15ee71d`. The GitHub API reported that release as immutable. The active
+tag rules restricted creation of `v*` to one user and denied updates and
+deletion without bypass. Unverified: the current repository-wide immutable
+release setting. No new artifacts were published in this check.
+
+A verified tag identifies a source revision. Its dependencies still need
+[separate review](runbook.md#independent-advisory-review).
+
+| Dependency | Release and current profiles | What to check |
+|---|---|---|
+| [python-dotenv](https://github.com/theskumar/python-dotenv/security/advisories/GHSA-3f4c-pq79-c39p) | v0.7.0 pins 1.2.4. <span class="rs-unreleased">Not in v0.7.0</span> The updated locks pin 1.2.5. | CVE-2026-142609 covers shell and export output from the CLI. The relay reads settings through Python. Review separate scripts using the CLI and check settings precedence on upgrade. |
+| [AnyIO](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) | Both pin 4.16.0. The maintainer lists 4.5.0 through 4.16.0 and no fixed version as of this review. | The affected process launch takes a single path-like argument. The relay and the SDK server paths reviewed do not use that form. Recheck indirect callers and new releases before tagging. |
+
+The two notices above are a point-in-time comparison. Repeat the full
+review for the exact release candidate, even if the package feed is clean.
 
 ## Policy
 

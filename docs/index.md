@@ -29,7 +29,8 @@ operator choices.
 - **[Deploy it as a service](deployment.md)**<br>
   Account, systemd, network edge and audit. Then [verify effective access](deployment.md#3-systemd).
 - **[Connect a remote client](deployment.md#4-network-edge-http-transport)**<br>
-  HTTP behind a TLS edge, with [OAuth](auth.md). See the [protocol revisions](tools.md#mcp-clients).
+  HTTP behind a TLS edge, with [OAuth](auth.md). [Qualify a client](auth.md#qualify-an-oauth-client)
+  and check [protocol revisions](tools.md#mcp-clients).
 - **[Look up a tool](tools.md)**<br>
   [Tiers](tools.md#policy-and-tiers), [sessions](tools.md#sessions-local-pty-and-ssh-pty-unified),
   [results and errors](tools.md#errors), [settings](deployment.md#8c-settings-reference).
@@ -62,9 +63,9 @@ A notice informs. It blocks nothing, and a call without one is not thereby safe
   [hash chain](adr/0007-audit-hash-chain.md) makes edits detectable.
 - **Classifies risk.** A regex heuristic assigns [tiers 0 to 3](tools.md#policy-and-tiers). It
   drives the notices and the opt-in controls. It is not a boundary.
-- **Refuses only if you ask it to.** `guarded` and `readonly` modes, a deny list and a Tier-3
-  confirmation are [off by default](deployment.md#8-policy-posture). The confirmation can require
-  an operator's SSH signature.
+- **Lets the operator restrict commands.** `guarded` and `readonly` modes, a deny list and
+  Tier-3 confirmation are [off by default](deployment.md#8-policy-posture). An operator can
+  require a signature for Tier 3. Input limits and transport checks still apply in open mode.
 - **Reports failures clearly.** Failed calls carry the MCP `isError` flag, keep the end of their
   output, and say when the [outcome is unknown](adr/0018-failure-output-and-unknown-outcomes.md).
 - **Bounds resources.** Limits on input, output, command time, sessions, forwards and
@@ -84,10 +85,22 @@ needs independently retained [off-host evidence](audit-shipper.md).
 
 ## Released and unreleased
 
-This site is built from the `main` branch, so it can describe changes that no release contains
-yet. Such text carries a label that names the latest release without the change. The
-[changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md) lists every
-unreleased change.
+This site follows `main`. For a released installation, read the
+[guides at the v0.7.0 tag](https://github.com/rmednitzer/relay-shell/tree/v0.7.0/docs)
+and the [dependency review](release-trust.md#dependency-review-2026-12-28).
+The version string alone cannot distinguish a checkout of `main` from that release.
+
+<span class="rs-unreleased">Not in v0.7.0</span> Before moving to `main`, review these changes.
+
+| If you use | Check before upgrading |
+|---|---|
+| OAuth | [Verify the issuer and callbacks](auth.md#authorization-response-issuer), preserve all four [state files](auth.md#operator-approval) and test [grant revocation](auth.md#8-revocation). |
+| HTTP clients | Inspect [`server_info`](tools.md#server_info) on an actual request. [Legacy cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record) needs OAuth and an explicit setting. |
+| Interactive commands or SSH | Test [terminal input](deployment.md#6a-ii-input-typed-into-sessions), [SSH aliases](deployment.md#7-ssh-credential-scoping) and [policy rules](deployment.md#8-policy-posture) on a disposable target. |
+| Off-host evidence | Verify [archive continuity and epoch approvals](deployment.md#6c-audit-evidence-verifier-and-off-host-sync-optional) before the next sync. |
+
+See the [full list of changes](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md#unreleased)
+and [recovery limits](deployment.md#11b-cross-version-migration-and-rollback-limits).
 
 ## Guides
 
@@ -95,7 +108,8 @@ unreleased change.
 - [Deployment](deployment.md): service account, network edge (Caddy and ACME), policy, audit,
   health probes, metrics, backup and incident response.
 - [Authentication](auth.md): the OAuth 2.1 lifecycle. OAuth is off by default. Once on, new
-  clients need operator approval by default. HTTP without OAuth is refused off loopback.
+  clients need operator approval by default. The default configuration refuses
+  unauthenticated HTTP off loopback.
 - [Audit shipping](audit-shipper.md): recipes for Vector, Fluent Bit and
   `systemd-journal-remote`.
 - [Tool reference](tools.md): every MCP tool, resource and prompt, with tiers and results.
