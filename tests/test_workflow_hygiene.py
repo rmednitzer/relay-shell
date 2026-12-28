@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -104,3 +105,12 @@ def test_installer_rehearsal_covers_both_hosts_with_distinct_artifacts() -> None
         command = next(s["run"] for s in job["steps"] if "sudo " in s.get("run", ""))
         assert "--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT" in command
         assert "sudo -E" not in command
+
+
+def test_agent_settings_keep_dotenv_files_and_installations_under_review() -> None:
+    path = WORKFLOWS.parents[1] / ".claude" / "settings.json"
+    permissions = json.loads(path.read_text(encoding="utf-8"))["permissions"]
+    assert {"Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)"} <= set(
+        permissions["deny"]
+    )
+    assert "Bash(python -m pip install -e:*)" not in permissions["allow"]

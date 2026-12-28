@@ -257,6 +257,96 @@ jobs:
               for ref in xml_links:
                   xml_references.remove(ref)
 
+          # Promote the verified installed component instead of recreating
+          # it from pyproject.toml, which drops the wheel reference. Keep
+          # the same graph identity in both formats and emit it only once.
+          meta = data.get("metadata")
+          xml_meta = xml.find("{*}metadata")
+          root = project.get("bom-ref")
+          if (
+              not isinstance(meta, dict) or "component" in meta
+              or xml_meta is None or xml_meta.find("{*}component") is not None
+              or not root or xml_project.get("bom-ref") != root
+              or sum(c.get("bom-ref") == root for c in components) != 1
+              or sum(c.get("bom-ref") == root for c in xml_components) != 1
+          ):
+              raise SystemExit("SBOM_ROOT_REFUSED")
+          deps = [d for d in data.get("dependencies", []) if d.get("ref") == root]
+          xml_deps = [d for d in xml.findall("./{*}dependencies/{*}dependency") if d.get("ref") == root]
+          if len(deps) != 1 or len(xml_deps) != 1:
+              raise SystemExit("SBOM_ROOT_REFUSED")
+          children = deps[0].get("dependsOn", [])
+          if (
+              not children or root in children
+              or sorted(children) != sorted(d.get("ref") for d in xml_deps[0].findall("{*}dependency"))
+              or not set(children) <= {c.get("bom-ref") for c in components}
+              or not set(children) <= {c.get("bom-ref") for c in xml_components}
+          ):
+              raise SystemExit("SBOM_ROOT_REFUSED")
+          if locked:
+              # The generator links every installed Requires-Dist match, even
+              # for an unselected extra. This install requests no extras.
+              # Read the verified wheel's metadata without importing its code.
+              from zipfile import ZipFile
+              from packaging.metadata import Metadata
+              from packaging.utils import canonicalize_name as norm
+
+              try:
+                  with ZipFile(source) as wheel:
+                      entry, = [
+                          i for i in wheel.infolist() if i.filename.endswith(".dist-info/METADATA")
+                      ]
+                      if entry.file_size > 4 * 1024 * 1024:
+                          raise ValueError
+                      dist = Metadata.from_email(wheel.read(entry))
+                  if norm(dist.name) != norm(project["name"]) or dist.version != Version(rs):
+                      raise ValueError
+                  requirements = dist.requires_dist or []
+                  declared = {norm(r.name) for r in requirements}
+                  active = [
+                      r for r in requirements
+                      if r.marker is None or r.marker.evaluate({"extra": ""})
+                  ]
+                  direct = {norm(r.name) for r in active}
+                  # Both documents must give each child the same unique
+                  # identity. A shared ID alone does not establish that.
+                  links = sorted(
+                      (c["bom-ref"], norm(c["name"]), c["version"])
+                      for c in components if c.get("bom-ref") in children
+                  )
+                  other = sorted(
+                      (c.get("bom-ref"), norm(c.findtext("{*}name")), c.findtext("{*}version"))
+                      for c in xml_components if c.get("bom-ref") in children
+                  )
+                  versions = {name: v for ref, name, v in links}
+                  if (
+                      links != other or len(links) != len(children)
+                      or len(versions) != len(children) or len(set(children)) != len(children)
+                      or not direct or not direct <= versions.keys() <= declared
+                      or any(
+                          not r.specifier.contains(versions[norm(r.name)], prereleases=True)
+                          for r in active
+                      )
+                  ):
+                      raise ValueError
+              except Exception:
+                  raise SystemExit("SBOM_ROOT_REFUSED") from None
+              # Preserve all components and the rest of the graph.
+              keep = {ref for ref, name, _ in links if name in direct}
+              deps[0]["dependsOn"] = [ref for ref in children if ref in keep]
+              for child in xml_deps[0].findall("{*}dependency"):
+                  if child.get("ref") not in keep:
+                      xml_deps[0].remove(child)
+          components.remove(project)
+          xml.find("{*}components").remove(xml_project)
+          project["type"] = "application"
+          xml_project.set("type", "application")
+          meta["component"] = project
+          # In the CycloneDX sequence the root follows tools and authors.
+          before = {"timestamp", "lifecycles", "tools", "authors"}
+          index = sum(child.tag.split("}")[-1] in before for child in xml_meta)
+          xml_meta.insert(index, xml_project)
+
           ET.register_namespace("", namespace)
           outputs = {
               json_path: json.dumps(data, ensure_ascii=False, indent=2) + "\n",
@@ -267,7 +357,7 @@ jobs:
                   raise SystemExit("SBOM_LOCAL_PATH_REFUSED")
           for path, content in outputs.items():
               Path(path).write_text(content, encoding="utf-8")
-          print(f"SBOM inventory: relay-shell={rs}, components={len(components)}")
+          print(f"SBOM inventory: relay-shell={rs}, components={len(components) + 1}")
           PY
           # Check the final bytes with the schemas bundled in the locked tool.
           .sbom-tool/bin/python -I - "$OUT_JSON" "$OUT_XML" <<'VALIDATE'

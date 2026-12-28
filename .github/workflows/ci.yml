@@ -108,6 +108,34 @@ jobs:
           coverage combine
           coverage report
 
+      # A24-T2: use the disposable, read-only hosted job. Check actual
+      # passes because pytest can exit successfully after two skips.
+      - name: Test (append-only rotation, privileged)
+        if: matrix.python-version == '3.14'
+        run: |
+          sudo -n -- "$(command -v python)" -I -B - <<'PY'
+          import pytest
+
+          module = "tests/test_logrotate_config.py::"
+          required = {
+              module + "test_forced_rotations_complete_and_every_file_ends_append_only",
+              module + "test_an_aborted_rotation_leaves_the_live_log_append_only",
+          }
+          passed = set()
+
+          class Results:
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call" and report.passed:
+                      passed.add(report.nodeid)
+
+          status = pytest.main(["-q", "-rs", "-p", "no:cacheprovider", *sorted(required)],
+                               plugins=[Results()])
+          if status:
+              raise SystemExit(status)
+          if passed != required:
+              raise SystemExit("rotation checks did not both pass")
+          PY
+
       # A14-T1: the seccomp-notify end-to-end tests need CAP_SYS_ADMIN, which the unprivileged
       # test step above lacks, so they auto-skip there. Run them once under sudo (last step, so
       # root-owned files cannot affect the steps before it). They still skip themselves if the
