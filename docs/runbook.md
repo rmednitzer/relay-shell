@@ -1006,7 +1006,7 @@ full tables equivalent. See [ADR 0003](adr/0003-tiered-authority.md).
 
 #### Storage, backup and guest deletion
 
-<span class="rs-unreleased">Not in v0.7.0</span> Patterns version 29 assigns Tier 3 to these commands
+<span class="rs-unreleased">Not in v0.7.0</span> The rules introduced in patterns version 29 assign Tier 3 to these commands
 in command position (A24-C4).
 
 - `btrfs subvolume delete` and `btrfs subvol delete`

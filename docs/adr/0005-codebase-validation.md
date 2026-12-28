@@ -371,6 +371,8 @@ Baseline `36bc25e`, CPython 3.12 and 3.14 from the hash-locked profiles, `mcp==2
 
 ## Validation outcome (2026-12-28)
 
+The coordinated changes are recorded in [PR #344](https://github.com/rmednitzer/relay-shell/pull/344).
+
 This follow-up compared the operating guides, configuration comments
 and release records with the December backlog changes. It used the
 locked Python 3.12 and 3.14 profiles, synthetic OAuth clients, local
