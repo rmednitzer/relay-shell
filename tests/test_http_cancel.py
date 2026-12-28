@@ -1,9 +1,9 @@
 """A client that drops its HTTP connection cancels its call (protocol revision 2026-07-28).
 
 The server is a real uvicorn listener on loopback, built with the options
-``http_transport_kwargs`` returns, and the client is a plain socket, so closing it
-is what the server sees when a client gives up. The last tests cancel the runner
-in process, at the points a disconnect cannot be timed to hit.
+``http_transport_kwargs`` returns. Plain sockets control the disconnect point.
+The SDK test cancels one call while keeping two client sessions open. The
+last tests cancel the runner in process where a disconnect cannot be timed.
 """
 
 from __future__ import annotations
@@ -23,13 +23,16 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx2
 import pytest
 import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from helpers import text
 from relay_shell import server as server_module
 from relay_shell import sessions as sessions_module
-from relay_shell.auth.oauth import FileOAuthProvider
+from relay_shell.auth.oauth import FileOAuthProvider, make_oauth_provider
 from relay_shell.config import Settings
 from relay_shell.server import Relay, build_server, http_transport_kwargs
 from relay_shell.shelltools import run_command
@@ -245,6 +248,50 @@ async def test_disconnect_kills_a_child_that_ignores_sigterm(
     assert record["action"] == "cancelled"
 
 
+@pytest.mark.parametrize("tool", ["shell_exec", "shell_script", "shell_spawn"])
+async def test_stop_reaches_the_group_after_its_leader_exits(
+    settings: Settings, tmp_path: Path, tool: str
+) -> None:
+    """A24-R2: the shell is reaped, but its child still holds the output pipe or PTY."""
+    pidfile = tmp_path / "leader"
+    body = f'trap "" HUP; sleep 30 & echo $$ > {shlex.quote(str(pidfile))}'
+    async with _serve(settings) as srv:
+        if tool == "shell_spawn":
+            sid = await _spawn(srv, shlex.join(["/bin/sh", "-c", body]))
+        elif tool == "shell_script":
+            client = await srv.call(tool, {"script": body, "timeout": 2})
+        else:
+            client = await srv.call(tool, {"command": body})
+
+        try:
+            await _until(lambda: _pid(pidfile), "the shell to start its child")
+            pgid = _pid(pidfile)
+            await _until(lambda: not Path(f"/proc/{pgid}").exists(), "the shell to be reaped")
+            assert _running(pgid)
+            if tool == "shell_spawn":
+                # With close=True the final SIGKILL in teardown would hide a missed signal.
+                result = await srv.mcp.call_tool(
+                    "session_kill", {"session_id": sid, "close": False}
+                )
+                assert "sent SIGTERM" in text(result.content)
+            elif tool == "shell_script":
+                status, reply = await client.response()
+                await client.close()
+                assert status == 200 and reply["result"]["isError"]
+                assert "[TIMEOUT after 2s]" in reply["result"]["content"][0]["text"]
+            else:
+                await client.close()
+                await _until(lambda: _records(settings, tool), "the cancelled call")
+                assert _records(settings, tool)[0]["action"] == "cancelled"
+            await _group_gone(pgid)
+        finally:
+            if (pgid := _pid(pidfile)) > 1 and _running(pgid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pgid, signal.SIGKILL)
+            if tool == "shell_spawn":
+                await srv.relay.sessions.close(sid)
+
+
 async def test_disconnect_while_waiting_for_a_slot_runs_nothing(
     settings: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -276,7 +323,23 @@ async def test_disconnect_while_waiting_for_a_slot_runs_nothing(
 # --- earlier revisions: a disconnect is not a cancellation --------------------
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", None])
+async def test_server_info_reports_the_protocol_of_this_call(settings: Settings) -> None:
+    async with _serve(settings) as srv:
+        # Same server and request ID, separate clients. Omitting the header
+        # selects the SDK's legacy default, even after a modern request.
+        for version in ("2025-06-18", _MODERN, None, "2025-11-25"):
+            client = await srv.call("server_info", {}, version=version)
+            try:
+                status, reply = await client.response()
+                assert status == 200 and not reply["result"]["isError"]
+                info = json.loads(reply["result"]["content"][0]["text"])
+                assert info["protocol_version"] == (version or "2025-03-26")
+                assert info["http_legacy_sessions"] is False
+            finally:
+                await client.close()
+
+
+@pytest.mark.parametrize("version", ["2025-06-18", "2025-11-25", None])
 async def test_earlier_revisions_run_to_the_end_after_a_disconnect(
     settings: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture, version: str | None
 ) -> None:
@@ -296,6 +359,166 @@ async def test_earlier_revisions_run_to_the_end_after_a_disconnect(
     (record,) = _records(settings)
     assert record["exit_code"] == 0 and "action" not in record
     _no_server_errors(caplog)
+
+
+@pytest.mark.parametrize("legacy_sessions", [False, True])
+@pytest.mark.parametrize("version", ["2025-11-25", _MODERN])
+async def test_sdk_cancellation_is_scoped_to_the_call(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    legacy_sessions: bool,
+) -> None:
+    """The same SDK can negotiate either revision. Keep both clients connected."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    release = tmp_path / "go"
+    started = [tmp_path / f"ready-{i}" for i in range(2)]
+    finished = [tmp_path / f"done-{i}" for i in range(2)]
+
+    async def execute(client: ClientSession, i: int) -> None:
+        start, go, end = (shlex.quote(str(p)) for p in (started[i], release, finished[i]))
+        command = f"touch {start}; while [ ! -e {go} ]; do sleep 0.02; done; touch {end}"
+        response = await client.call_tool("shell_exec", {"command": command, "timeout": 20})
+        assert not response.is_error
+
+    headers = {}
+    options = {}
+    if legacy_sessions:
+        options = {"http_legacy_sessions": True, "auth_enabled": True}
+        provider = make_oauth_provider(settings.model_copy(update=options))
+        token = provider._issue("shared-client", ["mcp:tools"]).access_token
+        headers = {"Authorization": "Bearer " + token}
+    can_cancel = version == _MODERN or legacy_sessions
+    async with _serve(settings, max_concurrent_calls=2, **options) as srv:
+        url = f"http://127.0.0.1:{srv.port}/mcp"
+        async with (
+            asyncio.timeout(30),
+            httpx2.AsyncClient(headers=headers, trust_env=False) as http,
+            streamable_http_client(url, http_client=http) as left,
+            ClientSession(*left) as first,
+            streamable_http_client(url, http_client=http) as right,
+            ClientSession(*right) as second,
+            asyncio.TaskGroup() as group,
+        ):
+            for client in (first, second):
+                if version == _MODERN:
+                    await client.discover()
+                else:
+                    await client.initialize()
+                assert client.protocol_version == version
+            abandoned = group.create_task(execute(first, 0))
+            other = group.create_task(execute(second, 1))
+            try:
+                await _until(lambda: all(p.exists() for p in started), "both commands")
+                abandoned.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await abandoned
+                if can_cancel:
+                    await _until(lambda: _records(settings), "one cancellation")
+                assert srv.relay.lane.in_flight == (1 if can_cancel else 2)
+                assert not other.done()
+            finally:
+                release.touch()
+            await other
+            await _until(lambda: len(_records(settings)) == 2, "both outcomes")
+            assert (await first.list_tools()).tools
+
+        assert [p.exists() for p in finished] == [not can_cancel, True]
+        expected = {"cancelled": 1, "ok": 1} if can_cancel else {"ok": 2}
+        assert _outcomes(srv.relay, "shell_exec") == expected
+        assert sum(r.get("action") == "cancelled" for r in _records(settings)) == int(can_cancel)
+        if legacy_sessions:
+            manager = srv.mcp.session_manager
+            await _until(lambda: not manager._server_instances, "client DELETE")
+            assert not manager._session_owners
+            assert all(r["client_id"] == "shared-client" for r in _records(settings))
+
+
+@pytest.mark.parametrize("end", ["cancel", "delete", "shutdown"])
+async def test_legacy_disconnect_and_cleanup_in_flight(
+    settings: Settings, tmp_path: Path, end: str
+) -> None:
+    version = "2025-06-18"
+    options = {"http_legacy_sessions": True, "auth_enabled": True}
+    provider = make_oauth_provider(settings.model_copy(update=options))
+    token = provider._issue("shared-client", ["mcp:tools"]).access_token
+    headers = {
+        "Authorization": "Bearer " + token,
+        "MCP-Protocol-Version": version,
+        "Accept": "application/json, text/event-stream",
+    }
+    pidfile = tmp_path / "pid"
+    async with _serve(settings, **options) as srv:
+        manager = srv.mcp.session_manager
+        url = f"http://127.0.0.1:{srv.port}/mcp"
+        async with httpx2.AsyncClient(trust_env=False) as http:
+            init = await http.post(
+                url,
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": version,
+                        "clientInfo": _CLIENT_INFO,
+                        "capabilities": {},
+                    },
+                },
+            )
+            assert init.status_code == 200 and init.json()["result"]["protocolVersion"] == version
+            headers["Mcp-Session-Id"] = init.headers["Mcp-Session-Id"]
+            ready = await http.post(
+                url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+            )
+            assert ready.status_code == 202
+            info = await http.post(
+                url,
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "server_info", "arguments": {}},
+                },
+            )
+            status = json.loads(info.json()["result"]["content"][0]["text"])
+            assert status["protocol_version"] == version and status["http_legacy_sessions"]
+            assert "RELAY_SHELL_HTTP_LEGACY_SESSIONS" in " ".join(status["warnings"])
+            client = await srv.call(
+                "shell_exec",
+                {"command": f"echo $$ > {shlex.quote(str(pidfile))}; sleep 20"},
+                version=version,
+                headers=headers,
+            )
+            await _until(lambda: _pid(pidfile), "command process group")
+            await client.close()
+            # The legacy socket close is not the cancellation signal.
+            assert _running(_pid(pidfile)) and not _records(settings, "shell_exec")
+            if end == "cancel":
+                cancel = await http.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": 1},
+                    },
+                )
+                assert cancel.status_code == 202
+            elif end == "delete":
+                assert (await http.delete(url, headers=headers)).status_code == 200
+            if end != "shutdown":
+                await _group_gone(_pid(pidfile))
+                await _until(lambda: _records(settings, "shell_exec"), "the cancellation record")
+                assert srv.relay.lane.in_flight == 0
+    await _group_gone(_pid(pidfile))
+    assert not manager._session_owners and not manager._server_instances
+    (row,) = _records(settings, "shell_exec")
+    assert row["action"] == "cancelled" and row["client_id"] == "shared-client"
+    assert srv.relay.lane.in_flight == 0
 
 
 # --- ordinary exchanges are unchanged -----------------------------------------
@@ -677,6 +900,9 @@ async def test_cancel_during_spawn_kills_what_the_shell_started(
             group.start_soon(lambda: run_command(command, timeout=60, use_shell=use_shell))
             await _until(lambda: _pid(pidfile), "the shell to start its child")
             group.cancel_scope.cancel()
+            # Let the cancelled call finish connecting its pipes and
+            # reclaim the child before the task group itself can exit.
+            loop.call_soon(release.set)
     finally:
         release.set()
 
@@ -685,3 +911,71 @@ async def test_cancel_during_spawn_kills_what_the_shell_started(
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(_pid(pidfile), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("kind", ["argv", "shell", "script", "failed"])
+async def test_cancelled_launch_keeps_its_slot(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    mcp: Any = build_server(settings.model_copy(update={"max_concurrent_calls": 1}))
+    lane = mcp.relay.lane
+    entered, finish = asyncio.Event(), asyncio.Event()
+    real = asyncio.create_subprocess_shell if kind == "shell" else asyncio.create_subprocess_exec
+    child: asyncio.subprocess.Process | None = None
+
+    async def create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        nonlocal child
+        if entered.is_set():
+            assert child is None or child.returncode is not None
+            return await real(*args, **kwargs)
+        if kind != "failed":
+            child = await real(*args, **kwargs)
+        entered.set()
+        await finish.wait()
+        if child is None:
+            raise OSError("late launch error")
+        return child
+
+    monkeypatch.setattr(asyncio, real.__name__, create)
+    tool = "shell_script" if kind == "script" else "shell_exec"
+    args: dict[str, Any] = (
+        {"script": "echo done"}
+        if kind == "script"
+        else {"command": "sleep 15", "use_shell": kind == "shell"}
+    )
+    first = asyncio.create_task(mcp.call_tool(tool, args))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        second = asyncio.create_task(
+            mcp.call_tool("shell_exec", {"command": "true", "use_shell": kind == "shell"})
+        )
+        await _until(lambda: lane.queued == 1, "the second call to queue")
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        info = await asyncio.wait_for(mcp.call_tool("server_info", {}), 5)
+        assert not info.is_error
+        assert (lane.in_flight, lane.queued) == (1, 1)
+        assert not first.done() and not second.done()
+        if child is not None:
+            assert child.returncode is None
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+        assert not (await asyncio.wait_for(second, 5)).is_error
+        if child is not None:
+            assert child.returncode == -signal.SIGKILL
+        assert (lane.in_flight, lane.queued) == (0, 0)
+        assert _outcomes(mcp.relay, tool)["cancelled"] == 1
+        assert [r.get("action") for r in _records(settings, tool)].count("cancelled") == 1
+    finally:
+        finish.set()
+        for task in (first, second):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if child is not None and child.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            await asyncio.wait_for(child.wait(), 5)

@@ -1,16 +1,23 @@
-"""HTTP OAuth request limits and exact resource binding for token requests."""
+"""HTTP OAuth limits, response issuer, resource binding and optional session checks."""
 
 from __future__ import annotations
 
+import logging
+import re
 from collections import deque
 from threading import Lock
 from time import monotonic_ns
 from typing import Any
+from urllib.parse import unquote_plus, urlencode
 
+from mcp.server.auth.handlers.metadata import MetadataHandler
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser, RequireAuthMiddleware
+from mcp.server.auth.routes import AUTHORIZATION_PATH, build_metadata, cors_middleware
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request
@@ -20,6 +27,30 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _OAUTH_PATHS = ("/register", "/authorize", "/token", "/revoke")
 _SECOND = 1_000_000_000
+
+
+class StoreUnreadableError(Exception):
+    """OAuth state is damaged, unavailable, or could not be updated."""
+
+
+class _StateErrors:
+    """A failed token lookup or revoke must not look like a successful operation."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self.app(scope, receive, send)
+        except StoreUnreadableError:
+            if scope["type"] != "http":
+                raise
+            response = JSONResponse(
+                {"error": "temporarily_unavailable"},
+                status_code=503,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            await response(scope, receive, send)
 
 
 class OAuthRequestLimits:
@@ -169,14 +200,124 @@ class TokenResourceMiddleware:
         await response(scope, receive, send)
 
 
+def _install_response_issuer(app: Starlette, auth: AuthSettings) -> None:
+    """Pair the RFC 9207 metadata flag with the SDK's success and error redirects."""
+
+    def route(path: str) -> Route:
+        matches = [r for r in app.routes if isinstance(r, Route) and r.path == path]
+        if len(matches) != 1:
+            raise RuntimeError("Unexpected SDK OAuth routes for authorization response issuer")
+        return matches[0]
+
+    discovery = route("/.well-known/oauth-authorization-server")
+    authorize = route(AUTHORIZATION_PATH)
+    # MCP 2.4 exposes the metadata field but no AuthSettings switch. Reuse
+    # its builder, response encoding, cache headers and CORS policy.
+    metadata = build_metadata(
+        auth.issuer_url,
+        auth.service_documentation_url,
+        auth.client_registration_options or ClientRegistrationOptions(),
+        auth.revocation_options or RevocationOptions(),
+        supports_identity_assertion=auth.identity_assertion_enabled,
+    )
+    metadata.authorization_response_iss_parameter_supported = True
+    discovery.app = cors_middleware(MetadataHandler(metadata).handle, ["GET", "OPTIONS"])
+
+    # The provider and SDK both select a validated, fragment-free callback.
+    # An SDK that starts supplying iss must not introduce a second value.
+    original = authorize.app
+    issuer_field = urlencode({"iss": str(metadata.issuer)})
+
+    def identify(location: str) -> str:
+        # Decode names only. Preserve the SDK's exact code, state and other fields.
+        base, _, query = location.partition("?")
+        fields = [
+            field
+            for field in query.split("&")
+            if field and unquote_plus(field.partition("=")[0]) != "iss"
+        ]
+        fields.append(issuer_field)
+        return base + "?" + "&".join(fields)
+
+    async def with_issuer(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_response(message: Message) -> None:
+            if message["type"] == "http.response.start" and message["status"] in (302, 303):
+                headers = MutableHeaders(scope=message)
+                headers["location"] = identify(headers["location"])
+            await send(message)
+
+        await original(scope, receive, send_response)
+
+    authorize.app = with_issuer
+
+
+def _protect_session_logs(record: logging.LogRecord) -> bool:
+    # SDK 2.4 logs both generated UUIDs and arbitrary unknown IDs. Preserve
+    # severity and event type, including failed ownership checks and crashes.
+    if str(record.msg).startswith("Rejected request with unknown or expired session ID"):
+        record.msg, record.args = "Unknown or expired MCP session", ()
+    else:
+        text = record.getMessage()
+        safe = re.sub(r"\b[0-9a-f]{32}\b", "[MCP session]", text)
+        if safe != text:
+            record.msg, record.args = safe, ()
+    return True
+
+
+def _restrict_sessions(app: Starlette) -> None:
+    # Guard the SDK's MCP route inside bearer authentication, including
+    # mounted apps. Leave discovery, OAuth, metrics and health routes alone.
+    guards = [
+        r.endpoint
+        for r in app.routes
+        if isinstance(r, Route) and isinstance(r.endpoint, RequireAuthMiddleware)
+    ]
+    if len(guards) != 1:
+        raise RuntimeError("Unexpected SDK session authentication")
+    guard = guards[0]
+    transport: ASGIApp = guard.app
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        user = scope.get("user")
+        headers = Headers(scope=scope)
+        if not isinstance(user, AuthenticatedUser) or not user.access_token.subject:
+            response = JSONResponse({"error": "invalid_token"}, status_code=401)
+        elif any(
+            len(headers.getlist(key)) > 1
+            for key in ("authorization", "mcp-session-id", "mcp-protocol-version")
+        ):
+            response = JSONResponse({"error": "ambiguous headers"}, status_code=400)
+        elif scope["method"] not in ("POST", "DELETE"):
+            # A standalone SSE GET would keep a session alive indefinitely.
+            response = JSONResponse(
+                {"error": "method not allowed"}, status_code=405, headers={"Allow": "POST, DELETE"}
+            )
+        else:
+            await transport(scope, receive, send)
+            return
+        await response(scope, receive, send)
+
+    guard.app = dispatch
+    for name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
+        logging.getLogger(name).addFilter(_protect_session_logs)
+
+
 class ResourceBoundMCPServer(MCPServer[Any]):
     """Apply the relay's OAuth checks to the SDK HTTP application."""
 
     oauth_limits: OAuthRequestLimits | None = None
+    legacy_sessions: bool = False
 
     def streamable_http_app(self, **kwargs: Any) -> Starlette:
-        app = super().streamable_http_app(**kwargs)
         auth = self.settings.auth
+        stateful = not kwargs.setdefault("stateless_http", not self.legacy_sessions)
+        if stateful:
+            if not self.legacy_sessions or auth is None or kwargs.get("event_store") is not None:
+                raise ValueError("http_legacy_sessions requires OAuth and no replay store")
+            kwargs.update(max_sessions=32, session_idle_timeout=300, json_response=True)
+        app = super().streamable_http_app(**kwargs)
+        if stateful:
+            _restrict_sessions(app)
         if auth is not None and auth.resource_server_url is not None:
             app.add_middleware(TokenResourceMiddleware, resource_url=str(auth.resource_server_url))
         if self.oauth_limits is not None:
@@ -185,4 +326,7 @@ class ResourceBoundMCPServer(MCPServer[Any]):
                 raise RuntimeError("Unexpected SDK OAuth routes for request limiting")
             # Starlette runs the last middleware added first.
             app.add_middleware(OAuthRateLimitMiddleware, limits=self.oauth_limits, routes=routes)
+        if auth is not None:
+            _install_response_issuer(app, auth)
+            app.add_middleware(_StateErrors)
         return app

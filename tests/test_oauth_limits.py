@@ -142,9 +142,28 @@ def test_no_limiter_without_http_oauth(tmp_path: Path, transport: str, enabled: 
     assert all(m.cls is not resource.OAuthRateLimitMiddleware for m in app.user_middleware)
 
 
+@pytest.mark.parametrize("limit", [0, 1])
 def test_missing_sdk_routes_prevent_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    def missing_routes(_server: object, *, stateless_http: bool) -> Starlette:
+        assert stateless_http is True
+        return Starlette()
+
+    monkeypatch.setattr(MCPServer, "streamable_http_app", missing_routes)
+    with pytest.raises(RuntimeError, match="OAuth routes"):
+        build_server(_settings(tmp_path, limit)).streamable_http_app()
+
+
+def test_missing_sdk_session_guard_prevents_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(MCPServer, "streamable_http_app", lambda self: Starlette())
-    with pytest.raises(RuntimeError, match="OAuth routes"):
-        build_server(_settings(tmp_path)).streamable_http_app()
+    def unguarded(_server: object, *, stateless_http: bool, **options: object) -> Starlette:
+        assert stateless_http is False
+        assert options == {"max_sessions": 32, "session_idle_timeout": 300, "json_response": True}
+        return Starlette()
+
+    monkeypatch.setattr(MCPServer, "streamable_http_app", unguarded)
+    config = _settings(tmp_path).model_copy(update={"http_legacy_sessions": True})
+    with pytest.raises(RuntimeError, match="session authentication"):
+        build_server(config).streamable_http_app()
