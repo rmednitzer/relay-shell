@@ -152,6 +152,26 @@ async def test_typed_secret_is_withheld_from_the_audit_log(settings: Settings) -
     assert rec["args"]["session_id"] == sid
 
 
+async def test_a_direct_reader_can_turn_off_echo_on_dev_tty(settings: Settings) -> None:
+    mcp = build_server(settings)
+    script = (
+        "exec 3<>/dev/tty || exit 1; stty -echo <&3 || exit 2; "
+        "printf ready >&3; read -r answer <&3; stty echo <&3; printf complete >&3"
+    )
+    try:
+        sid = await _open(mcp, shlex.join(["/bin/sh", "-c", script]), "ready")
+        assert (await _send(mcp, sid, _SECRET))["data"] == "[REDACTED: secret prompt]"
+        output = ""
+        async with asyncio.timeout(5):
+            while "complete" not in output:
+                output += await mcp.relay.sessions.recv(sid, 1, 4096)
+                assert "ended" not in output
+        assert _SECRET not in output
+        assert _SECRET not in Path(settings.audit_path).read_text(encoding="utf-8")
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
 async def test_typed_secret_with_echo_off_and_no_prompt_text_is_withheld(
     settings: Settings,
 ) -> None:
@@ -345,6 +365,14 @@ async def test_input_at_an_idle_python_repl_is_recorded(settings: Settings) -> N
         await mcp.relay.sessions.shutdown()
 
 
+async def _wait_for_editor(fd: int) -> None:
+    # Poll until the editor has left the cooked state the PTY starts in.
+    deadline = time.monotonic() + 8
+    while termios.tcgetattr(fd)[3] & termios.ECHO and time.monotonic() < deadline:  # noqa: ASYNC110
+        await asyncio.sleep(0.05)
+    assert not termios.tcgetattr(fd)[3] & termios.ECHO
+
+
 @pytest.mark.parametrize(
     ("program", "args"),
     [("zsh", "-f -i"), ("fish", "--no-config"), ("node", "-i"), ("sqlite3", "")],
@@ -356,19 +384,11 @@ async def test_input_at_other_line_editors_is_recorded(
     if path is None:
         pytest.skip(f"{program} is not installed")
     mcp = build_server(settings)
-    # fish refuses to run without a controlling terminal, which `setsid -c` gives it.
-    ctty = "setsid -c -w " if program == "fish" else ""
     try:
-        command = f"{ctty}{shlex.quote(path)} {args}"
+        command = f"{shlex.quote(path)} {args}"
         sid = await _open(mcp, command, env_json=_runtime_env(tmp_path))
-        deadline = time.monotonic() + 8
         sess = await mcp.relay.sessions._get(sid)
-        # Polling until the editor has left the cooked state the PTY starts in.
-        while (  # noqa: ASYNC110
-            termios.tcgetattr(sess.transport._fd)[3] & termios.ECHO and time.monotonic() < deadline
-        ):
-            await asyncio.sleep(0.05)
-        assert not termios.tcgetattr(sess.transport._fd)[3] & termios.ECHO
+        await _wait_for_editor(sess.transport._fd)
         assert (await _send(mcp, sid, "1"))["data"] == "1"
     finally:
         await mcp.relay.sessions.shutdown()
@@ -436,9 +456,7 @@ async def test_a_character_at_a_time_secret_reader_is_withheld(
         pytest.skip(f"{program} is not installed")
     mcp = build_server(settings)
     try:
-        # systemd-ask-password reads /dev/tty, so it needs a controlling terminal.
-        ctty = ["setsid", "-c", "-w"] if name == "systemd-ask-password" else []
-        sid = await _open(mcp, shlex.join([*ctty, path, *args]))
+        sid = await _open(mcp, shlex.join([path, *args]))
         await _until_secret(mcp.relay.sessions, sid)
         record = await _send(mcp, sid, _SECRET, enter=False)
         assert record["data"] == "[REDACTED: secret prompt]"
@@ -531,6 +549,8 @@ _WITHHELD = "[REDACTED: secret prompt]"
     [
         ("hunter", b""),
         ("hunter", b"******"),  # masked echo, as `sudo` with pwfeedback prints it
+        ("h" * 600, b"\x1b[>4;2m" + b"*" * 600 + b"\x1b[=5u"),
+        ("h" * 400, b"*\x1b[A\r\r\n\r\n\r\n" * 400),  # fish redraws every wrapped line
         ("hunter", b"*\x08 \x08*"),  # ... after an erased character
         ("h" * 600, b"*" * 600),  # longer than the output kept for the prompt check
         ("h" * 1200, b"\xe2\x97\x8f" * 1200),  # ... and every piece ends inside a character
@@ -567,6 +587,7 @@ async def test_the_rest_of_a_split_secret_is_withheld(
     [
         b"user@host:~$ ",  # `read -s -n` returns at its count and prints nothing
         b"*" * 600 + b"\r\nuser@host:~$ ",
+        b"*\r\r\n" * 400 + b"Continue? ",  # keep the new prompt on a separate line
         b"\r\n**** Welcome ****\r\n",
     ],
 )
@@ -659,6 +680,26 @@ async def test_signed_challenge_shows_a_command_typed_at_an_idle_bash(
 
 async def _plan(mcp: Any, sid: str, data: str, **extra: Any) -> Any:
     return await mcp.call_tool("session_send", {"session_id": sid, "data": data, **extra})
+
+
+@pytest.mark.parametrize("mode", ["redacted", "hash"])
+async def test_csi_prompt_withholds_input_from_record_and_challenge(
+    settings: Settings, tmp_path: Path, mode: str
+) -> None:
+    mcp = build_server(_signed(settings, tmp_path, audit_session_input=mode))
+    try:
+        sid, transport = await _prompt_only(mcp, b"Password: \x1b[>")
+        transport.sink(b"4;2m\x1b[=5u")
+        # A synthetic answer that requires a signature. The transport only collects bytes.
+        data = "rm -rf ./victim"
+        challenge = _challenge(await _plan(mcp, sid, data))
+        (record,) = [r for r in _audit(settings) if r["tool"] == "session_send"]
+        for args in (challenge, record["args"]):
+            assert args["data"] == _WITHHELD
+            assert args["data_len"] == len(data)
+            assert "data_sha256" not in args
+    finally:
+        await mcp.relay.sessions.shutdown()
 
 
 @pytest.mark.parametrize("mode", ["redacted", "hash"])
@@ -893,6 +934,7 @@ async def test_the_signed_line_is_redacted_as_shell_text(
     ("earlier", "data"),
     [
         ([], 'echo --password "\x15rm -rf ./victim #"'),
+        ([], "$(('\x03Authorization:;rm -rf ./victim'"),
         (["echo --password ", "\x15rm"], " -rf ./victim"),
         (["echo --password ", "\x7f" * 16], "rm -rf ./victim"),
     ],
@@ -1084,16 +1126,19 @@ async def test_a_secret_read_by_fish_under_a_known_prompt_is_withheld(
         pytest.skip("fish is not installed")
     mcp = build_server(settings)
     try:
-        command = f"setsid -c -w {shlex.quote(path)} --no-config"
+        command = f"{shlex.quote(path)} --no-config"
         sid = await _open(mcp, command, env_json=_runtime_env(tmp_path))
         sess = await mcp.relay.sessions._get(sid)
-        await _send(mcp, sid, prompt)
+        # Enter sends CR. With no config, fish 4.0 does not execute this line on LF.
+        await _wait_for_editor(sess.transport._fd)
+        await _send(mcp, sid, prompt + "; echo read-''done\r", enter=False)
         deadline = time.monotonic() + 8
         # Polling the output: `recv` would also match the echo of the typed command.
         while (  # noqa: ASYNC110
             not _looks_like_secret_prompt(bytes(sess.tail)) and time.monotonic() < deadline
         ):
             await asyncio.sleep(0.05)
+        assert _looks_like_secret_prompt(bytes(sess.tail))
         shown = sess.produced
         assert (await _send(mcp, sid, first, enter=False))["data"] == _WITHHELD
         while (  # noqa: ASYNC110
@@ -1101,7 +1146,9 @@ async def test_a_secret_read_by_fish_under_a_known_prompt_is_withheld(
         ):
             await asyncio.sleep(0.05)
         await asyncio.sleep(0.3)  # fish moves the cursor after the masked line
-        assert (await _send(mcp, sid, "2-S3cr3t"))["data"] == _WITHHELD
+        assert (await _send(mcp, sid, "2-S3cr3t\r", enter=False))["data"] == _WITHHELD
+        await _wait_for(mcp.relay.sessions, sid, "read-done")
+        assert (await _send(mcp, sid, "echo after", enter=False))["data"] == "echo after"
         assert "S3cr3t" not in Path(settings.audit_path).read_text(encoding="utf-8")
     finally:
         await mcp.relay.sessions.shutdown()
@@ -1156,5 +1203,175 @@ async def test_the_line_is_marked_while_it_may_hold_withheld_input(
         for data, secret in sends:
             await mcp.relay.sessions.send(sid, data.encode(), secret=secret)
         assert (await mcp.relay.sessions.pending_line(sid)).secret is held
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+# --- A24-C6: a reader need not agree with the relay's line editor ----------
+
+
+@pytest.mark.parametrize(
+    ("prefix", "data"),
+    [
+        ("pad", "rm -rf ./sample"),  # read without Enter
+        ("pad", "rX\x7fm -rf ./sample"),  # corrected after the previous read
+        ("", "rm -rf ./sample\x15echo ok"),  # an editing key a reader can ignore
+        ("r", "m -rf ./sample\x15echo ok"),  # only the unedited line
+        ("rm " + " " * 5000, "-rf ./sample\x15echo ok"),  # beyond the display limit
+        ("rX", "\x7fm -rf ./sample"),  # only the edited line
+    ],
+)
+async def test_each_input_view_can_require_confirmation(
+    settings: Settings, prefix: str, data: str
+) -> None:
+    mcp = build_server(settings.model_copy(update={"confirm_tier3": True}))
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        await mcp.relay.sessions.send(sid, prefix.encode())
+        before = await mcp.relay.sessions.pending_line(sid)
+        result = await _plan(mcp, sid, data, enter=False)
+        assert _text(result).startswith("[CONFIRM REQUIRED tier 3")
+        assert _audit(settings)[-1]["action"] == "confirm_plan"
+        assert await mcp.relay.sessions.pending_line(sid) == before
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "allow", "deny", "expected"),
+    [
+        ("open", "", "^session_send safe$", "matched RELAY_SHELL_POLICY_DENY"),
+        ("readonly", "", "^session_send safe$", "matched RELAY_SHELL_POLICY_DENY"),
+        ("guarded", "rm ", "^session_send safe$", "matched RELAY_SHELL_POLICY_DENY"),
+        ("guarded", "^session_send safe$", "", "guarded mode refuses Tier 3"),
+        ("guarded", "rm ", "", "sent "),
+        ("open", "", "", "sent "),
+    ],
+)
+async def test_each_input_view_has_its_own_policy_probe(
+    settings: Settings, mode: str, allow: str, deny: str, expected: str
+) -> None:
+    cfg = settings.model_copy(
+        update={"policy_mode": mode, "policy_allow": allow, "policy_deny": deny}
+    )
+    mcp = build_server(cfg)
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        await mcp.relay.sessions.send(sid, b"rm -rf ./")
+        result = await _plan(mcp, sid, "safe")
+        assert expected in _text(result)
+        assert _audit(settings)[-1]["tier"] == 3
+        assert bool(result.is_error) == (expected != "sent ")
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+async def test_a_guarded_exception_cannot_cover_another_risky_view(settings: Settings) -> None:
+    cfg = settings.model_copy(
+        update={"policy_mode": "guarded", "policy_allow": "^session_send echo"}
+    )
+    mcp = build_server(cfg)
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        await mcp.relay.sessions.send(sid, b"echo prefix; ")
+        result = await _plan(mcp, sid, "rm -rf ./sample")
+        assert _text(result).startswith("[DENIED tier 3")
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+async def test_the_raw_input_limit_includes_discarded_text(settings: Settings) -> None:
+    cfg = settings.model_copy(update={"policy_deny": "^session_send forbidden", "max_input": 1024})
+    mcp = build_server(cfg)
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        assert "sent 1024" in _text(await _plan(mcp, sid, "x" * 1023 + "\x15", enter=False))
+        assert "over RELAY_SHELL_MAX_INPUT" in _text(await _plan(mcp, sid, "x"))
+        sid, _ = await _prompt_only(mcp, b"")
+        assert "over RELAY_SHELL_MAX_INPUT" in _text(await _plan(mcp, sid, "x" * 1024 + "\x15"))
+        await mcp.relay.sessions.send(sid, b"x" * 1024 + b"\x15")
+        assert "nothing was sent" in _text(await _plan(mcp, sid, "x"))
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["redacted", "hash"])
+@pytest.mark.parametrize(
+    ("prefix", "data", "held"),
+    [
+        ("", "echo --password SAMPLE \x15rm -rf ./sample", False),
+        ("echo --password SAMPLE ", "\x15rm -rf ./sample", False),
+        ("echo --password SAMPLE \x15", "rm -rf ./sample", False),
+        ("rX\x7f", "m -rf ./sample; echo --password SAMPLE", False),
+        ("SAMPLE", "\x15rm -rf ./sample", True),
+    ],
+)
+async def test_edited_masked_input_never_reaches_a_signer(
+    settings: Settings, tmp_path: Path, prefix: str, data: str, held: bool, mode: str
+) -> None:
+    mcp = build_server(_signed(settings, tmp_path, audit_session_input=mode))
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        await mcp.relay.sessions.send(sid, prefix.encode(), secret=held)
+        before = await mcp.relay.sessions.pending_line(sid)
+        result = await _plan(mcp, sid, data)
+        body = _text(result)
+        assert result.is_error and body.startswith("[REFUSED tier 3")
+        assert "session_kill" in body and CHALLENGE_PREFIX not in body and "token=" not in body
+        assert "SAMPLE" not in body and "SAMPLE" not in Path(settings.audit_path).read_text()
+        assert await mcp.relay.sessions.pending_line(sid) == before
+        (rec,) = _audit(settings)
+        assert rec["denied"] and rec["action"] == "confirm_ambiguous"
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+async def test_a_confirmation_binds_input_even_when_withheld(settings: Settings) -> None:
+    mcp = build_server(settings.model_copy(update={"confirm_tier3": True}))
+    try:
+        sid, _ = await _prompt_only(mcp, b"Password: ")
+        data = "first\x15rm -rf ./sample"
+        token = _text(await _plan(mcp, sid, data)).split('token="')[1].split('"')[0]
+        await mcp.call_tool("operation_confirm", {"token": token})
+        other = _text(await _plan(mcp, sid, data.replace("first", "other")))
+        assert "CONFIRM REQUIRED" in other
+        assert "sent " in _text(await _plan(mcp, sid, data))
+        raw = Path(settings.audit_path).read_text()
+        assert "first" not in raw and "other" not in raw
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+async def test_a_deny_on_the_unedited_line_beats_an_allow(settings: Settings) -> None:
+    cfg = settings.model_copy(
+        update={
+            "policy_mode": "guarded",
+            "policy_allow": ".*",
+            "policy_deny": r"^session_send example\x15",
+        }
+    )
+    mcp = build_server(cfg)
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        await mcp.relay.sessions.send(sid, b"exam")
+        result = await _plan(mcp, sid, "ple\x15rm -rf ./sample")
+        assert "DENIED tier 3" in _text(result) and "matched RELAY_SHELL_POLICY_DENY" in _text(
+            result
+        )
+        assert await mcp.relay.sessions.pending_input(sid) == "exam"
+    finally:
+        await mcp.relay.sessions.shutdown()
+
+
+async def test_no_incomplete_scan_of_edited_hashed_input_is_signed(
+    settings: Settings, tmp_path: Path
+) -> None:
+    mcp = build_server(_signed(settings, tmp_path, audit_session_input="hash"))
+    try:
+        sid, _ = await _prompt_only(mcp, b"")
+        result = await _plan(mcp, sid, "x" * 25_000 + "\x15rm -rf ./sample")
+        assert result.is_error and "incompletely scanned" in _text(result)
+        assert _audit(settings)[-1]["action"] == "confirm_ambiguous"
+        assert await mcp.relay.sessions.pending_input(sid) == ""
     finally:
         await mcp.relay.sessions.shutdown()

@@ -7,10 +7,11 @@ registry is transport-agnostic: any object implementing :class:`Transport`
 
 Design choices for reliability:
 
-* Bounded everything: max session count, per-session ring buffer, reaping of
-  idle sessions and of exited sessions once their output is drained.
-* Opportunistic sweeping on every create/list call, so a dead or idle session
-  is reclaimed without an always-on background task.
+* The registry caps session count and unread bytes per session. A busy
+  session has no fixed lifetime. These PTYs are separate from HTTP protocol
+  sessions and their idle timer.
+* Create and list sweep idle sessions and drained, exited sessions. A live
+  receive waiter protects the session from that sweep.
 * ``recv`` clears its wakeup event *under the buffer lock* immediately
   before awaiting. The reader callback (``_sink``) is a synchronous
   ``add_reader`` callback on the asyncio event loop, so its buffer/event
@@ -25,6 +26,7 @@ Design choices for reliability:
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import fcntl
 import os
@@ -47,6 +49,7 @@ __all__ = [
     "SessionRegistry",
     "Transport",
     "TypedLine",
+    "has_editing_key",
     "typed_lines",
     "typed_reasons",
 ]
@@ -83,6 +86,11 @@ _HISTORY = re.compile(r"(?<![\\$])!(?![\s=(\"]|$)|^\^")
 _SINGLE_QUOTED = re.compile(r"'[^']*'")
 REASON_LINE_EDIT = "a line-editing key the classifier does not model"
 REASON_HISTORY = "a shell history expansion"
+
+
+def has_editing_key(text: str) -> bool:
+    """A control key other than Enter may change text the signer can no longer see."""
+    return any(m[0] not in _ENTER for m in _UNMODELLED.finditer(text))
 
 
 def typed_lines(pending: str, typed: str) -> tuple[list[str], str]:
@@ -125,7 +133,7 @@ def typed_reasons(pending: str, typed: str) -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def _advance_keys(keys: str, cut: bool, typed: str) -> tuple[str, bool]:
+def _advance_keys(keys: str, cut: bool, typed: str, limit: int) -> tuple[str, bool]:
     """What was sent since the last Enter once ``typed`` follows, and whether that is ``cut``
     because it is longer than the pending line may be.
 
@@ -142,7 +150,7 @@ def _advance_keys(keys: str, cut: bool, typed: str) -> tuple[str, bool]:
     keys = text[start:]
     if not cut:
         keys = keys.lstrip(_DISCARD)
-        if len(keys) <= _PENDING_MAX:
+        if len(keys) <= limit:
             return keys, False
     # Keep only what decides how a line break that follows is read: whether a paste is open,
     # and a key that may take it. No mark of a paste is longer than what is kept of that key.
@@ -165,9 +173,10 @@ def _advance_line(pending: str, typed: str, limit: int = _PENDING_MAX) -> str:
 
 _TAIL_BYTES = 512
 # CSI, OSC, character-set and keypad-mode escape sequences, stripped before looking at
-# the prompt text.
+# the prompt text. CSI parameter bytes span 0x30 through 0x3f (ECMA-48), including
+# the private parameters that fish sends while it redraws the line.
 _ANSI_RE = re.compile(
-    rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]"
+    rb"\x1b\[[\x30-\x3f]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]"
 )
 # The masked echo of a typed secret (`*`, bullet, black circle) and how it is redrawn.
 _MASKED_ECHO_RE = re.compile(_ANSI_RE.pattern + rb"|[*\x08]|\xe2\x80\xa2|\xe2\x97\x8f")
@@ -224,16 +233,18 @@ def _utf8_cut(data: bytes | bytearray, limit: int) -> int:
     return end if end > 0 and (data[end] & 0xC0) != 0x80 else limit
 
 
-def _take_decoded(data: bytes | bytearray, limit: int) -> tuple[int, str]:
+def _take_decoded(data: bytes | bytearray, limit: int, *, final: bool) -> tuple[int, str]:
     """The bytes to consume from ``data`` and their text, which is at most ``limit``
     UTF-8 bytes.
 
     Invalid bytes decode to U+FFFD, three bytes each, so ``limit`` raw bytes can
     decode to up to three times ``limit``. The largest prefix whose text fits is
-    found by bisection; at least one byte is taken so a read always progresses.
+    found by bisection. Only a live, incomplete character can consume no bytes.
     """
     end = _utf8_cut(data, limit)
-    text = data[:end].decode("utf-8", "replace")
+    # A transport read can end anywhere. Leave the undecoded suffix in the
+    # ring (and inside its byte limit) until another read or EOF.
+    text, end = codecs.utf_8_decode(data[:end], "replace", final or end < len(data))
     if len(text.encode("utf-8")) <= limit:
         return end, text
     lo, hi = 0, end  # text(lo) fits, text(hi) does not
@@ -301,7 +312,7 @@ class LocalPtyTransport:
         # start_new_session makes the child a group leader (pgid == pid). Kept
         # because os.getpgid(pid) fails once the leader is reaped while
         # descendants in the group may still run.
-        self._pgid = proc.pid
+        self._pgid: int | None = proc.pid
 
     @classmethod
     async def spawn(
@@ -314,41 +325,39 @@ class LocalPtyTransport:
         rows: int,
     ) -> LocalPtyTransport:
         master_fd, slave_fd = pty.openpty()
-        _set_winsize(slave_fd, cols, rows)
-        flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-        fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        # Opt-in seccomp-notify audit channel (ADR 0006, B-026). `extras` is {}
-        # unless the active per-call monitor armed (CAP_SYS_ADMIN + enabled).
-        # Unlike the one-shot executor (shelltools), the monitor must outlive
-        # the tool call: the child holds the filter for its whole life, so the
-        # transport adopts the monitor and stop() happens in aclose().
         monitor = seccomp.get_active()
-        extras = monitor.arm() if monitor is not None else {}
-        if extras and monitor is not None:
-            argv = monitor.wrap_argv(argv)
+        launcher = None
         try:
+            _set_winsize(slave_fd, cols, rows)
+            os.set_blocking(master_fd, False)
+            # The monitor, if armed, already has an isolated launcher. The same
+            # process claims the controlling terminal in both modes (ADR 0014).
+            if monitor is not None and monitor.arm():
+                launcher = monitor.launcher
+                assert launcher is not None
+            else:
+                launcher = seccomp.Launcher()
             proc = await asyncio.create_subprocess_exec(
-                *argv,
+                *launcher.wrap_argv(argv, terminal=True),
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
                 cwd=cwd or None,
                 env=env,
                 start_new_session=True,
-                **extras,  # type: ignore[arg-type]
+                pass_fds=launcher.pass_fds,
             )
-            if extras and monitor is not None:
-                await monitor.wait_exec(proc)
+            await launcher.wait_exec(proc)
         except BaseException:
-            # No child: release the supervisor and the master end (the slave
-            # end closes in the finally below either way).
+            os.close(master_fd)
             if monitor is not None:
                 await monitor.astop()
-            with contextlib.suppress(OSError):
-                os.close(master_fd)
             raise
         finally:
             os.close(slave_fd)
+            if launcher is not None:
+                launcher.close()
+        # The transport keeps the supervisor for the whole PTY lifetime.
         return cls(master_fd, proc, monitor)
 
     async def write(self, data: bytes) -> None:
@@ -380,6 +389,9 @@ class LocalPtyTransport:
 
     def _end(self) -> None:
         self._ended = True
+        # A finished session can remain available for reading until the idle
+        # sweep. Retire a group already gone before its number can be recycled.
+        self._signal_group(0)
         with contextlib.suppress(RuntimeError):  # the loop it waits in may be gone (shutdown)
             self._wake()
 
@@ -404,9 +416,20 @@ class LocalPtyTransport:
             return False
         return _termios_reads_secret(iflag, oflag, lflag)
 
+    def _signal_group(self, sig: int) -> bool:
+        if self._pgid is None:
+            return False
+        try:
+            os.killpg(self._pgid, sig)
+        except ProcessLookupError:
+            self._pgid = None
+            return False
+        except OSError:
+            return False
+        return True
+
     def signal(self, sig: int) -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(os.getpgid(self._proc.pid), sig)
+        self._signal_group(sig)
 
     @property
     def returncode(self) -> int | None:
@@ -437,17 +460,6 @@ class LocalPtyTransport:
                 loop.remove_reader(self._fd)
             self._end()
 
-    def _group_alive(self) -> bool:
-        try:
-            os.killpg(self._pgid, 0)
-        except OSError:
-            return False
-        return True
-
-    def _kill_group(self) -> None:
-        with contextlib.suppress(OSError):
-            os.killpg(self._pgid, signal.SIGKILL)
-
     async def _reap_group(self, deadline: float) -> None:
         """Once the leader is gone, give the rest of its group until ``deadline``, then SIGKILL.
 
@@ -457,14 +469,12 @@ class LocalPtyTransport:
         SIGKILL; an empty group costs one syscall.
         """
         loop = asyncio.get_running_loop()
-        try:
-            # Polled: a process group has no awaitable handle (pidfds are per process).
-            while self._group_alive() and loop.time() < deadline:  # noqa: ASYNC110
-                await asyncio.sleep(0.05)
-        except asyncio.CancelledError:
-            self._kill_group()
-            raise
-        self._kill_group()
+        # A process group has no awaitable handle. aclose handles cancellation.
+        while self._signal_group(0):
+            if loop.time() >= deadline:
+                self.signal(signal.SIGKILL)
+                return
+            await asyncio.sleep(0.05)
 
     async def aclose(self) -> None:
         if self._closed:
@@ -563,9 +573,9 @@ class Session:
         nothing follows, so that the prompt, if there was one, is answered."""
         typed = data.decode("utf-8", "replace")
         self.pending = _advance_line(self.pending, typed, limit)
-        self.keys, self.keys_cut = _advance_keys(self.keys, self.keys_cut, typed)
+        self.keys, self.keys_cut = _advance_keys(self.keys, self.keys_cut, typed, limit)
         # A reader that returns without Enter (`read -n`) leaves the secret in both.
-        self.pending_secret = self.keys != "" and (secret or self.pending_secret)
+        self.pending_secret = (self.keys_cut or self.keys != "") and (secret or self.pending_secret)
         answered = not self.pending and any(ch in _ENTER for ch in typed)
         # A secret may arrive in several sends, or be erased and retyped, at the same prompt.
         self.answering = secret and not answered
@@ -584,6 +594,7 @@ class SessionRegistry:
         idle_timeout: float,
         buffer_cap: int,
         line_max: int = _PENDING_MAX,
+        local_write_timeout: float = 60,
     ) -> None:
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
@@ -592,6 +603,7 @@ class SessionRegistry:
         self._idle = idle_timeout
         self._cap = buffer_cap
         self._line_max = line_max
+        self._local_write_timeout = local_write_timeout
 
     async def add(
         self,
@@ -625,8 +637,10 @@ class SessionRegistry:
                 del sess.buffer[:overflow]
             sess.buffer += data if size <= self._cap else data[size - self._cap :]
             if sess.answering:
-                # Without the mask, or a long secret would push its own prompt out.
-                sess.tail[:] = _MASKED_ECHO_RE.sub(b"", sess.tail + data)[-_TAIL_BYTES:]
+                # The mask and repeated wraps can each push the prompt out. Keep a
+                # line break so the next prompt cannot join the one being answered.
+                echo = _MASKED_ECHO_RE.sub(b"", sess.tail + data)
+                sess.tail[:] = re.sub(rb"[\r\n]{2,}", b"\n", echo)[-_TAIL_BYTES:]
             elif size >= _TAIL_BYTES:
                 sess.tail[:] = data[-_TAIL_BYTES:]
             else:
@@ -695,14 +709,34 @@ class SessionRegistry:
         it was checked behind: if that is another one by now, nothing is written."""
         sess = await self._get(sid)
         sess.last_used = time.monotonic()
-        async with sess._writing:
-            await self._get(sid)  # it may have been closed in the meantime
-            if line is not None and line != sess.typed():
-                raise SessionError(
-                    "the line typed into this session has changed since this call was checked; "
-                    "nothing was sent. Issue the call again, with a new confirmation if it used one"
-                )
-            await self._write(sess, data, secret)
+        # One budget includes time behind an earlier writer. The SSH transport
+        # queues input immediately and already has its own drain bound.
+        timer = asyncio.timeout(self._local_write_timeout if sess.kind == "local" else None)
+        started = False
+        try:
+            async with timer, sess._writing:
+                await self._get(sid)  # it may have been closed in the meantime
+                if line is not None and line != sess.typed():
+                    raise SessionError(
+                        "the line typed into this session has changed since this call was checked; "
+                        "nothing was sent. Issue the call again, with a new confirmation "
+                        "if it used one"
+                    )
+                deadline = timer.when()
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise SessionError("local terminal input timed out, nothing was sent")
+                started = True
+                await self._write(sess, data, secret)
+        except TimeoutError as exc:
+            if not timer.expired():
+                raise
+            # _write has already reconciled the line with the accepted bytes.
+            detail = (
+                "input may be partial. Check the session before retrying"
+                if started
+                else "nothing was sent"
+            )
+            raise SessionError(f"local terminal input timed out, {detail}") from exc
         # An SSH channel has taken the text by now. The wait until it left holds up no other call.
         drain = getattr(sess.transport, "drain", None)
         if callable(drain):
@@ -742,11 +776,14 @@ class SessionRegistry:
                         # Consume only what is returned: the text, not the raw bytes,
                         # must fit max_bytes, or the runner's limit would cut the end
                         # of output already drained from the buffer.
-                        end, text = _take_decoded(sess.buffer, max_bytes)
-                        del sess.buffer[:end]
-                        if not sess.buffer and not sess.closed:
-                            sess._event.clear()
-                        return text
+                        end, text = _take_decoded(sess.buffer, max_bytes, final=sess.closed)
+                        if end:
+                            del sess.buffer[:end]
+                            if not sess.buffer and not sess.closed:
+                                sess._event.clear()
+                            return text
+                        # Only an incomplete character remains. Wait for more
+                        # bytes or EOF with the original receive deadline.
                     if sess.closed:
                         if sess.exit_code is not None:
                             return f"\n[session {sid} ended, exit={sess.exit_code}]"
@@ -771,7 +808,9 @@ class SessionRegistry:
         sess = await self._get(sid)
         sess.transport.signal(sig)
         if sig == signal.SIGINT:  # as Ctrl-C does, it makes most shells drop the line
-            sess.keys, sess.keys_cut = _advance_keys(sess.keys, sess.keys_cut, "\x03")
+            sess.keys, sess.keys_cut = _advance_keys(
+                sess.keys, sess.keys_cut, "\x03", self._line_max
+            )
         sess.last_used = time.monotonic()
 
     async def close(self, sid: str) -> None:
