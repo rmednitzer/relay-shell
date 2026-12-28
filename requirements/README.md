@@ -30,6 +30,14 @@ requirements-audit.txt is a separate complete audit-tool environment, generated
 from requirements-audit.in. Do not install it into the subject environment and
 mistake the resulting mixed environment for either locked profile.
 
+**Not in v0.7.0.** The [audit workflow](../.github/workflows/pip-audit.yml)
+installs the Python 3.14 subject separately from the audit tool and checks
+the Python 3.12 development pins directly. The development locks include
+the runtime pins. Scheduled and manual runs also read the latest public
+release locks. The scans send public package names and versions to PyPI.
+Review maintainer notices [independently](../docs/runbook.md#independent-advisory-review)
+for both revisions. A clean package feed cannot clear a conflicting notice.
+
 The Zensical Pages build has a separate Python 3.12 lock, `requirements-docs.txt`.
 Change the direct pin in `requirements-docs.in` and regenerate the lock with its
 header command. Review the transitive changes, licenses and release artifacts,
