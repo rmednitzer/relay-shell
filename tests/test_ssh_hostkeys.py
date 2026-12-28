@@ -469,10 +469,13 @@ async def test_ssh_config_is_read_off_the_event_loop(
     server = await start(_key())
     threads: list[int] = []
 
-    def _alias(self: Inventory, alias: str, user: str = "") -> None:
-        threads.append(threading.get_ident())
+    original = Inventory.alias_options
 
-    monkeypatch.setattr(Inventory, "host_key_alias", _alias)
+    def _alias(self: Inventory, *args: Any, **kwargs: Any) -> tuple[str, dict[str, object]]:
+        threads.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Inventory, "alias_options", _alias)
     config = f"Host box\n  HostName 127.0.0.1\n  Port {server.port}\n"
     await _connect(tmp_path, "box", config=config)
     assert threads and threading.get_ident() not in threads
@@ -872,3 +875,43 @@ async def test_cancelling_while_the_key_is_recorded_closes_the_connection(
     finally:
         await pool.close_all()
         server.close()
+
+
+@pytest.mark.parametrize("source", ["inventory", "ssh_config"])
+async def test_user_prefix_reaches_only_the_verified_alias(
+    tmp_path: Path, known_hosts: Path, start: Start, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = _key()
+    server = await start(key)
+    real = asyncssh.connect
+
+    async def loopback(host: str, **kwargs: Any) -> Any:
+        assert (host, kwargs["port"], kwargs["username"]) == ("127.0.0.1", server.port, "tester")
+        return await real(host, **kwargs)
+
+    monkeypatch.setattr(asyncssh, "connect", loopback)
+    cfg = 'Host "box"\n HostName\t"127.0.0.1"\n User "other"\n'
+    cfg += f'Host bo*\n Port\t"{server.port}"\n'
+    cfg += 'Match originalhost box user tester\n HostKeyAlias "the-alias"\n'
+    inventory, mode, name = "", "strict", "the-alias"
+    if source == "inventory":
+        db = tmp_path / "hosts.json"
+        db.write_text(
+            json.dumps(
+                {"box": {"hostname": "127.0.0.1", "port": server.port, "known_hosts": "strict"}}
+            )
+        )
+        inventory, mode, name = str(db), "ignore", f"[127.0.0.1]:{server.port}"
+
+    async def dial() -> None:
+        await _connect(tmp_path, "tester@box", config=cfg, inventory=inventory, mode=mode, user="")
+
+    wrong = f"{name} {_public(_key())}\n"
+    known_hosts.write_text(wrong)
+    with pytest.raises(asyncssh.HostKeyNotVerifiable):
+        await dial()
+    assert server.auth_attempts == 0
+    assert known_hosts.read_text() == wrong
+    known_hosts.write_text(f"{name} {_public(key)}\n")
+    await dial()
+    assert server.auth_attempts == 1

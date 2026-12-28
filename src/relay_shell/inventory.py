@@ -1,21 +1,19 @@
 """Host inventory: ``~/.ssh/config`` plus an optional JSON inventory file.
 
-asyncssh parses ``ssh_config`` natively at connect time (including
-``ProxyJump``), so for *connecting* we hand the config path straight to it and
-only overlay explicit overrides. This module additionally provides a flat,
-listable view (the ``ssh_hosts`` tool) and a resolver that lets a JSON
-inventory file augment or override config-defined aliases.
+``ssh_hosts`` lists literal entries. A JSON inventory can add or override
+aliases. For a mapped SSH alias the pool also asks AsyncSSH to read its
+configuration on each new connection. That preserves the alias's identity,
+jump host and verification name when connecting to the resolved address.
 """
 
 from __future__ import annotations
 
 import getpass
 import json
-import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from asyncssh.config import SSHClientConfig
+from asyncssh.config import SSHClientConfig, _split_config_line
 
 __all__ = ["HostSpec", "Inventory"]
 
@@ -49,7 +47,11 @@ def _expand(path: str) -> Path:
 
 def _ascii_port(value: str) -> int | None:
     # str.isdigit() is true for non-ASCII digits such as "²", which int() rejects.
-    return int(value) if value.isascii() and value.isdigit() else None
+    digits = value.lstrip("0") if value.isascii() and value.isdigit() else ""
+    if not digits or len(digits) > 5:
+        return None
+    port = int(digits)
+    return port if port <= 65535 else None
 
 
 def _proxyjump(value: str | None) -> str | None:
@@ -57,80 +59,85 @@ def _proxyjump(value: str | None) -> str | None:
     return None if value is None or value.strip().lower() == "none" else value
 
 
-class _HostKeyAliasReader(SSHClientConfig):
-    """asyncssh's ``ssh_config`` reader, limited to what decides the ``HostKeyAlias``.
-
-    A block can hold a line that ``ssh`` accepts and asyncssh rejects, such as
-    ``ConnectTimeout 10s``. It must not stop a login that does not depend on it.
-    """
+class _AliasReader(SSHClientConfig):
+    """Only the alias options that the relay forwards and their selectors (ADR 0024)."""
 
     _handlers = {  # noqa: RUF012 - overrides an attribute of the base class
         name: handler
         for name, handler in SSHClientConfig._handlers.items()
-        if name in {"host", "match", "include", "hostname", "user", "tag", "hostkeyalias"}
+        if name
+        in {
+            "host",
+            "match",
+            "include",
+            "tag",
+            "hostname",
+            "user",
+            "port",
+            "identityfile",
+            "proxyjump",
+            "hostkeyalias",
+        }
+    }
+
+
+class _UncheckedAliasReader(_AliasReader):
+    # As before, a malformed HostKeyAlias is immaterial in ignore mode.
+    _handlers = {  # noqa: RUF012
+        name: handler for name, handler in _AliasReader._handlers.items() if name != "hostkeyalias"
     }
 
 
 def _parse_ssh_config(path: Path) -> dict[str, HostSpec]:
-    """A deliberately small ssh_config reader for *listing/resolving*.
-
-    It understands ``Host``, ``HostName``, ``User``, ``Port``,
-    ``IdentityFile`` and ``ProxyJump``. Wildcard ``Host`` patterns are skipped
-    for the flat listing (asyncssh still honours them when connecting).
-    """
+    """Static view of literal Host blocks. Never run Match exec to build a listing."""
     if not path.is_file():
         return {}
-    hosts: dict[str, HostSpec] = {}
-    aliases: list[str] = []
-    cur: dict[str, str] = {}
-
-    def _flush() -> None:
-        for alias in aliases:
-            if any(c in alias for c in "*?!"):
-                continue
-            hosts[alias] = HostSpec(
-                name=alias,
-                hostname=cur.get("hostname", alias),
-                user=cur.get("user"),
-                port=_ascii_port(cur.get("port", "")),
-                identity_file=cur.get("identityfile"),
-                jump=_proxyjump(cur.get("proxyjump")),
-                source="ssh_config",
-            )
-
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}
 
-    for raw in lines:
-        # A comment can follow the value. Its words are neither aliases nor part of a port.
-        line = re.split(r"\s#", raw, maxsplit=1)[0].strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line and " " not in line.split("=", 1)[0].strip():
-            key, _, val = line.partition("=")
-        else:
-            key, _, val = line.partition(" ")
-        key = key.strip().lower()
-        val = val.strip()
-        if not key:
-            continue
-        if key == "host":
-            _flush()
-            aliases = val.split()
-            cur = {}
-        elif key == "match" or line.split(None, 1)[0].lower() in {"host", "match"}:
-            # A Match block is conditional, and a Host line written with a tab is left to
-            # asyncssh. Neither is part of the preceding Host, so stop attributing its
-            # keywords to that Host.
-            _flush()
+    entries: dict[str, dict[str, str]] = {}
+    aliases: list[str] = []
+    for line in lines:
+        try:
+            words = _split_config_line(line.strip())
+        except ValueError:
             aliases = []
-            cur = {}
-        elif key in {"hostname", "user", "port", "identityfile", "proxyjump"}:
-            cur.setdefault(key, val)
-    _flush()
-    return hosts
+            continue
+        if not words:
+            continue
+        # The same optional '=' and quoting rules as asyncssh's SSHConfig.parse.
+        name, sep, first = words[0].partition("=")
+        key = name.lower()
+        args = words[1:]
+        if not sep and args and args[0].startswith("="):
+            first = args.pop(0)[1:]
+        if first:
+            args.insert(0, first)
+
+        if key == "host":
+            aliases = [a for a in args if a and not any(c in a for c in "*?!")]
+            for alias in aliases:
+                entries.setdefault(alias, {})
+        elif key == "match":
+            aliases = []
+        elif key in {"hostname", "user", "port", "identityfile", "proxyjump"} and args:
+            for alias in aliases:
+                entries[alias].setdefault(key, args[0])
+
+    return {
+        alias: HostSpec(
+            name=alias,
+            hostname=values.get("hostname", alias),
+            user=values.get("user"),
+            port=_ascii_port(values.get("port", "")),
+            identity_file=values.get("identityfile"),
+            jump=_proxyjump(values.get("proxyjump")),
+            source="ssh_config",
+        )
+        for alias, values in entries.items()
+    }
 
 
 def _load_inventory_file(path: Path) -> dict[str, HostSpec]:
@@ -207,24 +214,55 @@ class Inventory:
             return self._hosts[alias]
         if "@" in alias:
             user, _, host = alias.partition("@")
+            if user and host in self._hosts:
+                return replace(self._hosts[host], user=user)
             return HostSpec(name=alias, hostname=host, user=user or None)
         return HostSpec(name=alias, hostname=alias)
 
-    def host_key_alias(self, alias: str, user: str = "") -> str | None:
-        """The ``HostKeyAlias`` that ``ssh_config`` gives an alias, read by asyncssh's rules.
+    def alias_options(
+        self, alias: str, user: str = "", port: int = 0, *, verify: bool = True
+    ) -> tuple[str, dict[str, object]]:
+        """Read a mapped alias once per new connection, off the event loop.
 
-        Empty for ``HostKeyAlias none``, None if no such line applies. asyncssh matches
-        ``Host`` lines against the name it connects to. For an alias that is the
-        ``HostName``, so it does not see the option itself. Reads files and runs
-        ``Match exec`` commands: call it off the event loop.
+        Resolve User and Port in context for Match and %r/%p. Keep options
+        absent from the alias unset so the dialled host's own blocks apply.
         """
+        path = self.ssh_config_file
+        if path is None:
+            raise FileNotFoundError("SSH configuration for the alias is missing")
+        reader = _AliasReader if verify else _UncheckedAliasReader
+        config = reader.load(
+            None, path, False, False, True, getpass.getuser(), user or (), alias, port or ()
+        )
+        opts: dict[str, object] = {}
+        if username := config.get("User"):
+            opts["username"] = username
+        number = config.get("Port")
+        if number is not None:
+            if not isinstance(number, int) or not 1 <= number <= 65535:
+                raise ValueError("invalid SSH alias port")
+            opts["port"] = number
+        identities = config.get("IdentityFile")
+        if isinstance(identities, list):
+            # One identity per alias, as before. Do not start loading every
+            # wildcard IdentityFile, which could include nonexistent files.
+            opts["client_keys"] = [str(_expand(identities[0]))] if identities else None
+        jump = config.get("ProxyJump", ())
+        if jump != ():
+            opts["tunnel"] = jump  # explicit none prevents a fallback jump
+        key = config.get("HostKeyAlias", ())
+        if key != ():
+            opts["host_key_alias"] = str(key or "")
+        # No fallback to a bare name if a previously mapped alias disappeared.
+        return str(config.get("Hostname") or ""), opts
+
+    def host_key_alias(self, alias: str, user: str = "") -> str | None:
+        """Return the configured HostKeyAlias, empty for none, off the event loop."""
         if self.ssh_config_file is None:
             return None
-        config = _HostKeyAliasReader.load(
-            None, self.ssh_config_file, False, False, True, getpass.getuser(), user or (), alias, ()
-        )
-        value = config.get("HostKeyAlias", ())
-        return None if value == () else str(value or "")
+        _, opts = self.alias_options(alias, user)
+        value = opts.get("host_key_alias")
+        return str(value) if value is not None else None
 
     def knows(self, target: str) -> bool:
         """True if ``target`` is an inventory alias or the hostname of an entry."""
