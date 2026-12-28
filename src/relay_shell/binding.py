@@ -645,11 +645,12 @@ _LANGS: dict[str, _Lang] = {
 _LANGS["nodejs"] = _LANGS["node"]
 for _awk in ("gawk", "mawk", "nawk"):
     _LANGS[_awk] = _LANGS["awk"]
+_PWSH_COMMAND = _prefixes("-command", 2)
 _PWSH_LANG = _Lang(
     cluster=False,
     nocase=True,
     long_code=_prefixes("-file", 2),
-    long_inline=_prefixes("-command", 2) | _prefixes("-encodedcommand", 2) | {"-ec"},
+    long_inline=_PWSH_COMMAND | _prefixes("-encodedcommand", 2) | {"-ec"},
     long_value=(
         _prefixes("-executionpolicy", 3)
         | _prefixes("-workingdirectory", 3)
@@ -1082,7 +1083,7 @@ class _State:
     group_piped: bool = False  # so does a group it is part of, or one before it
     fed: bool = False  # it, or a group it is part of, reads from a pipe
     group_fed: bool = False  # a group it is part of does
-    unknown_input: bool = False  # in a substitution whose command or group is given input
+    unknown_input: bool = False  # inherited or redirected input whose contents are unknown
     deferred: bool = False  # it runs later (`trap`, `alias`)
     input_files: tuple[tuple[str, str | None], ...] = ()  # (file, base) on standard input
     errexit_cleared: bool = False  # `set +e` ran in this text
@@ -1131,6 +1132,8 @@ class _Scanner:
         self.unread = False  # something the shell may run was not looked at
         self.budget = budget  # characters left to read, nested strings included
         self._queue: list[tuple[list[list[Token]] | str, _State, int]] = []  # substitutions
+        # Shell strings and explicit PowerShell commands for the tier patterns.
+        self.commands: dict[tuple[str, bool], None] = {}
         self._programs: dict[tuple[str, str | None, bool, bool, bool], _State] = {}
         self._reads = 0  # shells that read their program from inherited input
         self._codes = 0  # other interpreters that do
@@ -1155,6 +1158,7 @@ class _Scanner:
             return
         self.budget -= len(text)
         if depth:  # a command string runs in a new shell: no errexit, no pending list
+            self.commands[text, False] = None
             st.errexit, st.chain, st.or_exit = False, False, None
         lexed = lex(text)
         self.parsed = self.parsed and lexed.parsed and not _EXPANDS_BASH_ENV.search(text)
@@ -1257,6 +1261,12 @@ class _Scanner:
         if self._lines > lines or (self._copied and self._aside > aside):
             self.parsed = False  # `read x` takes the next line of the program
 
+    def _hidden_input(self) -> None:
+        """A shell may see code supplied or changed by another command."""
+        self.parsed = False
+        if not self._data:  # an arbitrary here-document body is data until used as a program
+            self.reasons[STDIN_REASON] = None
+
     def _input(
         self,
         redirects: list[tuple[str, str]],
@@ -1273,31 +1283,35 @@ class _Scanner:
         sources = [(op, t) for op, t in redirects if op in _STDIN_REDIRECTS]
         if sources:
             if late:
-                self.parsed = False
+                self._hidden_input()
             for op, target in sources:
                 if op in _HEREDOCS and isinstance(target, Word) and target.heredoc:
                     if not target.heredoc.quoted and _SUBSTITUTED.search(target.heredoc.body):
-                        self.parsed = False  # part of the program is not in the text
+                        self._hidden_input()
                     ran = self._program(target.heredoc.program(), st, base, depth)
                 elif op == "<<<":
                     if "$" in target or "`" in target:
-                        self.parsed = False
+                        self._hidden_input()
                     ran = self._program(target, st, base, depth)
                 elif op in _FILE_INPUTS:
                     self._item("script", target, base, st)
+                elif op == "<&" and target == "-":
+                    self.parsed = False  # standard input is closed
                 else:
-                    self.parsed = False  # `<&3`: opened somewhere else
+                    self._hidden_input()  # `<&3`: opened somewhere else
             return ran
         self._reads += 1
         self._late = self._takers + late
         if st.unknown_input:
-            self.parsed = False
+            self._hidden_input()
+        elif late and not self._data:
+            self.reasons[STDIN_REASON] = None
         if st.piped:
             self.parsed = False
             self.reasons[STDIN_REASON] = None
         elif st.stdin is not None:
             if self._late > st.before:
-                self.parsed = False
+                self._hidden_input()
             ran = self._program(st.stdin, st, base, depth)
         else:
             for target, where in st.input_files:
@@ -1345,10 +1359,16 @@ class _Scanner:
         for op, target in redirects:
             if op == "<<<":
                 nested.stdin, nested.input_files = target, ()
+                nested.unknown_input |= "$" in target or "`" in target
             elif op in _HEREDOCS and isinstance(target, Word) and target.heredoc:
-                nested.stdin, nested.input_files = target.heredoc.program(), ()
+                doc = target.heredoc
+                nested.stdin, nested.input_files = doc.program(), ()
+                nested.unknown_input |= not doc.quoted and bool(_SUBSTITUTED.search(doc.body))
             elif op in _FILE_INPUTS:
                 nested.stdin, nested.input_files = None, ((target, base),)
+            elif op == "<&" and target != "-":
+                nested.unknown_input = True
+                continue  # retain any earlier sources for binding
             else:
                 continue
             nested.piped = nested.group_piped = False
@@ -1374,7 +1394,7 @@ class _Scanner:
         group = self._groups.pop() if self._groups else _Group()
         st.group_fed = group.fed
         if group.function and self._reads + self._codes > group.reads + group.codes:
-            self.parsed = False  # its input is what the call of the function is given
+            self._hidden_input()  # its input is what the call of the function is given
         return group
 
     def _own_input(self, lines: int) -> None:
@@ -1694,6 +1714,7 @@ class _Scanner:
                 return
             if name == "exec" and i >= n and any(op in _STDIN_REDIRECTS for op, _ in redirects):
                 self.parsed = False  # later commands, or this shell, read from it
+                st.unknown_input = True
             if i >= n and (spec.user_shell or spec.shell.intersection(words[start:])):
                 where = None if moved else st.cwd
                 self._interp("sh", _SHELL_LANG, [], redirects, st, where, depth, late=late)
@@ -2106,6 +2127,10 @@ class _Scanner:
                     continue
             if opt in lang.long_inline and not flag:
                 inline, program = True, [attached] if eq else rest[j + 1 : j + 2]
+                if lang is _PWSH_LANG and opt in _PWSH_COMMAND and program and program != ["-"]:
+                    # -Command takes the remaining words. Never interpret -EncodedCommand.
+                    parts = [word.partition("=")[2], *rest[j + 1 :]] if eq else rest[j + 1 :]
+                    self.commands[" ".join(parts), True] = None
                 if not lang.reads_on:
                     break
                 if not eq and program and program[0][:1] == "-":
@@ -2215,7 +2240,9 @@ class _Scanner:
             nested = st.copy()
             nested.cwd = where
         for _opt, code in sorted(texts, key=lambda text: text[0] in ("-c", "--command")):
-            if not code or (isinstance(code, Word) and code.dollar_quoted):
+            if not code and late and not isinstance(code, Word):
+                self._hidden_input()  # a runner may supply a missing argument
+            elif not code or (isinstance(code, Word) and code.dollar_quoted):
                 self.parsed = False
             self.text(code, nested, depth + 1)
         if inline or module:
@@ -2232,7 +2259,7 @@ class _Scanner:
                     self.parsed = False
                 self.text(code, self._inner(st, where, redirects, late=late), depth + 1)
             else:
-                self.parsed = False  # `xargs sh -c`: the code comes from the input
+                self._hidden_input()  # `xargs sh -c`: the code comes from the input
             return
         known = (inline or module) and not (lang.script_too and j < n)
         if not fed and (files or (lang.program_text and not stdin)):
@@ -2337,6 +2364,8 @@ class CodeScan:
     refs: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
     complete: bool = True
+    # (command text, PowerShell). Never put the program bodies in a notice or repr.
+    commands: tuple[tuple[str, bool], ...] = dataclasses.field(default=(), repr=False)
 
 
 def scan_code(text: str) -> CodeScan:
@@ -2354,7 +2383,7 @@ def scan_code(text: str) -> CodeScan:
     refs = dict.fromkeys(i.key for i in scanner.items if _is_code(i) and not i.guess)
     if scanner.unread:
         scanner.reasons[UNREAD_REASON] = None
-    return CodeScan(tuple(refs), tuple(scanner.reasons), True)
+    return CodeScan(tuple(refs), tuple(scanner.reasons), True, tuple(scanner.commands))
 
 
 def code_references(text: str) -> tuple[list[str], bool]:
@@ -2590,6 +2619,9 @@ def read_scripts(tool: str, args: Mapping[str, Any]) -> ScriptSources:
         derivations = 0
         unread: dict[str, None] = {}
         reasons: dict[str, None] = {}
+        if STDIN_REASON in scanner.reasons:
+            # This scan knows about the separate stdin argument, including a partial read.
+            reasons[STDIN_REASON] = None
         if words is not None:  # the classifier reads the text as a shell would
             unread.update((i.key, None) for i in items)
             reasons.update(scanner.reasons)

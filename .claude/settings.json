@@ -16,7 +16,6 @@
       "Bash(python -m pytest:*)",
       "Bash(python -m mypy:*)",
       "Bash(python -m ruff:*)",
-      "Bash(python -m pip install -e:*)",
       "Bash(python3 -m pytest:*)",
       "Bash(python3 -m mypy:*)",
       "Bash(python3 -m ruff:*)"

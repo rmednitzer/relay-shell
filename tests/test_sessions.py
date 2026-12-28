@@ -36,6 +36,24 @@ async def test_local_pty_roundtrip() -> None:
         await reg.shutdown()
 
 
+async def test_an_observed_empty_group_is_never_signalled_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = await LocalPtyTransport.spawn(
+        ["/bin/true"], cwd=None, env=dict(os.environ), cols=80, rows=24
+    )
+    try:
+        await asyncio.wait_for(transport._proc.wait(), 5)
+        await asyncio.wait_for(transport.read_loop(lambda _: None), 5)
+        # The number might now belong to a different group.
+        attempts: list[int] = []
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: attempts.append(sig))
+        transport.signal(signal.SIGUSR1)
+    finally:
+        await transport.aclose()
+    assert attempts == []
+
+
 async def test_recv_timeout_returns_empty_quickly() -> None:
     reg = SessionRegistry(8, 60, 65536)
     try:
@@ -502,7 +520,9 @@ async def test_the_line_holds_only_what_the_program_was_given() -> None:
         assert not asyncio.get_running_loop().remove_writer(master)
         assert 5 < transport.written < 300_000
         typed = "echo " + "a" * (transport.written - 5)
-        assert (await reg.pending_line(sess.id))[:2] == (typed, None)
+        # A24-C6: both the edited line and the raw keys must describe exactly
+        # the accepted prefix, even when it exceeds the signing display limit.
+        assert (await reg.pending_line(sess.id))[:2] == (typed, typed)
         assert await reg.awaiting_secret(sess.id)
         got = b""
         while len(got) < transport.written:
@@ -636,3 +656,126 @@ async def test_a_text_that_waited_is_not_written_after_the_session_closed() -> N
     with pytest.raises(SessionError, match="unknown session"):
         await late
     assert transport.got == b"echo a\n"
+
+
+async def test_a_local_write_timeout_keeps_the_accepted_prefix_and_releases_the_writer(
+    settings: Settings,
+) -> None:
+    from relay_shell.server import build_server
+
+    mcp = build_server(
+        settings.model_copy(
+            update={
+                "default_timeout": 10,
+                "max_timeout": 1,
+                "policy_mode": "guarded",
+                "max_input": 1 << 20,
+            }
+        )
+    )
+    reg = mcp.relay.sessions
+    transport, master, slave = await _raw_terminal()
+    sess = await reg.add(kind="local", title="t", transport=transport, cols=80, rows=24)
+    try:
+        # The slave stays open, but nobody consumes the input.
+        async with asyncio.timeout(6):
+            result = await mcp.call_tool(
+                "session_send", {"session_id": sess.id, "data": "a" * 64000}
+            )
+        assert result.is_error
+        body = "".join(getattr(c, "text", "") for c in result.content)
+        assert "timed out" in body and "before retrying" in body
+        assert not asyncio.get_running_loop().remove_writer(master)
+        assert 0 < transport.written < 64000
+        assert await reg.pending_input(sess.id) == "a" * transport.written
+        # A retry cannot use the old line. The queued prefix remains readable once.
+        received = bytearray()
+        os.set_blocking(slave, False)
+        async with asyncio.timeout(2):
+            while len(received) < transport.written:
+                try:
+                    received += os.read(slave, 32768)
+                except BlockingIOError:
+                    await asyncio.sleep(0)
+        assert received == b"a" * transport.written
+        await reg.send(sess.id, b"\n")
+        assert await reg.pending_input(sess.id) == ""
+    finally:
+        os.close(slave)
+        await reg.shutdown()
+
+
+async def test_a_local_write_deadline_includes_queueing(settings: Settings) -> None:
+    from relay_shell.server import build_server
+
+    reg = build_server(settings.model_copy(update={"default_timeout": 1})).relay.sessions
+    tr = _Gated()
+    tr.gate.set()
+    sess = await reg.add(kind="local", title="t", transport=tr, cols=80, rows=24)
+    try:
+        async with sess._writing, asyncio.timeout(4):
+            with pytest.raises(SessionError, match="nothing was sent"):
+                await reg.send(sess.id, b"first")
+        await reg.send(sess.id, b"second")
+        assert tr.got == b"second"
+    finally:
+        await reg.shutdown()
+
+
+class _Output(_Gated):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.end = asyncio.Event()
+
+    async def read_loop(self, sink: object) -> None:
+        assert callable(sink)
+        self.emit = sink
+        self.started.set()
+        await self.end.wait()
+
+
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+@pytest.mark.parametrize("char", ["é", "日", "😀"])
+async def test_recv_holds_an_unfinished_character_across_reads(kind: str, char: str) -> None:
+    reg = SessionRegistry(2, 60, 4096)
+    tr = _Output()
+    sess = await reg.add(kind=kind, title="t", transport=tr, cols=80, rows=24)
+    try:
+        await asyncio.wait_for(tr.started.wait(), 2)
+        raw = char.encode()
+        for cut in range(1, len(raw)):
+            tr.emit(b"one" + raw[:cut])
+            assert await reg.recv(sess.id, 0, 256) == "one"
+            assert await reg.recv(sess.id, 0, 256) == ""
+            assert bytes(sess.buffer) == raw[:cut]
+            waiting = asyncio.create_task(reg.recv(sess.id, 2, 256))
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            tr.emit(raw[cut:] + b"two")
+            assert await waiting == char + "two"
+        assert not sess.buffer and sess.dropped == 0
+    finally:
+        await reg.shutdown()
+
+
+async def test_recv_releases_bad_or_unfinished_output_exactly_once() -> None:
+    reg = SessionRegistry(2, 60, 4096)
+    tr = _Output()
+    sess = await reg.add(kind="local", title="t", transport=tr, cols=80, rows=24)
+    try:
+        await asyncio.wait_for(tr.started.wait(), 2)
+        tr.emit(b"\xff" * 86 + b"\xf0\x9f")
+        assert await reg.recv(sess.id, 0, 256) == "�" * 85
+        assert await reg.recv(sess.id, 0, 256) == "�"
+        assert await reg.recv(sess.id, 0.01, 256) == ""
+        tr.emit(b"!")
+        assert await reg.recv(sess.id, 0, 256) == "�!"
+        tr.emit(b"\xf0\x9f")
+        waiting = asyncio.create_task(reg.recv(sess.id, 2, 256))
+        await asyncio.sleep(0)
+        tr.end.set()
+        assert await waiting == "�"
+        assert "ended" in await reg.recv(sess.id, 1, 256)
+    finally:
+        await reg.shutdown()

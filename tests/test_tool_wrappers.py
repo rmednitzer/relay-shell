@@ -386,6 +386,7 @@ async def test_server_info_reports_documented_fields(settings: Settings, offload
     for key in ("name", "version", "transport", "policy_mode", "runtime", "limits", "audit", "ssh"):
         assert key in info, f"server_info missing top-level key: {key}"
     assert info["version"]
+    assert info["protocol_version"] is None  # No active transport for a direct call.
     assert "path" in info["audit"]
     assert "degraded" in info["audit"]
     assert "format" in info["audit"]

@@ -9,13 +9,12 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from helpers import audit_lines, text
+from helpers import assert_linear_text, audit_lines, text
 from relay_shell import binding as binding_mod
 from relay_shell import patterns
 from relay_shell.binding import (
@@ -507,12 +506,13 @@ def test_opaque_tier_setting_is_bounded() -> None:
 )
 def test_new_patterns_stay_linear(unit: str) -> None:
     payload = unit * (200_000 // len(unit))
-    t0 = time.perf_counter()
-    assess("shell_exec", payload)
-    for _name, pattern in patterns.OPAQUE_PATTERNS:
-        pattern.search(payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0, f"{unit!r}: {elapsed:.1f}s, possible ReDoS regression"
+
+    def scan(text: str) -> None:
+        assess("shell_exec", text)
+        for _name, pattern in patterns.OPAQUE_PATTERNS:
+            pattern.search(text)
+
+    assert_linear_text(scan, payload)
 
 
 def test_patterns_version_is_at_least_18() -> None:

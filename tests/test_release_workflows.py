@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 import yaml
+from packaging.version import Version
 
 ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -282,6 +283,13 @@ def test_complete_profiles_preserve_runtime_scope_and_direct_constraints(minor: 
                 assert profile[normalized] == version
 
 
+@pytest.mark.parametrize("minor", ["3.12", "3.14"])
+def test_profile_locks_include_the_dotenv_export_fix(minor: str) -> None:
+    for profile in ("runtime", "development"):
+        pins = _lock(f"requirements/{profile}-py{minor}.txt")
+        assert Version(pins["python-dotenv"]) >= Version("1.2.5")  # CVE-2026-142609
+
+
 def test_audit_tool_has_its_own_hashed_environment() -> None:
     assert {"pip", "pip-audit"} <= set(_lock("requirements-audit.txt"))
     text = (WORKFLOWS / "pip-audit.yml").read_text()
@@ -382,6 +390,26 @@ def test_hash_locked_installs_are_binary_only(workflow: dict[str, Any]) -> None:
                 assert "--only-binary=:all:" in line, f"{name}: {line}"
 
 
+def _installed_profiles(run: str) -> list[str]:
+    """An audit reads the other interpreter's lock without installing it."""
+    return [
+        match[1]
+        for line in run.replace("\\\n", " ").splitlines()
+        if PIP_INSTALL.search(line) and not line.lstrip().startswith("#")
+        for match in re.finditer(
+            r"""(?:-r\s*|--requirement[=\s]+)["']?requirements/(?:development|runtime)-py(3\.\d+)\.txt""",
+            line,
+        )
+    ]
+
+
+def test_profile_check_distinguishes_an_audit_from_an_install() -> None:
+    audit = "pip-audit --disable-pip -r requirements/development-py3.12.txt"
+    wrong = 'python -m pip install \\\n  -r "requirements/runtime-py3.14.txt"'
+    assert _installed_profiles(audit) == []
+    assert _installed_profiles(audit + "\n" + wrong) == ["3.14"]
+
+
 def test_each_development_profile_is_installed_into_its_own_interpreter() -> None:
     """SC-5: a profile lock is only installed with the interpreter it was compiled for."""
     checked = 0
@@ -392,14 +420,11 @@ def test_each_development_profile_is_installed_into_its_own_interpreter() -> Non
             for step in _steps(job):
                 if str(step.get("uses", "")).startswith("actions/setup-python@"):
                     python = str(step["with"]["python-version"])
-                for match in re.finditer(
-                    r"-r requirements/(?:development|runtime)-py(3\.\d+)\.txt",
-                    str(step.get("run", "")),
-                ):
+                for minor in _installed_profiles(str(step.get("run", ""))):
                     checked += 1
                     if python.startswith("${{"):
                         continue  # matrix-driven; tied to the matrix by the CI tests
-                    assert match.group(1) == python, f"{path.name}:{name}: {match.group(0)}"
+                    assert minor == python, f"{path.name}:{name}: Python {minor} profile"
     assert checked
 
 
@@ -652,3 +677,251 @@ def test_pip_audit_checks_the_docs_lock() -> None:
         and "-r requirements-docs.txt" in line
         for line in _run_text(audit["jobs"]["audit"]).splitlines()
     )
+
+
+def test_pip_audit_checks_the_python_312_profile_without_installing_it() -> None:
+    audit = yaml.safe_load((WORKFLOWS / "pip-audit.yml").read_text(encoding="utf-8"))
+    lock = "requirements/development-py3.12.txt"
+    assert any(
+        shlex.split(line)
+        == [
+            ".audit-tool/bin/pip-audit",
+            "--disable-pip",
+            "--require-hashes",
+            "--strict",
+            "-r",
+            lock,
+        ]
+        for line in _run_text(audit["jobs"]["audit"]).splitlines()
+        if line.strip().startswith(".audit-tool/bin/pip-audit ")
+    )
+
+
+def test_actions_in_privileged_release_jobs_require_review() -> None:
+    actions = {
+        step["uses"].split("@")[0]
+        for workflow in (RELEASE, SBOM)
+        for job in workflow["jobs"].values()
+        if "write" in job.get("permissions", {}).values()
+        for step in _steps(job)
+        if "uses" in step
+    }
+    assert "pypa/gh-action-pypi-publish" in actions
+    # The current JSON5 file uses YAML-compatible flow mappings. Review the
+    # last applicable rule so a general digest rule cannot take precedence.
+    rules = yaml.safe_load((ROOT / "renovate.json5").read_text(encoding="utf-8"))["packageRules"]
+    for action in actions:
+        rule = next(
+            rule
+            for rule in reversed(rules)
+            if "automerge" in rule
+            and "github-actions" in rule.get("matchManagers", ["github-actions"])
+            and action in rule.get("matchPackageNames", [action])
+            and "digest" in rule.get("matchUpdateTypes", ["digest"])
+        )
+        assert rule["automerge"] is False and rule["platformAutomerge"] is False, action
+        assert rule["groupName"] != "github-actions"
+        assert not any(
+            key.startswith("match") and key not in {"matchManagers", "matchPackageNames"}
+            for key in rule
+        )
+
+
+def test_copilot_installs_the_reviewed_bootstrap_first() -> None:
+    setup = yaml.safe_load((WORKFLOWS / "copilot-setup-steps.yml").read_text(encoding="utf-8"))
+    assert setup["permissions"] == {"contents": "read"}
+    assert "requirements-bootstrap.txt" in setup[True]["pull_request"]["paths"]  # YAML 1.1 on
+    installs = _pip_lines(setup["jobs"]["copilot-setup-steps"])
+    for line, lock in zip(
+        installs[:2],
+        ("requirements-bootstrap.txt", "requirements/development-py3.14.txt"),
+        strict=True,
+    ):
+        assert shlex.split(line) == [
+            "python",
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--require-hashes",
+            "-r",
+            lock,
+        ]
+
+
+def _latest_audit() -> dict[str, Any]:
+    doc = yaml.safe_load((WORKFLOWS / "pip-audit.yml").read_text(encoding="utf-8"))
+    return dict(doc["jobs"]["released"])
+
+
+def test_latest_release_audit_is_read_only_and_independent() -> None:
+    job = _latest_audit()
+    assert job["permissions"] == {"contents": "read"}
+    assert "needs" not in job and not job.get("continue-on-error")
+    assert " ".join(job["if"].split()) == (
+        "github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+    )
+    checkout, setup, select, install, audit = _steps(job)
+    assert checkout["with"]["persist-credentials"] is False
+    assert setup["with"]["python-version"] == "3.14"
+    assert select["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert "GH_TOKEN" not in str([install, audit])
+    collect = select["run"]
+    assert collect.index(".visibility") < collect.index("releases/latest")
+    assert (
+        collect.index("tag -v")
+        < collect.index("merge-base --is-ancestor")
+        < collect.index("contents/")
+    )
+    assert "git hash-object --no-filters" in collect and "git rev-parse" in collect
+    assert "checkout " not in collect and "install " not in collect
+    assert "--require-hashes -r requirements-audit.txt" in install["run"]
+    assert "RELEASE_LOCKS" in audit["run"]
+    assert all("${{" not in s["run"] for s in (select, install, audit))
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "clean",
+        "missing",
+        "empty",
+        "option",
+        "unhashed",
+        "drift",
+        "omitted",
+        "advisory",
+        "missing-feed",
+        "missing-vulns",
+        "malformed-vulns",
+        "malformed-row",
+        "skipped",
+        "zero-exit-advisory",
+    ],
+)
+def test_latest_release_audit_rejects_incomplete_coverage(tmp_path: Path, scenario: str) -> None:
+    step = _steps(_latest_audit())[-1]["run"]
+    script = step.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    # Run the actual parser and result check against the checked-in profiles.
+    # An audit double records which files were submitted, without any API call.
+    locks = [*ROOT.glob("requirements-*.txt"), *(ROOT / "requirements").glob("*.txt")]
+    assert len(locks) == 9
+    for lock in locks:
+        shutil.copyfile(lock, tmp_path / lock.name)
+    first = tmp_path / "runtime-py3.12.txt"
+    if scenario == "missing":
+        first.unlink()
+    elif scenario == "empty":
+        first.write_text("# no packages\n")
+    elif scenario == "option":
+        first.write_text(first.read_text() + "\n-r other.txt\n")
+    elif scenario == "unhashed":
+        first.write_text(first.read_text() + "\nexample==1.0\n")
+    elif scenario == "drift":
+        first.write_text(re.sub(r"(?m)^mcp==\S+", "mcp==0.0.0", first.read_text()))
+
+    double = r"""
+import json, os, re, subprocess
+from pathlib import Path
+def run(args, **opts):
+    assert args[:4] == [sys.executable, "-I", "-m", "pip_audit"]
+    assert {"--disable-pip", "--require-hashes", "--strict"} <= set(args)
+    source = Path(args[args.index("-r") + 1])
+    pins = re.findall(r"^([a-zA-Z0-9._-]+)==(\S+)", source.read_text(), re.M)
+    data = [{"name": n, "version": v, "vulns": []} for n, v in pins]
+    rc = 0
+    if source.name == "runtime-py3.12.txt":
+        if os.environ["CASE"] == "omitted":
+            data.pop()
+        if os.environ["CASE"] == "advisory":
+            data[0]["vulns"].append({"id": "TEST-123"})
+            rc = 1
+    with open("checked", "a") as out:
+        print(source.name, file=out)
+    if source.name == "runtime-py3.12.txt":
+        if os.environ["CASE"] == "missing-feed":
+            return subprocess.CompletedProcess(args, 1, "")
+        if os.environ["CASE"] == "skipped":
+            data[0]["skip_reason"] = "not audited"
+        if os.environ["CASE"] == "missing-vulns":
+            del data[0]["vulns"]
+        if os.environ["CASE"] == "malformed-vulns":
+            data[0]["vulns"] = {}
+        if os.environ["CASE"] == "malformed-row":
+            data[0] = None
+        if os.environ["CASE"] == "zero-exit-advisory":
+            data[0]["vulns"].append({"id": "TEST-123"})
+    return subprocess.CompletedProcess(args, rc, json.dumps({"dependencies": data}))
+subprocess.run = run
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", double + script],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        env={**os.environ, "RELEASE_LOCKS": str(tmp_path), "CASE": scenario},
+    )
+    assert (result.returncode == 0) == (scenario == "clean"), result.stderr
+    if scenario in {"missing", "empty", "option", "unhashed", "drift"}:
+        assert not (tmp_path / "checked").exists()
+    else:
+        assert sorted((tmp_path / "checked").read_text().splitlines()) == sorted(
+            lock.name for lock in locks
+        )
+        if scenario in {"advisory", "zero-exit-advisory"}:
+            assert "TEST-123" in result.stdout
+
+
+@pytest.mark.parametrize("outcome", ["pass", "skip", "fail"])
+def test_privileged_rotation_check_requires_both_tests(tmp_path: Path, outcome: str) -> None:
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    job = ci["jobs"]["check"]
+    assert job["permissions"] == {"contents": "read"}
+    (step,) = [s for s in _steps(job) if s.get("name") == "Test (append-only rotation, privileged)"]
+    assert step["if"] == "matrix.python-version == '3.14'"
+    assert not step.get("continue-on-error")
+    launch, body = step["run"].split("\n", 1)
+    assert launch == """sudo -n -- "$(command -v python)" -I -B - <<'PY'"""
+    script, end = body.rsplit("\nPY", 1)
+    assert not end.strip()
+    # Exercise the actual check without sudo. A skip alone normally exits zero.
+    action = {
+        "pass": "pass",
+        "skip": "pytest.skip('no attributes')",
+        "fail": "pytest.fail('error')",
+    }
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_logrotate_config.py").write_text(
+        "import pytest\n"
+        "def test_forced_rotations_complete_and_every_file_ends_append_only(): pass\n"
+        f"def test_an_aborted_rotation_leaves_the_live_log_append_only(): {action[outcome]}\n"
+        "def test_unrelated_test_must_not_run(): pytest.fail('outside scope')\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-"],
+        input=script,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert (result.returncode == 0) == (outcome == "pass"), result.stdout + result.stderr
+    if outcome == "skip":
+        assert "rotation checks did not both pass" in result.stderr
+    if outcome == "fail":
+        assert "1 failed" in result.stdout
+
+
+def test_pre_commit_hooks_pin_an_immutable_revision() -> None:
+    config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    remote = [r for r in yaml.safe_load(config)["repos"] if r["repo"] != "local"]
+    assert remote and all(re.fullmatch(r"[a-f0-9]{40}", str(r["rev"])) for r in remote)
+    # Keep the frozen ruff revision traceable to the version the CI profiles use.
+    (ruff,) = [r for r in remote if r["repo"].endswith("/ruff-pre-commit")]
+    for version in ("3.12", "3.14"):
+        pinned = _lock(f"requirements/development-py{version}.txt")["ruff"]
+        assert f"rev: {ruff['rev']}  # frozen: v{pinned}" in config

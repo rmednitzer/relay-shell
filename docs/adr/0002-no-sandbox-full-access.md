@@ -95,3 +95,20 @@ An always-checked deny list can be empty, as it is by default. Restricting
 admission, requiring Tier-3 confirmation and enabling additional audit
 channels are separate choices. See the [deployment guide](../deployment.md)
 for the default settings and verification steps.
+
+## Child out-of-memory events (2026-12-27, A24-D4)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The supervisor sees a kernel out-of-memory kill in the
+unit and may have no evidence that the relay itself failed. Ending unrelated
+operator sessions on this signal can interrupt repairs or leave remote
+operations running without feedback (loss of control L-OOM, hazard H-OOM).
+A heavy command can cause this denial of service accidentally or deliberately.
+
+UCA-OOM is stopping a healthy relay when only a child died. SC-OOM keeps
+the unit's shared memory and task limits, asks systemd to continue after
+a child kill and retains restart on failure of the main process. The unit
+contract tests check these settings together. This gives no per-command
+isolation. If the kernel selects the main process or a policy kills the
+entire cgroup, sessions can still be lost. An active unit also says nothing
+about the outcome of an individual command. Check the journal, resource
+pressure and the affected target before retrying.

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import logging
+import signal
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -62,6 +64,26 @@ def _no_production_paths() -> Iterator[None]:
         mp.setattr(AuditLogger, "__init__", guarded_audit)
         mp.setattr(oauth._Store, "__init__", guarded_store)
         yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_cli_process_state() -> Iterator[None]:
+    """Keep in-process main() calls from changing how later tests log or exit."""
+    root = logging.getLogger()
+    handlers, level = root.handlers.copy(), root.level
+    on_term = signal.getsignal(signal.SIGTERM)
+    yield
+    # main() replaces all handlers with one pointing at the captured stderr.
+    # After capture ends the stream is closed. Restore the original objects.
+    if root.handlers != handlers:
+        for handler in root.handlers.copy():
+            root.removeHandler(handler)
+        for handler in handlers:
+            root.addHandler(handler)
+    if root.level != level:
+        root.setLevel(level)
+    if on_term is not None and signal.getsignal(signal.SIGTERM) != on_term:
+        signal.signal(signal.SIGTERM, on_term)
 
 
 @pytest.fixture

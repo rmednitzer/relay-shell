@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from relay_shell.__main__ import main
 from relay_shell.config import Settings, get_settings, unknown_settings_names
 
 
@@ -97,3 +98,62 @@ async def test_shell_exec_uses_the_configured_default(settings: Settings) -> Non
     result = await server.call_tool("shell_exec", {"command": "sleep 10"})
     assert time.monotonic() - started < 8
     assert "TIMEOUT after 1s" in str(result)
+
+
+def test_dotenv_quoting_and_process_precedence(
+    clean_env: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "export RELAY_SHELL_POLICY_MODE='guarded'\n"
+        "RELAY_SHELL_POLICY_DENY='^session_send example#1$'  # keep the quoted hash\n"
+        'RELAY_SHELL_AUDIT_PATH="${TEST_LOG_DIR}/relay audit.jsonl"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_LOG_DIR", str(tmp_path))
+    settings = Settings()
+    assert settings.policy_mode == "guarded"
+    assert settings.policy_deny == "^session_send example#1$"
+    assert settings.audit_path == str(tmp_path / "relay audit.jsonl")
+    monkeypatch.setenv("RELAY_SHELL_POLICY_MODE", "readonly")
+    assert Settings().policy_mode == "readonly"
+
+
+@pytest.mark.parametrize(
+    ("field", "minimum", "default", "maximum"),
+    [
+        ("auth_access_ttl", 60, 3600, 86_400),
+        ("auth_refresh_ttl", 300, 2_592_000, 7_776_000),
+        ("auth_code_ttl", 30, 300, 600),
+    ],
+)
+def test_oauth_lifetime_bounds_at_configuration_load(
+    clean_env: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    minimum: int,
+    default: int,
+    maximum: int,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    name = "RELAY_SHELL_" + field.upper()
+    assert getattr(Settings(), field) == default
+    for value in (minimum, maximum):
+        monkeypatch.setenv(name, str(value))
+        assert getattr(Settings(), field) == value
+    for invalid in (minimum - 1, maximum + 1):
+        monkeypatch.setenv(name, str(invalid))
+        with pytest.raises(ValueError, match=field):
+            Settings()
+    monkeypatch.setenv("RELAY_SHELL_AUTH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("RELAY_SHELL_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    get_settings.cache_clear()
+    try:
+        assert main(["--check-config"]) == 2
+        assert field in capsys.readouterr().err
+        assert not (tmp_path / "state").exists()
+        assert not (tmp_path / "audit.jsonl").exists()
+    finally:
+        get_settings.cache_clear()

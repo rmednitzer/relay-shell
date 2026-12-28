@@ -66,3 +66,11 @@ def test_daemon_identity_and_policy_are_not_replaced():
     text = DROPIN.read_text()
     assert "RELAY_SHELL_POLICY_MODE=" not in text
     assert "RELAY_SHELL_AUDIT_" not in text
+
+
+def test_losing_one_command_to_oom_does_not_stop_the_relay():
+    parser = ConfigParser(interpolation=None, strict=False)
+    parser.read([ROOT / "deploy/systemd/relay-shell.service", DROPIN])
+    settings = parser["Service"]
+    assert settings["OOMPolicy"] == "continue"
+    assert settings["Restart"] == "on-failure"

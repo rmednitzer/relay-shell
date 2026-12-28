@@ -66,6 +66,11 @@ If ticked, also confirm:
       output_sha256, output_len, exit_code`, plus the optional `request_id`,
       `client_id`, `action`, `content`, `confirm_consumed`, `escaped` and chain
       fields); output body still hashed only.
+- [ ] For launch changes, syscall auditing off preserves the per-call record
+      and direct one-shot launch. With auditing off and on, the isolated
+      local PTY launcher claims only its inherited slave before exec.
+      Checked bounded startup, failed claim without retry, cleanup, foreground
+      Ctrl-C and a direct `/dev/tty` reader with echo off (ADR 0014).
 - [ ] `policy_text` passed to `Relay.run()` covers every byte the
       executor will see (command + stdin + env_json + script body).
 - [ ] Redaction patterns have paired over-scrub and under-scrub tests.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import stat
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,3 +105,74 @@ def test_atomic_writer_rejects_oversize_before_publishing(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="reader bound"):
         transaction.atomic_json(path, {"synthetic": "longer" * 10}, bound=size)
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "recovery"),
+    [
+        ("before", 7, []),
+        ("published", 7, ["restore", "daemon-reload", "complete-restoration"]),
+        ("interrupt", 143, ["restore", "daemon-reload", "complete-restoration"]),
+        ("dangling", 7, ["restore"]),
+        ("lost", 8, ["restore"]),
+        ("after", 8, ["restore", "daemon-reload", "complete-restoration"]),
+        ("ok", 0, ["complete"]),
+    ],
+)
+def test_installer_rolls_back_only_a_possible_mutation(
+    tmp_path: Path, case: str, status: int, recovery: list[str]
+) -> None:
+    """Exercise the actual EXIT and signal traps, with a synthetic transaction driver."""
+    install = (Path(__file__).resolve().parents[1] / "deploy/install.sh").read_text()
+    traps = install[install.index("BUILD_DIR=\n") : install.index("# Install a managed file")]
+    start = install.index("require_stopped || exit 1", install.index("TRANSACTION=$(mktemp"))
+    begin = install[start : install.index('log "Creating venv', start)]
+    fixture = r"""
+        PREFIX=$PWD
+        RECOVERY_ROOT=$PWD
+        log() { echo "$*"; }
+        require_stopped() { return 0; }
+        systemctl() { echo "$1" >> calls; }
+        rm() { echo cleanup >> calls; }
+        driver() {
+            echo "$1" >> calls
+            if [ "$1" = begin ]; then
+                case "$case" in
+                    before) return 7 ;;
+                    dangling) ln -s missing pending.json; return 7 ;;
+                    lost) return 0 ;;
+                esac
+                echo published > pending.json
+                case "$case" in
+                    published) return 7 ;;
+                    interrupt) kill -TERM "$$" ;;
+                esac
+            fi
+            test -f pending.json
+        }
+    """
+    script = (
+        fixture
+        + traps
+        + 'TRANSACTION="$PWD/snapshot"\n'
+        + begin
+        + """
+        if [ "$case" != ok ]; then exit 8; fi
+    """
+    )
+    script = script.replace('/usr/bin/python3 "$TRANSACTION_DRIVER"', "driver")
+    result = subprocess.run(
+        ["bash", "-eu", "-c", script],
+        cwd=tmp_path,
+        env={"case": case},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == status, result.stderr
+    cleanup = ["cleanup"] if case == "ok" else []
+    assert (tmp_path / "calls").read_text().splitlines() == ["begin", *recovery, *cleanup]
+    assert ("automatic restoration incomplete" in result.stderr) == (case in {"dangling", "lost"})
+    if case == "before":
+        assert "no pending transaction" in result.stdout
+        assert "restoring" not in result.stdout

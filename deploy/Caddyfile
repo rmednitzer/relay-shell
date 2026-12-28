@@ -107,6 +107,15 @@
 		format filter {
 			wrap json
 			fields {
+				# Filter logged fields only. Keep the OAuth flow and session routing intact.
+				request>uri query {
+					delete state
+				}
+				request>headers>Referer query {
+					delete state
+				}
+				request>headers>Mcp-Session-Id delete
+				resp_headers>Mcp-Session-Id delete
 				resp_headers>Location delete
 			}
 		}

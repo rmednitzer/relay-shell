@@ -25,6 +25,18 @@ check, retention pruning and the approval ledger) are canonical in
 [`deploy/evidence/README.md`](https://github.com/rmednitzer/relay-shell/blob/main/deploy/evidence/README.md)
 and complement, not replace, the shippers here.
 
+<span class="rs-unreleased">Not in v0.7.0</span> When upgrading, check both
+paths independently. A fresh event at the collector proves delivery of that
+event. The [hourly verifier](deployment.md#6c-audit-evidence-verifier-and-off-host-sync-optional)
+can still refuse an archive with a chain gap or an unapproved epoch change.
+If the sync times out, preserve the local segments and compare the retained
+remote anchor and files before retrying. Do not prune on a partial copy.
+
+Treat request IDs as untrusted correlation hints. The relay can mask them.
+Use the retained chain position where available and check for gaps, duplicates
+and delays across rotations. Keep proxy and HTTP access logs separate from
+the audit stream and inspect their redaction independently.
+
 Cross-references:
 
 - The audit-file contract and `chattr +a` posture: [`SECURITY.md`](https://github.com/rmednitzer/relay-shell/blob/main/SECURITY.md)

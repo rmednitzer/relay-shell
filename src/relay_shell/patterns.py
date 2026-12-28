@@ -47,6 +47,8 @@ __all__ = [
     "REDACTION_PLACEHOLDER",
     "REDACTION_PREFIX_PATTERNS",
     "SECRET_PROMPT_PATTERN",
+    "SHELL_COMMAND_STRING",
+    "SUDO_STDIN_COMMAND",
     "TIER2_PATTERN",
     "TIER3_PATTERN",
     "URL_CREDS_PATTERN",
@@ -280,7 +282,16 @@ __all__ = [
 # `TOKEN=` or a redirect for a value. In text typed into a session a control character (an
 # editing key) ends a value. In `env_json` a value ends with its JSON string.
 # `${ command; }` of bash 5.3 starts a command like `$(`, here and in the redactor.
-PATTERNS_VERSION = "22"
+# v23: Session prompt detection skips the full range of CSI parameters and collapses
+# repeated line breaks in masked input. No tier changes.
+# v24: A24-C2. Package operations and state-changing verbs after global options.
+# v25: A24-C3. Additional credentials, literal shell strings and direct sudo input.
+# v26: A24-C8. Read input to a standalone shell as a script before redaction.
+# v27: A24-C7. Also classify nested command strings and PowerShell continuations.
+# v28: A24-C9. Use the shell reader's knowledge of program input for opaque reasons.
+# v29: A24-C4. Storage, backup and virtual guest deletion in command position.
+# v30: A24-S14 follow-up. Editing keys also end nested quoted values.
+PATTERNS_VERSION = "30"
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
@@ -347,6 +358,14 @@ _HEADER_VALUE = (
     r"|" + _HEADER_WORDS + ")"
 )
 
+# Share the anchor between quoted, unquoted and JSON assignments. Keep the
+# keyword hints in redaction.py in step with this list.
+_CREDENTIAL_NAME = (
+    r"(?:api[_-]?key|(?:secret|private|access|signing|encryption|master)[_-]?key(?:[_-]?base)?"
+    r"|secret|token|password|passwd|pwd|credential|passphrase|aws[_-]?access[_-]?key[_-]?id"
+    r"|(?<![A-Za-z0-9])(?:pass|psk|session[_-]?id|client[_-]?assertion))"
+)
+
 REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Authorization / Proxy-Authorization header value (see `_HEADER_VALUE`). The
     # trade-off of the comma continuation is that `Authorization: x, otherfield=val`
@@ -384,10 +403,7 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # end-of-line instead of leaking its tail.
     (
         re.compile(
-            r"(?i)(?P<prefix>(?:api[_-]?key"
-            r"|(?:secret|private|access|signing|encryption|master)[_-]?key(?:[_-]?base)?"
-            r"|secret|token|password|passwd|pwd|credential|(?<![A-Za-z0-9])pass)"
-            r"[\"']?\s*(?::=|=>|[:=])\s*(?P<q>[\"']))"
+            r"(?i)(?P<prefix>" + _CREDENTIAL_NAME + r"[\"']?\s*(?::=|=>|[:=])\s*(?P<q>[\"']))"
             r"(?:\\.|(?!(?P=q))[^\\\r\n])*"
         ),
         r"\g<prefix>[REDACTED]",
@@ -405,10 +421,10 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # large quote-free argument (a ReDoS on the sync audit path).
     (
         re.compile(
-            r"(?i)(?P<prefix>(?:api[_-]?key"
-            r"|(?:secret|private|access|signing|encryption|master)[_-]?key(?:[_-]?base)?"
-            r"|secret|token|password|passwd|pwd|credential|(?<![A-Za-z0-9])pass)"
-            r"[\"']?\s*(?::=|=>|[:=])\s*[\"']?)" + _VALUE_RUN
+            r"(?i)(?P<prefix>"
+            + _CREDENTIAL_NAME
+            + r"[\"']?\s*(?::=|=>|[:=])\s*[\"']?)"
+            + _VALUE_RUN
         ),
         r"\g<prefix>[REDACTED]",
     ),
@@ -475,7 +491,8 @@ REDACTION_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
                 --?(?!(?:no|ask|prompt|skip|use|with|show|hide)[-_])
                 (?:[A-Za-z0-9]+[-_]){0,6}
                 (?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|credentials?
-                  |secret[_-]?key|secret[_-]?access[_-]?key
+                  |(?:secret|access|signing)[_-]?key|secret[_-]?access[_-]?key
+                  |client[_-]?assertion|session[_-]?id|psk|(?<=--)pass
                   |(?:src|dest)?(?:store|key)pass)   # keytool -storepass / -keypass (v19)
                 [=\ \t]+
             )
@@ -607,6 +624,22 @@ PASSWORD_PIPE = re.compile(
     + r"){0,8}?(?:--stdin|-[EHiknPs]*S[EHiknPs]*)(?=[ \t\n;&|]|$)"
     r"|(?:" + _SUDO + r")?+" + _BIN + r"(?P<records>chpasswd)(?=[ \t\n;&|]|$))"
 )
+# Recognize a single sudo invocation, up to eight common flags before -S.
+# A value for -p or -u cannot be the flag itself. A redirect or another
+# command may take standard input instead. Keep the here-string separate.
+_SUDO_STDIN = (
+    r"[ \t]*+" + _BIN + r"sudo[ \t]++"
+    rf"(?:(?:(?:-[ugph]|--user|--group|--prompt)[ \t]++{_WORD}"
+    r"|-[EHiknPs]+|--non-interactive|--reset-timestamp)[ \t]++){0,8}+"
+    rf"(?:--stdin|-[EHiknPs]*S[EHiknPs]*)(?:[ \t]++{_WORD})*+[ \t]*+"
+)
+SUDO_STDIN_COMMAND = re.compile(_SUDO_STDIN)
+# A single shell invocation. Quote removal and a round trip through the
+# same quoting must agree before reading the program as a separate script.
+SHELL_COMMAND_STRING = re.compile(
+    r"[ \t]*+(?:/(?:usr/)?bin/)?(?:ba|da|z|k|mk|a)?sh[ \t]++-[eilnruvx]*c[eilnruvx]*[ \t]++"
+    r"""(?P<argument>'[^']*+'|"(?:[^"\\]|\\.)*+")[ \t]*+\n?"""
+)
 # Direct shell_exec stdin: never generalize user:password to arbitrary
 # input. A compound command might feed that input to a different process.
 _CHPASSWD_OPTIONS = r"(?:[ \t]++(?:-e|--encrypted|--md5|-m))?+[ \t]*+"
@@ -624,6 +657,12 @@ CHPASSWD_RECORD = re.compile(r"(?m)^(?P<prefix>[^:\s;&|<>()`]+:)[^\r\n]+")
 # the non-secret prefix and collapse only the secret; the bounded gaps keep
 # every rule linear on adversarial input.
 COMMAND_SCOPED_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?m)(?P<prefix>(?:^|(?<=[;&|()]))" + _SUDO_STDIN + r"<<<[ \t]*+" + ")" + _SCOPED_VALUE
+        ),
+        r"\g<prefix>[REDACTED]",
+    ),
     # curl / wget / httpie: `-u user:pass`, `--user user:pass`, `--proxy-user ...`.
     # Only the password half is collapsed; the user name is kept. The password is
     # `_PASSWORD_RUN`: a backslash-escaped character is one unit of it (`abc\!def`,
@@ -812,8 +851,10 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
     # HuggingFace user access token (`hf_` + >=34 alnum body).
     re.compile(r"\bhf_[A-Za-z0-9]{34,}"),
-    # AWS access key id (fixed-length AKIA + 16).
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # AWS long-lived and temporary access key IDs.
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    # Slack app-level token.
+    re.compile(r"\bxapp-[0-9]+-[A-Z0-9]{6,}-[0-9]{6,}-[A-Za-z0-9]{16,}"),
     # Slack token family (bot/user/app/refresh/legacy).
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
     # Slack incoming-webhook URL (RED-3): the full URL is the credential
@@ -827,8 +868,8 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Stripe secret (sk_) and restricted (rk_) keys, test/live/prod. Unbounded
     # body so a longer key collapses whole.
     re.compile(r"\b(?:sk|rk)_(?:test|live|prod)_[A-Za-z0-9]{10,}"),
-    # GitLab personal/project/group access token.
-    re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"),
+    # GitLab access, runner authentication, deploy and OAuth application tokens.
+    re.compile(r"\b(?:glpat|glrt|gldt|gloas)-[A-Za-z0-9_\-]{20,}"),
     # npm automation/access token (>=36-char body, unbounded so a longer token
     # collapses whole).
     re.compile(r"\bnpm_[A-Za-z0-9]{36,}"),
@@ -989,22 +1030,25 @@ _CMD = (
 # that takes a value is listed with that value so the value is never mistaken for the verb
 # (`systemctl --user status stop`, `docker compose --profile logs up`); any other
 # option-looking word is treated as a boolean flag.
-def _opt(valued: str, boolean: str) -> str:
+def _opt(valued: str, boolean: str, *, space: str = r"\s+", word: str = r"\S+") -> str:
     """One option word: ``valued`` names consume their value; any other flag is boolean.
 
     The boolean branch refuses the valued names, so the regex cannot back off a valued
     flag into a boolean one and then read its value as the verb.
     """
     return (
-        rf"(?:(?:{valued})(?:=\S+|\s+\S+)"
-        rf"|(?!(?:{valued})(?![\w-]))--?(?:{boolean})(?:=\S+)?)"
+        rf"(?:(?:{valued})(?:={word}|{space}{word})"
+        rf"|(?!(?:{valued})(?![\w-]))--?(?:{boolean})(?:={word})?)"
     )
 
 
+_OPTION_WORD = r"""(?:[^\s;&|()'"]++|'[^'\n]{0,512}'|"[^"\n]{0,512}")"""
 _SYSTEMCTL_OPT = _opt(
     r"-H|--host|-M|--machine|-t|--type|-p|--property|--state|--root|-n|--lines|-o|--output"
     r"|-s|--signal|--kill-whom|--kill-who|--job-mode|--timestamp",
     r"[\w.-]+",
+    space=_SP,
+    word=_OPTION_WORD,
 )
 _KUBECTL_OPT = _opt(
     r"-n|--namespace|--context|--cluster|--kubeconfig|--user|-s|--server|--as|--as-group"
@@ -1016,6 +1060,73 @@ _COMPOSE_OPT = _opt(
     r"-f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--parallel"
     r"|--progress|-H|--host|-c|--context",
     r"[\w-]+",
+)
+
+
+def _before_verb(program: str, valued: str) -> str:
+    """Up to six global options. Stop at a positional word or command break."""
+    option = _opt(valued, r"[\w./:-]++", space=_SP, word=_OPTION_WORD)
+    return rf"(?:{program}){_SP}(?:{option}{_SP}){{0,6}}+"
+
+
+_GIT = _before_verb(
+    "git", r"-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source"
+)
+_INFRA = _before_verb("terraform|tofu", "-chdir")
+_PULUMI = _before_verb("pulumi", "-C|--cwd|--color|--tracing")
+_CONTAINER = _before_verb(
+    "docker|podman",
+    r"-H|--host|-c|--context|--config|--connection|--url|--root|--log-level|--tlscacert"
+    r"|--tlscert|--tlskey|--runtime|--storage-driver",
+)
+_BTRFS = _before_verb("btrfs", "--format|--log")
+_RESTIC = _before_verb(
+    "restic",
+    r"-r|--repo|--repository-file|-p|--password-file|--password-command|--cache-dir|-o|--option"
+    r"|--limit-upload|--limit-download|--pack-size|--retry-lock|--cacert|--tls-client-cert",
+)
+_BORG = _before_verb(
+    "borg", r"-r|--repo|--rsh|--remote-path|--lock-wait|--umask|--debug-topic|--log-level"
+)
+_RCLONE = _before_verb(
+    "rclone",
+    r"--config|--log-file|--log-level|--bwlimit|--transfers|--checkers|--timeout"
+    r"|--filter|--filter-from|--include|--include-from|--exclude|--exclude-from",
+)
+_VIRSH = _before_verb(
+    "virsh",
+    r"-c|--connect|-d|--debug|-l|--log|-e|--escape|-k|--keepalive-interval|--keepalive-count",
+)
+_PACKAGE_CHANGE = (
+    _before_verb(r"apt(?:-get|itude)?", "-c|--config-file|-o|--option|-t|--target-release")
+    + r"(?:install|reinstall|remove|purge|upgrade|update|dist-upgrade|full-upgrade|autoremove"
+    r"|auto-remove|autopurge|clean|autoclean|markauto|unmarkauto)"
+    + "|"
+    + rf"apt-mark{_SP}(?:hold|unhold|auto|manual)|"
+    # Case-sensitive short actions. In particular dpkg -I is a read, -i installs.
+    + rf"dpkg{_SP}(?:(?-i:-[irP])|--(?:install|unpack|configure|remove|purge))|"
+    + rf"rpm{_SP}(?:(?-i:-[iUFe][vh]*)|--(?:install|upgrade|freshen|reinstall|erase))|"
+    + rf"pacman{_SP}(?:(?:(?-i:-S[yuwc]*)|--sync)"
+    rf"(?!{_SP}(?:--(?:search|info|list|groups|print)|(?-i:-[silgp]))\b)"
+    r"|(?-i:-R[scndu]*|-U)|--remove|--upgrade)|"
+    + _before_verb("yum|dnf5?|microdnf", "-c|--config|--releasever|--setopt|--installroot|--repo")
+    + r"(?:install|reinstall|erase|remove|autoremove|upgrade|update|downgrade|distro-sync|swap)"
+    + "|"
+    + _before_verb("zypper|apk|brew|snap|flatpak", r"--root|--config|--repository|--installation")
+    + r"(?:in|install|reinstall|add|del|remove|rm|uninstall|update|upgrade|refresh|up|dup)"
+    + "|"
+    + _before_verb(
+        r"pip(?:\d+(?:\.\d+)?)?|pipx|uv|poetry|conda",
+        r"--python|--proxy|--log|--timeout|--retries|--cert|--client-cert|--cache-dir"
+        r"|--trusted-host|--directory|--project|--config-file|--color|--keyring-provider",
+    )
+    + r"(?:install|uninstall|upgrade|upgrade-all|add|remove|sync|update|lock|publish)"
+    + "|"
+    + _before_verb(
+        "npm|pnpm|yarn|bun|cargo|gem|composer",
+        r"--prefix|--registry|--workspace|--userconfig|--cache|--cwd|--dir|-C|--config|--color",
+    )
+    + r"(?:i|install|ci|add|remove|rm|uninstall|update|upgrade|publish|unpublish|link|unlink)"
 )
 
 # Cloud and platform CLIs whose subcommands act on remote infrastructure (v18). A verb in
@@ -1075,9 +1186,11 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"hdparm\s+[^|;&\n]{0,64}--security-erase|"
     # Recursive delete by another name, and IaC teardown. Bounded gaps (linear).
     r"find\b[^|;&\n]{0,256}?\s-delete\b|find\b[^|;&\n]{0,256}?-exec\s+rm\b|"
-    r"(?:terraform|tofu|pulumi)\s+destroy|"
+    rf"(?:{_INFRA}|{_PULUMI})destroy(?![\w.-])|"
     # Power / run level via systemctl, and a sysrq write.
-    r"systemctl\s+(?:reboot|poweroff|halt|kexec)\b|>\s*/proc/sysrq-trigger|"
+    rf"systemctl{_SP}(?:{_SYSTEMCTL_OPT}{_SP})"
+    r"{0,6}"
+    r"(?:reboot|poweroff|halt|kexec)(?![\w.-])|>\s*/proc/sysrq-trigger|"
     r"drop\s+database|drop\s+table|drop\s+schema|truncate\s+table|dropdatabase\s*\(|"
     # Rows and collections removed through a database client (v19): the client may be
     # run inside a container (`docker exec db psql -c '...'`), so it is matched anywhere.
@@ -1095,9 +1208,10 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"(?:https?|xh)\s+(?:-\S+\s+){0,6}delete(?=\s)|"
     r"wget\b[^|;&\n]{0,256}?--method[=\s]+[\"']?delete\b|"
     r"invoke-(?:restmethod|webrequest)\b[^|;&\n]{0,256}?-method\s+[\"']?delete\b|"
-    r"git\s+push\s+(?:\S+\s+){0,8}?(?:--force\b|-f\b|\+\S)|git\s+reset\s+--hard|"
-    # Deleting a remote branch or tag (v19): `--delete`, `-d`, or an empty source `:ref`.
-    r"git\s+push" + _SP + _ARG + r"{0,8}?(?:--delete\b|-d\b|:[^\s:])|"
+    # Force push, remote deletion or hard reset, including after global Git options.
+    rf"{_GIT}(?:push{_SP}{_ARG}"
+    r"{0,8}?(?:--force\b|-f\b|\+\S|--delete\b|-d\b|:[^\s:])"
+    rf"|reset{_SP}--hard\b)|"
     r"userdel|deluser|gpasswd|"
     r"iptables\s+-F|nft\s+flush|"
     # `ip link ... down` only as a state change: `ip link show | grep down` is a read.
@@ -1117,6 +1231,10 @@ _TIER3_COMMON_PATTERN = re.compile(
     r"passwd\s+\S|"
     # Cache wipe (v16), in command position like the other command names.
     r"redis-cli\b[^|;&\n]{0,128}?\bflush(?:all|db)\b|"
+    # Storage, backup and guest deletion (v29). Require a complete verb.
+    rf"(?:{_BTRFS}subvol(?:ume)?{_SP}delete|{_RESTIC}(?:forget|prune)|"
+    rf"{_BORG}(?:delete|repo-delete|compact)|{_RCLONE}purge|"
+    rf"(?:qm|pct){_SP}destroy|{_VIRSH}vol-delete)(?=\s|$|[;&|)<>\"'`])|"
     # IaC state and stacks removed without `destroy` (v19).
     r"(?:terraform|tofu)(?:\s+[^\s|;&]+){0,4}?\s+(?:apply\b[^|;&\n]{0,256}?\s-destroy\b"
     r"|state\s+rm\b|workspace\s+delete\b)|"
@@ -1230,17 +1348,21 @@ TIER2_PATTERN = re.compile(
     r"(?imx)(?:(?<![\w])("
     # systemctl: any state-changing verb, with the global flags (`--user`, `--now`,
     # `-H host`) that may precede it (v16; previously only five verbs, no flags).
-    r"systemctl\s+(?:" + _SYSTEMCTL_OPT + r"\s+){0,4}"
+    rf"systemctl{_SP}(?:{_SYSTEMCTL_OPT}{_SP})"
+    r"{0,6}"
     r"(stop|restart|disable|mask|kill|start|enable|reload|reload-or-restart|try-restart"
     r"|try-reload-or-restart|unmask|isolate|daemon-reload|daemon-reexec|set-default"
     r"|edit|revert)(?![\w.-])|"
     r"service\s+\S+\s+(stop|restart|start|reload)\b|"
+    # Keep the existing conservative prefixes on unadorned package commands.
+    # The additional verbs and options require a whole word.
     r"apt(-get)?\s+(install|remove|purge|upgrade|dist-upgrade)|"
     r"yum\s+(install|remove)|dnf\s+(install|remove)|pip\s+install|npm\s+(install|i)\b|"
+    rf"(?<![.-])(?:{_PACKAGE_CHANGE})(?![\w.-])|"
     # docker compose / docker-compose: the read-only subcommands (`ps`, `logs`, `config`,
     # ...) are exempt; `up`, `down`, `exec` and anything unknown stay Tier 2 (v16).
-    r"docker\s+(run|rm|stop|kill|build)|"
-    r"docker(?:\s+|-)compose\b(?!(?:\s+" + _COMPOSE_OPT + r"){0,6}\s+"
+    rf"{_CONTAINER}(?:run|rm|stop|kill|build|start|restart)(?![\w.-])|"
+    rf"(?:{_CONTAINER}|docker-)compose\b(?!(?:\s+" + _COMPOSE_OPT + r"){0,6}\s+"
     r"(?:ps|ls|logs|config|images|top|port|version|events)(?![\w.:/-]))|"
     # kubectl: mutating verbs after any global flags (`-n prod`, `--context x`). The
     # verb must be a whole word, so `logs job/create-db` is not a `create` (v16).
@@ -1248,8 +1370,8 @@ TIER2_PATTERN = re.compile(
     + _KUBECTL_OPT
     + r"\s+){0,6}(?:apply|delete|scale|rollout|exec|drain|cordon|uncordon|taint"
     r"|patch|edit|replace|create|label|annotate|cp|run|expose|autoscale|debug)(?![\w.-])|"
-    r"(?:docker|podman)\s+(?:system|volume|image|container|network)\s+(?:prune|rm)\b|"
-    r"(?:terraform|tofu)\s+apply|pulumi\s+up|git\s+clean\s+-\w*f|setenforce\b|"
+    rf"{_CONTAINER}(?:system|volume|image|container|network){_SP}(?:prune|rm)\b|"
+    rf"{_INFRA}apply\b|{_PULUMI}up\b|setenforce\b|"
     r"helm\s+(?:-\S+\s+){0,4}(?:install|upgrade|rollback)\b|"
     # HTTP POST / PUT / PATCH (v18): a method flag, or a flag that sends a body.
     # Matched anywhere, like the Tier-3 HTTP rules (see there). `curl -G` sends its data
@@ -1284,16 +1406,17 @@ TIER2_PATTERN = re.compile(
     # `tee` into `~/.ssh/`, `authorized_keys`, a shell rc file, `sudoers`, or
     # /root, /boot, /usr, /bin, /sbin, /lib*, /opt, /srv, /sys, /var/{spool,lib,www}.
     r">>?\s*" + _SENSITIVE_DEST + r"|tee\s+(?:-\w+\s+)*" + _SENSITIVE_DEST + r"|"
-    r"git\s+(push|commit|merge|rebase)|"
+    rf"{_GIT}(?:(?:push|commit|merge|rebase)(?![\w.-])|clean{_SP}-\w*f|"
     # Local work discarded (v19): a deleted branch, a dropped stash, a checkout or
     # restore over uncommitted changes. `git restore --staged` alone only unstages.
-    r"git" + _SP + r"branch" + _SP + _ARG + r"{0,4}?(?:--delete\b|-[a-z]*d\b)|"
-    r"git\s+stash\s+(?:clear|drop)\b|"
-    r"git" + _SP + r"checkout" + _SP + _ARG + r"{0,4}?(?:--(?=\s|$)|-f\b|--force\b"
-    r"|\.(?=\s|$|[;&|)]))|"
-    r"git\s+switch\b[^|;&\n]{0,256}?\s(?:-f|--force|--discard-changes)(?![\w-])|"
-    r"git\s+restore\b(?![^|;&\n]{0,256}?\s(?:--staged|(?-i:-[a-zA-Z]*S))(?![\w-]))|"
-    r"git\s+restore\b[^|;&\n]{0,256}?\s(?:--worktree|(?-i:-[a-zA-Z]*W))(?![\w-])|"
+    rf"branch{_SP}{_ARG}"
+    r"{0,4}?(?:--delete\b|-[a-z]*d\b)|"
+    rf"stash{_SP}(?:clear|drop)\b|"
+    rf"checkout{_SP}{_ARG}"
+    r"{0,4}?(?:--(?=\s|$)|-f\b|--force\b|\.(?=\s|$|[;&|)]))|"
+    r"switch\b[^|;&\n]{0,256}?\s(?:-f|--force|--discard-changes)(?![\w-])|"
+    r"restore\b(?![^|;&\n]{0,256}?\s(?:--staged|(?-i:-[a-zA-Z]*S))(?![\w-]))|"
+    r"restore\b[^|;&\n]{0,256}?\s(?:--worktree|(?-i:-[a-zA-Z]*W))(?![\w-]))|"
     r"ufw\s+(?:--?[\w-]+\s+){0,2}(?:allow|deny|reject|limit|enable|disable|reset|delete"
     r"|insert|prepend|route|default|reload|logging)\b|"
     r"ssh-copy-id|>\s*/etc/|>>\s*/etc/|"

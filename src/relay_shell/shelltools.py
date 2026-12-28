@@ -18,6 +18,8 @@ import sys
 from collections.abc import Coroutine
 from typing import Any
 
+from anyio import CancelScope
+
 from . import seccomp
 from .errors import fmt_exc
 from .util import CaptureBudget, StreamCapture, prepend
@@ -55,15 +57,31 @@ def build_env(overlay_json: str = "") -> dict[str, str]:
 
 
 def _kill_tree(proc: asyncio.subprocess.Process) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.kill()
+    # All one-shot calls start a new session. Its group can still hold the
+    # output pipes after asyncio has reaped the leader and getpgid would fail.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        # Only fall back when the group signal failed. Popen.kill() may
+        # collect an already dead leader ahead of asyncio's child watcher.
+        with contextlib.suppress(OSError):
+            proc.kill()
 
 
-def _kill_spawned(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
-    if not spawn.cancelled() and spawn.exception() is None:
-        _kill_tree(spawn.result())
+async def _kill_and_wait(proc: asyncio.subprocess.Process) -> None:
+    _kill_tree(proc)
+    # A descendant that left the group can keep a pipe open after the
+    # leader exits. Use the same cleanup budget as a command timeout.
+    with contextlib.suppress(TimeoutError, OSError):
+        await asyncio.wait_for(proc.wait(), 3)
+
+
+async def _kill_spawned(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    try:
+        proc = await spawn
+    except Exception:  # noqa: BLE001 - late launch failure, preserve the caller's cancellation
+        return
+    await _kill_and_wait(proc)
 
 
 async def _spawn(
@@ -78,7 +96,11 @@ async def _spawn(
     try:
         return await asyncio.shield(spawn)
     except asyncio.CancelledError:
-        spawn.add_done_callback(_kill_spawned)
+        # Do not let the runner give this slot to another call while
+        # asyncio still owns a launch. Shield both AnyIO scope cancellation
+        # and repeated Task.cancel() until the child has been handled.
+        with CancelScope(shield=True):
+            await seccomp.await_owned(asyncio.create_task(_kill_spawned(spawn)))
         raise
 
 
@@ -151,9 +173,8 @@ async def _drive(
     try:
         await asyncio.wait_for(_collect(), timeout)
     except TimeoutError:
-        _kill_tree(proc)
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), 3)
+        with CancelScope(shield=True):
+            await seccomp.await_owned(asyncio.create_task(_kill_and_wait(proc)))
         # What the command printed before the deadline shows where it stalled
         # (ADR 0018); the marker stays first, it is the documented prefix.
         partial = _text(keep_tail=True)
@@ -163,7 +184,8 @@ async def _drive(
         # Caller went away (client disconnect / MCP cancel): kill the process
         # group rather than leave the command unsupervised, then propagate so
         # the runner can audit the cancellation.
-        _kill_tree(proc)
+        with CancelScope(shield=True):
+            await seccomp.await_owned(asyncio.create_task(_kill_and_wait(proc)))
         raise
     # A failed command keeps the end of its output, where the cause usually is.
     return (_text(keep_tail=proc.returncode != 0), proc.returncode)
@@ -197,7 +219,7 @@ async def run_command(
     }
     argv: list[str] = []
     if not use_shell:
-        argv = shlex.split(command)
+        argv = await asyncio.to_thread(shlex.split, command)
         if not argv:
             return ("[ERROR: empty command]", None)
     # Opt-in seccomp-notify audit channel (ADR 0006). `extras` is {} unless the
@@ -269,15 +291,17 @@ async def run_script(
         argv = monitor.wrap_argv(argv)
     try:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=cwd or None,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-                **extras,  # type: ignore[arg-type]
+            proc = await _spawn(
+                asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=cwd or None,
+                    env=env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                    **extras,  # type: ignore[arg-type]
+                )
             )
             if extras and monitor is not None:
                 await monitor.wait_exec(proc)

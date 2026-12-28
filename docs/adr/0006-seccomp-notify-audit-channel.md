@@ -327,3 +327,29 @@ kernel on emulated hardware. Check both native execution and a foreign
 architecture in the interpreter, then exercise command, PTY, overflow,
 listener handoff and audit-chain behavior on the guest. Installer and
 release qualification remain separate.
+
+### 2026-12-28 · Listener handoff and filter 5 (A24-E4)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A supervisor can still be writing a record when its call
+ends. Closing its descriptors after a timed join could break a surviving
+job or let a late thread use a reassigned descriptor (H-E4.1 and H-E4.2).
+In CS-E4.1 the sink stalls after CONTINUE. In CS-E4.2 the stop signal races
+a queued handshake or a response.
+
+SC-E4.1 gives a received listener one owner. Take a queued handshake even
+when stop is ready. Under a short lock, exclude new receives and take the
+listener once. SC-E4.2 keeps an in-progress receive and response together.
+That thread transfers the listener before calling the sink. It keeps its
+poll descriptors until exit. A late handshake and an early drain failure
+also retire their listeners. Mark a failed adoption as degraded. The join
+stays bounded. A stalled ioctl, a dead service or eviction at the detached
+cap can still affect a job. Detached calls remain unaudited.
+
+SC-9 also applies to filter 5. Use the native Linux numbers for the mount
+API on both architectures and include `O_TRUNC` even with `O_RDONLY`.
+Keep the ABI guard, six register values and existing event cap. Tests in
+`test_seccomp.py` cover both assembled programs, simultaneous readiness,
+a held handshake, receive and sink, and failed adoption. The kernel tests
+check truncation, refused mount attempts and a surviving writer while the
+original sink is still stalled. Drain jobs before rollback. Changing the
+program on disk cannot change a filter that a child already carries.

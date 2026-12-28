@@ -272,3 +272,42 @@ def test_enabled_confirmation_is_not_reported_as_ineffective() -> None:
     assert "run on the first request (" not in joined
     off = "\n".join(config_warnings(Settings(), euid=1000))
     assert "irreversible commands run on the first request" in off
+
+
+@pytest.mark.parametrize("approval", [False, True])
+@pytest.mark.parametrize("lockdown", [False, True])
+@pytest.mark.parametrize("rate", [0, 60])
+async def test_oauth_gate_warnings_are_independent(
+    settings: Settings, approval: bool, lockdown: bool, rate: int
+) -> None:
+    cfg = settings.model_copy(
+        update={
+            "transport": "http",
+            "auth_enabled": True,
+            "auth_require_approval": approval,
+            "auth_single_client": lockdown,
+            "auth_requests_per_minute": rate,
+        }
+    )
+    server = build_server(cfg)
+    info = json.loads(text((await server.call_tool("server_info", {})).content))
+    for warnings in (config_warnings(cfg), info["warnings"]):
+        joined = "\n".join(warnings)
+        assert ("RELAY_SHELL_AUTH_REQUIRE_APPROVAL" in joined) == (not approval)
+        assert ("RELAY_SHELL_AUTH_SINGLE_CLIENT" in joined) == (not lockdown)
+        assert ("RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE" in joined) == (not rate)
+
+
+@pytest.mark.parametrize(
+    ("transport", "enabled"), [("stdio", False), ("stdio", True), ("http", False)]
+)
+def test_inactive_oauth_gates_do_not_warn(transport: str, enabled: bool) -> None:
+    cfg = Settings(
+        transport=transport,
+        auth_enabled=enabled,
+        auth_require_approval=False,
+        auth_single_client=False,
+    )
+    joined = "\n".join(config_warnings(cfg))
+    assert "RELAY_SHELL_AUTH_REQUIRE_APPROVAL" not in joined
+    assert "RELAY_SHELL_AUTH_SINGLE_CLIENT" not in joined

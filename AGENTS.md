@@ -48,7 +48,7 @@ pytest -m fuzz -v                                            # classifier or red
 - **Audit record.** Redact arguments. Never log an output body, only its length and hash. Preserve the documented chain limitations, the cross-process chain lock (ADR 0019), rotation continuity, off-host integrity requirements and secret-prompt handling. Test redaction with synthetic secrets.
 - **Errors.** Use the existing bounded error helpers, not raw tracebacks or uncaught transport failures. A refused, failed or timed-out call is marked so that its result carries the MCP `isError` flag with unchanged text (ADR 0016). An SSH command whose result was lost has an unknown outcome and is never reported as not run (ADR 0018).
 - **Cancellation.** Preserve cancellation and cleanup. Close only owned sessions, and reconcile a timeout before retrying a mutation.
-- **I/O.** Use async I/O in tool paths; `requests` and `urllib3` are banned there.
+- **I/O.** Use async I/O in tool paths. Ruff flags `requests`, `urllib3` and direct use of `anyio.open_process` or `anyio.run_process`. Review indirect process launch separately.
 - **Live systems.** Shell and SSH smoke tests need an explicit target and bounded effects. Editing this repository does not authorize restarting or deploying its running service.
 
 ## What else to update

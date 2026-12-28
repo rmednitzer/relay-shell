@@ -7,8 +7,10 @@ v0.7.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP 
 [Get started](https://rmednitzer.github.io/relay-shell/getting-started/) ·
 [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
-This README describes `main`, which can have changes that the latest release does not contain
-(see the [changelog](CHANGELOG.md)).
+This README describes `main`. For a released installation use the
+[v0.7.0 guides](https://github.com/rmednitzer/relay-shell/tree/v0.7.0/docs).
+Before upgrading, compare the [unreleased changes](CHANGELOG.md#unreleased)
+and the [dependency review](docs/release-trust.md#dependency-review-2026-12-28).
 
 `relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
 client a shell on hosts you administer. It runs local commands and scripts, keeps
@@ -48,11 +50,13 @@ it does.
   ([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)).
 - **Resource bounds:** input and output caps, session and forward limits, a cap on
   concurrently running one-shot calls (further calls wait, up to a bounded queue past which a
-  call is refused without running) and one-shot command timeouts. A client can cancel a call,
-  over HTTP only with protocol revision `2026-07-28`. A cancel or a
-  command's timeout ends the wait for it, but a remote command or a
-  background process can keep running. An SFTP transfer has no deadline unless you pass
-  `timeout`, and that deadline does not cover opening the SFTP channel. See
+  call is refused without running) and one-shot command timeouts. HTTP cancellation
+  uses disconnects with revision `2026-07-28`. **Not in v0.7.0.** Older clients
+  can send a cancellation notification with [opt-in OAuth sessions](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
+  Cancellation or timeout signals the local process group even after its shell exits.
+  A remote command or a process that left the group can keep running.
+  SFTP has no deadline by default. After SSH login a positive `timeout` covers setup
+  and copying together. See
   [Default behaviour](#default-behaviour).
 - **Observability:** over HTTP, `/metrics` serves Prometheus counters, gauges and call-latency
   histograms, and `/healthz` / `/readyz` answer liveness and readiness; a relay whose audit
@@ -100,7 +104,7 @@ needs independently retained off-host evidence. See the
 
 | Diagnostics | Purpose |
 |------|---------|
-| `server_info` | Version, effective limits, execution-lane occupancy, policy mode, audit state, unsafe-setting warnings. |
+| `server_info` | Version, limits, execution-lane occupancy, policy mode, audit state and warnings. **Not in v0.7.0.** Also reports this call's MCP revision and the legacy HTTP session setting. |
 | `audit_tail` | Read recent audit records, filterable by `tool`, `tier` and `denied`. |
 | `operation_confirm` | Arm a Tier-3 confirmation token when that opt-in step is enabled. |
 
@@ -192,7 +196,7 @@ and startup checks include:
 | Bound | Setting (default) | Behaviour |
 |-------|-------------------|-----------|
 | Input size (command, stdin, script, env) | `RELAY_SHELL_MAX_INPUT` (2,097,152 characters) | refused before classification to bound the work per call |
-| One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | local process group terminated, except a background process that outlived its shell; remote termination is best effort; use `shell_spawn` / `ssh_spawn` for longer work |
+| One-shot command timeout | `RELAY_SHELL_MAX_TIMEOUT` (900 s) | SIGKILL to the original local process group, even after the shell exits (Not in v0.7.0). Remote termination is best effort. Use `shell_spawn` / `ssh_spawn` for longer work. |
 | Live sessions / forwards | `RELAY_SHELL_MAX_SESSIONS` (64), `RELAY_SHELL_MAX_FORWARDS` (64) | a new one is refused at the cap |
 | Run-to-completion calls at once (`shell_exec`, `shell_script`, `ssh_exec`, `ssh_fanout`, `ssh_check`, `ssh_keyscan`, `ssh_upload`, `ssh_download`) | `RELAY_SHELL_MAX_CONCURRENT_CALLS` (32), `RELAY_SHELL_MAX_QUEUED_CALLS` (64) | further calls wait their turn; past 64 waiters a call is refused without running; every other tool (sessions, spawns, forwards, listings, diagnostics) never waits ([ADR 0017](docs/adr/0017-bounded-execution-lane.md)) |
 | Output returned | 64 KiB for commands and scripts (`shell_exec` accepts `max_output`); `RELAY_SHELL_MAX_OUTPUT` (64 KiB) sets it for `ssh_fanout`, `ssh_keyscan`, `audit_tail` and resources | truncated, not refused |
@@ -201,10 +205,11 @@ and startup checks include:
 Session output buffers are also bounded, and idle sessions (`RELAY_SHELL_SESSION_IDLE_TIMEOUT`,
 1800 s) and exited, drained sessions are reaped. Persistent sessions have no
 maximum lifetime. SFTP transfers default to `timeout=0` (no per-call deadline);
-set a positive transfer timeout when needed. An SSH timeout, or a connection lost after the
-command was sent, returns a result that says `outcome unknown`
-([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)): reconcile the remote
-state before retrying a mutation.
+set a positive transfer timeout when needed. **Not in v0.7.0.** A timeout during setup
+says `no copy requested`. A timeout or connection loss after a command or copy was
+requested reports `outcome unknown`
+([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md)).
+Check the destination before retrying, including local files on download.
 
 ### Making it stricter
 
@@ -215,6 +220,7 @@ Every option below is opt-in and they combine:
 | Refuse state-changing calls unless allow-listed | `RELAY_SHELL_POLICY_MODE=guarded` + `RELAY_SHELL_POLICY_ALLOW` |
 | Observe only | `RELAY_SHELL_POLICY_MODE=readonly` |
 | Refuse specific text (checked first, in every mode) | `RELAY_SHELL_POLICY_DENY` |
+| Include logical lines and nested commands in that check (**not in v0.7.0**) | `RELAY_SHELL_POLICY_DENY_LOGICAL=true` |
 | Two-step confirmation for Tier-3 calls ([ADR 0009](docs/adr/0009-tier3-confirmation-broker.md)) | `RELAY_SHELL_CONFIRM_TIER3=true` |
 | Tier-3 calls approved only by an operator's SSH signature ([ADR 0015](docs/adr/0015-signed-operator-approval.md)) | also `RELAY_SHELL_CONFIRM_APPROVAL=signature` + `RELAY_SHELL_CONFIRM_ALLOWED_SIGNERS` |
 | Verified SSH host keys, no per-call downgrade | `RELAY_SHELL_SSH_KNOWN_HOSTS=strict`, `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false` |
@@ -246,14 +252,23 @@ Besides the audit record, notices and bounds above:
   Heuristic; tested with synthetic secrets.
 - **Syscall visibility (optional):** `RELAY_SHELL_SECCOMP_NOTIFY` records a spawned child's
   `execve`, privilege, namespace, mount, write-`open` and privilege-relevant `prctl` syscalls.
-  It never blocks a syscall and installs only with `CAP_SYS_ADMIN`.
+  The kernel waits for the listener, which answers CONTINUE. Losing all listeners
+  can cause a notified syscall to fail. The filter requires `CAP_SYS_ADMIN`.
+  **Not in v0.7.0.** [Filter 5](docs/deployment.md#6b-syscall-level-audit-channel-optional)
+  covers more mount operations and truncating opens.
 - **OAuth 2.1 (optional, off by default):** dynamic client registration behind an operator
-  approval gate, PKCE, rotating refresh tokens with reuse detection. See
-  [`docs/auth.md`](docs/auth.md).
+  approval gate, PKCE and rotating refresh tokens with reuse detection.
+  **Not in v0.7.0.** [Qualify the client](docs/auth.md#qualify-an-oauth-client)
+  for issuer checks and grant revocation. An operator can also
+  [import reviewed metadata](docs/auth.md#offline-client-import) from a local file.
+  Approval is a separate step.
 - **Edge:** the Caddy config from `deploy/install-edge.sh` restricts the MCP endpoint, and the
   unauthenticated `/metrics`, `/healthz` and `/readyz` routes, to known CIDRs, adds security
   headers, caps public OAuth request bodies, keeps authorization codes out of the access log
-  and automates TLS via ACME. The systemd unit applies resource caps.
+  and automates TLS via ACME. **Not in v0.7.0.** The reference edge also filters
+  OAuth state and MCP session headers from access logs. The relay's HTTP entry
+  point omits query strings from Uvicorn access logs. Check any other log sinks.
+  The systemd unit applies resource caps.
   Sites with workload identities can use an [opt-in SPIFFE gateway](docs/deployment.md#4b-opt-in-spiffe-gateway)
   for automated HTTP clients while retaining OAuth.
 

@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from helpers import text
+from helpers import assert_linear, assert_linear_text, text
 from relay_shell import binding, patterns
 from relay_shell.binding import (
     INLINE_REASON,
@@ -861,10 +861,12 @@ def test_patterns_version_covers_the_logical_lines() -> None:
 )
 def test_hostile_input_stays_quick(unit: str) -> None:
     command = (unit * (200_000 // len(unit) + 1))[:200_000]
-    started = time.monotonic()
-    bind_content("shell_exec", {"command": command, "cwd": "/nonexistent", "stdin": "ls\n"})
-    # The work is linear and capped: 1 to 6 s. The limit is for a blow-up, not a benchmark.
-    assert time.monotonic() - started < 30.0
+    assert_linear_text(
+        lambda text: bind_content(
+            "shell_exec", {"command": text, "cwd": "/nonexistent", "stdin": "ls\n"}
+        ),
+        command,
+    )
 
 
 @pytest.mark.parametrize("opener", ["$'", "`"])
@@ -1378,6 +1380,7 @@ def test_a_shell_may_not_get_its_input_from_the_start(command: str) -> None:
     group = f"{{ {command}\n}} <<'E'\n{_SHIFTED}E"
     for args in ({"command": command, "stdin": _SHIFTED}, {"command": group}):
         assert not bind_content("shell_exec", args).parsed, args
+        assert STDIN_REASON in read_scripts("shell_exec", args).reasons, args
 
 
 @pytest.mark.parametrize(
@@ -1772,19 +1775,23 @@ def test_a_script_behind_the_directory_of_an_interpreter(tmp_path: Path, command
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("prefix", "unit", "count", "suffix"),
     [
-        "1" * 60_000 + "x ./a",
-        "a" + "1." * 30_000 + "x ./a",
-        "php" + "8." * 30_000 + "x ./a",
-        "python" + "3." * 30_000 + "x ./a",
-        "gawk " + "-Wa=1 " * 40_000 + "-f ./x.awk",
+        ("", "1", 60_000, "x ./a"),
+        ("a", "1.", 30_000, "x ./a"),
+        ("php", "8.", 30_000, "x ./a"),
+        ("python", "3.", 30_000, "x ./a"),
+        ("gawk ", "-Wa=1 ", 40_000, "-f ./x.awk"),
     ],
 )
-def test_a_long_name_or_option_is_read_in_linear_time(command: str) -> None:
-    started = time.process_time()
-    bind_content("shell_script", {"script": command})
-    assert time.process_time() - started < 3
+def test_a_long_name_or_option_is_read_in_linear_time(
+    prefix: str, unit: str, count: int, suffix: str
+) -> None:
+    assert_linear(
+        lambda n: bind_content("shell_script", {"script": prefix + unit * n + suffix}),
+        count // 4,
+        count,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2137,10 +2144,11 @@ def test_nesting_past_the_memory_bound_is_reported() -> None:
 
 
 def test_a_nested_delimiter_stays_quick() -> None:
-    command = "cat " + "<<$(" * 26_000 + "x" + ")" * 26_000
-    started = time.monotonic()
-    bind_content("shell_exec", {"command": command, "cwd": "/nonexistent"})
-    assert time.monotonic() - started < 5.0
+    def bind(count: int) -> None:
+        command = "cat " + "<<$(" * count + "x" + ")" * count
+        bind_content("shell_exec", {"command": command, "cwd": "/nonexistent"})
+
+    assert_linear(bind, 6500, 26_000)
 
 
 # --- a command without a shell: shell_spawn, and shell_exec with use_shell=false --------------
@@ -2335,3 +2343,70 @@ def test_a_name_stays_on_its_line_of_a_notice() -> None:
     ]
     assert r"a script or program it runs ('no\nx.sh')" in reasons
     assert r"a variable that loads code ('BASH_FUNC_a\nb%%')" in reasons
+
+
+def test_nested_programs_share_the_reference_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relay_shell import policy
+
+    seen: list[str] = []
+
+    def counted(source: str) -> binding.CodeScan:
+        seen.append(source)
+        return scan_code(source)
+
+    monkeypatch.setattr(policy, "scan_code", counted)
+    script = "sh -c 're\\\nboot'"
+    sources = binding.ScriptSources(texts=(script,))
+    result = assess("shell_exec", "bash ./s", scripts=sources)
+    assert result.tier is Tier.IRREVERSIBLE
+    assert seen == ["bash ./s", script]
+    assert scan_code("pwsh -EncodedCommand sample").commands == ()
+    assert "sample" not in repr(scan_code("sh -c sample"))
+    assert scan_code("x" * (binding.REFERENCE_PARSE_LIMIT + 1)).commands == ()
+    limited = scan_code("eval " * 40 + "true")
+    assert _UNREAD in limited.reasons
+    assert 0 < len(limited.commands) <= binding._MAX_DEPTH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <&3",
+        "sh -c bash 0>&3",
+        "exec 3< ./in; . /dev/stdin <&3",
+        "exec < ./in; bash",
+        "x=$(bash) < ./in",
+        "f() { bash; }; f < ./in",
+        "xargs bash",
+        "xargs sh -c",
+        "xargs fish -c",
+        'bash <<< "$program"',
+        'sh -c bash <<< "$program"',
+        "bash <<END\n$(printf true)\nEND",
+        "sh -c bash <<END\n$(printf true)\nEND",
+        "bash -c 'read x; bash' <<< 'true'",
+    ],
+)
+def test_indirect_shell_programs_name_the_hidden_input(command: str) -> None:
+    assert STDIN_REASON in scan_code(command).reasons
+    assert STDIN_REASON in assess("ssh_exec", command).opaque
+    script = binding.ScriptSources(texts=(command,))
+    assert STDIN_REASON in assess("shell_exec", "./run", scripts=script).opaque
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <&-",
+        "bash -c 'cat' <&3",
+        "bash -c 'true' <<< \"$program\"",
+        "bash <<< 'echo ok'",
+        "bash <<'END'\necho ok\nEND",
+        "xargs sh -c 'echo ok'",
+        "f() { bash ./s; }; f < ./data",
+        "exec < ./data; cat",
+        "cat <<'END'\nsh <&3\nEND",
+    ],
+)
+def test_redirection_alone_does_not_make_a_shell_program_hidden(command: str) -> None:
+    assert STDIN_REASON not in scan_code(command).reasons

@@ -12,8 +12,8 @@ set -u
 : "${RELAY_AUDIT_RSYNC_BIN:=/usr/bin/rsync}"
 : "${RELAY_AUDIT_COMPARE_BIN:=$RELAY_AUDIT_VERIFY_BIN}"
 # pull (default): read the remote latest-anchor.json first and refuse to publish a local
-# chain that is behind it or has forked from it. off: skip the check (use it only when the
-# destination is write-only and cannot be read back).
+# chain that is behind it, has forked or would replace its epoch without review.
+# off: skip the check (only for a write-only destination).
 : "${RELAY_AUDIT_REMOTE_CHECK:=pull}"
 
 # The remote check guards audit integrity, so an unknown value must not fall through to
@@ -25,6 +25,9 @@ case "$RELAY_AUDIT_REMOTE_CHECK" in
     exit 2
     ;;
 esac
+
+# Use the same host checks and liveness settings for the pull and both pushes.
+ssh_command="/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_AUDIT_SSH_KNOWN_HOSTS -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
 
 set --
 if [ -n "${RELAY_AUDIT_RSYNC_CHOWN:-}" ]; then
@@ -38,38 +41,35 @@ verify_status=$?
 if [ "$RELAY_AUDIT_REMOTE_CHECK" = "pull" ]; then
   remote_dir=$(mktemp -d) || exit 1
   trap 'rm -rf "$remote_dir"' EXIT
-  # The anchor is a few hundred bytes. --max-size keeps a hostile or broken destination from
-  # filling the temporary directory; an oversized file is skipped and then fails the compare.
+  # Count source files because --max-size skips an oversized anchor without
+  # failing the transfer. Only an absent argument can give a clean empty list.
+  # A directory is invalid too. Never fetch its contents.
   LC_ALL=C "$RELAY_AUDIT_RSYNC_BIN" \
-    --archive --protect-args --max-size=65536 \
+    --archive --no-recursive --dirs --protect-args --max-size=65536 \
+    --ignore-missing-args --stats \
     --rsync-path="$RELAY_AUDIT_RSYNC_PATH" \
-    -e "/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_AUDIT_SSH_KNOWN_HOSTS -o ControlMaster=no -o ControlPath=none" \
+    -e "$ssh_command" \
     "${RELAY_AUDIT_RSYNC_DEST%/}/latest-anchor.json" "$remote_dir/latest-anchor.json" \
-    2> "$remote_dir/pull.err"
+    > "$remote_dir/pull.stats" 2> "$remote_dir/pull.err"
   pull_status=$?
-  cat "$remote_dir/pull.err" >&2
-  case "$pull_status" in
-    0)
-      "$RELAY_AUDIT_COMPARE_BIN" --check-remote-anchor "$remote_dir/latest-anchor.json"
-      compare_status=$?
-      [ "$compare_status" -eq 0 ] || exit "$compare_status"
-      ;;
-    23)
-      # Exit 23 is rsync's generic "partial transfer" status, so it only means "no anchor yet"
-      # (a first sync) when every reported error is a missing source file. A permission or
-      # I/O failure must stop the run rather than disable the check. Write-only destinations
-      # use RELAY_AUDIT_REMOTE_CHECK=off instead.
-      if grep -q 'link_stat .* failed: No such file or directory (2)' "$remote_dir/pull.err" \
-        && ! grep -E '^rsync' "$remote_dir/pull.err" \
-          | grep -qvE 'link_stat .* failed: No such file or directory \(2\)|^rsync error: some files/attrs were not transferred'; then
-        echo "relay-audit-evidence-sync: remote anchor does not exist yet; skipping the rollback check" >&2
-      else
-        echo "relay-audit-evidence-sync: reading the remote anchor failed; refusing to publish (use RELAY_AUDIT_REMOTE_CHECK=off for a write-only destination)" >&2
-        exit 23
-      fi
-      ;;
-    *) exit "$pull_status" ;;
-  esac
+  cat "$remote_dir/pull.err" >&2 || exit 2
+  if [ "$pull_status" -ne 0 ]; then
+    echo "relay-audit-evidence-sync: reading the remote anchor failed; refusing to publish" >&2
+    exit "$pull_status"
+  fi
+  anchor="$remote_dir/latest-anchor.json"
+  if [ ! -L "$anchor" ] && [ -f "$anchor" ]; then
+    "$RELAY_AUDIT_COMPARE_BIN" --check-remote-anchor "$anchor"
+    compare_status=$?
+    [ "$compare_status" -eq 0 ] || exit "$compare_status"
+  elif [ ! -L "$anchor" ] && [ ! -e "$anchor" ] && [ ! -s "$remote_dir/pull.err" ] \
+    && count=$(LC_ALL=C grep '^Number of files:' "$remote_dir/pull.stats") \
+    && [ "$count" = "Number of files: 0" ]; then
+    echo "relay-audit-evidence-sync: remote anchor does not exist yet; skipping the rollback check" >&2
+  else
+    echo "relay-audit-evidence-sync: missing or invalid pull result; refusing to publish" >&2
+    exit 2
+  fi
 fi
 
 "$RELAY_AUDIT_RSYNC_BIN" \
@@ -81,7 +81,7 @@ fi
   --include='retained-checkpoints.json' \
   --exclude='*' \
   --rsync-path="$RELAY_AUDIT_RSYNC_PATH" \
-  -e "/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_AUDIT_SSH_KNOWN_HOSTS -o ControlMaster=no -o ControlPath=none" \
+  -e "$ssh_command" \
   "$RELAY_AUDIT_LOG_DIR/" "$RELAY_AUDIT_RSYNC_DEST"
 sync_status=$?
 [ "$sync_status" -eq 0 ] || exit "$sync_status"
@@ -93,5 +93,5 @@ sync_status=$?
   --include='latest-anchor.json' \
   --exclude='*' \
   --rsync-path="$RELAY_AUDIT_RSYNC_PATH" \
-  -e "/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_AUDIT_SSH_KNOWN_HOSTS -o ControlMaster=no -o ControlPath=none" \
+  -e "$ssh_command" \
   "$RELAY_AUDIT_LOG_DIR/" "$RELAY_AUDIT_RSYNC_DEST"

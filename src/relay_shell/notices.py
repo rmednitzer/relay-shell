@@ -189,11 +189,27 @@ def config_warnings(settings: Settings, *, euid: int | None = None) -> list[str]
             "HTTP transport without OAuth: any client that reaches the port can run commands "
             "as the service user"
         )
-    elif settings.transport == "http" and not settings.auth_requests_per_minute:
-        warnings.append(
-            "OAuth request rates are unlimited in the relay "
-            "(RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE=0). Check the edge policy."
-        )
+    elif settings.transport == "http":
+        if settings.http_legacy_sessions:
+            warnings.append(
+                "RELAY_SHELL_HTTP_LEGACY_SESSIONS keeps protocol state in memory. "
+                "Protect session headers and require a cancellation notification on older clients."
+            )
+        if not settings.auth_require_approval:
+            warnings.append(
+                "New OAuth clients need no operator approval "
+                "(RELAY_SHELL_AUTH_REQUIRE_APPROVAL=false). Check who can register."
+            )
+        if not settings.auth_single_client:
+            warnings.append(
+                "OAuth registration stays open after the first client "
+                "(RELAY_SHELL_AUTH_SINGLE_CLIENT=false). Review registered clients."
+            )
+        if not settings.auth_requests_per_minute:
+            warnings.append(
+                "OAuth request rates are unlimited in the relay "
+                "(RELAY_SHELL_AUTH_REQUESTS_PER_MINUTE=0). Check the edge policy."
+            )
     if not settings.audit_chain:
         warnings.append(
             "RELAY_SHELL_AUDIT_CHAIN is off: the audit log is not tamper-evident on its own"

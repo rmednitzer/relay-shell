@@ -18,7 +18,7 @@ import pytest
 
 from relay_shell import sshpool
 from relay_shell.config import Settings
-from relay_shell.errors import SessionError
+from relay_shell.errors import OutcomeUnknownError, SessionError
 from relay_shell.inventory import Inventory
 from relay_shell.sshpool import _MAX_PENDING_WRITE, SshPool, SshProcessTransport
 
@@ -182,6 +182,78 @@ class _SftpConn(_MockConn):
 
 
 _CK: dict[str, object] = {"user": "", "port": 0, "key_path": "", "known_hosts": "", "jump": ""}
+
+
+@pytest.mark.parametrize(("delay", "logins"), [(3, 2), (6, 1)])
+async def test_sftp_retry_and_copy_share_the_open_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: int, logins: int
+) -> None:
+    """A refused open can cost some or all of the budget."""
+    pool = _make_pool(tmp_path)
+    first, second = _SftpConn(0), _SftpConn(0)
+    connect = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr(pool, "connect", connect)
+    move = AsyncMock()
+    monkeypatch.setattr(second.sftp, "put", move)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    async def delayed_open(client: _SlowSftp) -> _SlowSftp:
+        nonlocal elapsed
+        elapsed += delay
+        if client is first.sftp:
+            raise asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "refused")
+        return client
+
+    monkeypatch.setattr(_SlowSftp, "__aenter__", delayed_open)
+    msg = await pool.sftp_put(
+        "h1.example", "/local/x", "/remote/x", recurse=False, connect_kwargs=_CK, timeout=5
+    )
+    assert connect.await_count == logins
+    assert msg.startswith("[TIMEOUT after 5s]") and "no copy requested" in msg
+    move.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncssh.SFTPConnectionLost("closed"),
+        asyncssh.SFTPNoConnection("channel closed"),
+        TimeoutError("transport timed out"),
+        ConnectionResetError("lost reply"),
+        asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "after dispatch"),
+    ],
+)
+async def test_sftp_never_retries_a_lost_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    conn = _SftpConn(0)
+    move = AsyncMock(side_effect=error)
+    monkeypatch.setattr(conn.sftp, "put", move)
+    connect = AsyncMock(return_value=conn)
+    monkeypatch.setattr(asyncssh, "connect", connect)
+    with pytest.raises(OutcomeUnknownError, match="outcome unknown"):
+        await _make_pool(tmp_path).sftp_put(
+            "h1.example", "/local/x", "/remote/x", recurse=False, connect_kwargs=_CK
+        )
+    assert move.await_count == connect.await_count == 1
+    assert conn.sftp.exited
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), asyncssh.SFTPPermissionDenied("denied")])
+async def test_sftp_keeps_definite_file_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    conn = _SftpConn(0)
+    monkeypatch.setattr(conn.sftp, "get", AsyncMock(side_effect=error))
+    monkeypatch.setattr(asyncssh, "connect", AsyncMock(return_value=conn))
+    with pytest.raises(type(error)):
+        await _make_pool(tmp_path).sftp_get(
+            "h1.example", "/remote/x", "/local/x", recurse=False, connect_kwargs=_CK, timeout=1
+        )
+    assert conn.sftp.exited
 
 
 async def test_sftp_put_timeout_fires(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -490,7 +562,7 @@ async def test_sweep_conns_respects_pins(tmp_path: Path) -> None:
 
     # _unpin refreshes last_used (release counts as activity); re-age the entry
     # to prove it is evictable purely because it is no longer pinned.
-    await pool._unpin(entry)
+    pool._unpin(entry)
     entry.last_used = time.monotonic() - 3600
     await pool._sweep_conns()
     assert "u@h:22" not in pool._conns, "unpinned + idle connection must be evicted"
@@ -693,7 +765,7 @@ async def test_conn_cache_cap_never_evicts_pinned(
     await pool.connect("other.example")
     assert not first.is_closed(), "a pinned connection must never be evicted"
     assert len(pool._conns) == 2, "a live holder takes precedence over the cache limit"
-    await pool._unpin(entry)
+    pool._unpin(entry)
     assert len(pool._conns) == 2  # releasing the pin does not sweep the cache
     last = await pool.connect("next.example")
     assert len(pool._conns) == 1
@@ -1040,3 +1112,152 @@ async def test_timeout_guidance_survives_response_truncation_with_long_paths(
         "h1.example", long_path, long_path, recurse=False, connect_kwargs=_CK, timeout=1
     )
     assert "verify the remote state before retrying a mutation" in msg[:512]
+
+
+async def test_user_prefix_preserves_the_inventory_route_and_audit_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relay_shell.server import build_server
+
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    async def connect(host: str, **kwargs: object) -> _MockConn:
+        seen.append((host, kwargs))
+        return _MockConn()
+
+    monkeypatch.setattr(asyncssh, "connect", connect)
+    (tmp_path / "known_hosts").touch()
+    monkeypatch.setattr(sshpool, "_known_hosts_path", lambda: str(tmp_path / "known_hosts"))
+    inventory = tmp_path / "inventory"
+    inventory.write_text(
+        '{"box":{"hostname":"192.0.2.5","port":2244,"known_hosts":"strict",'
+        '"user":"other","identity_file":"/example/box","jump":"hop"}}'
+    )
+    settings = Settings(
+        transport="stdio",
+        audit_path=str(tmp_path / "audit.jsonl"),
+        inventory=str(inventory),
+        ssh_config=str(tmp_path / "empty"),
+        ssh_known_hosts="ignore",
+    )
+    app = build_server(settings).relay
+    assert app.effective_known_hosts("alice@box", "") == "strict"
+    pool = SshPool(settings=settings, inventory=app.inventory)
+    try:
+        first = await pool.connect("alice@box")
+        assert await pool.connect("box", user="alice") is first
+        await pool.connect("alice@box", user="bob", port=2222, key_path="/example/new", jump="hop2")
+    finally:
+        await pool.close_all()
+    assert len(seen) == 2
+    for target, opts in seen:
+        assert target == "192.0.2.5"
+        assert opts["known_hosts"] is not None
+    assert [(o["username"], o["port"], o["client_keys"], o["tunnel"]) for _, o in seen] == [
+        ("alice", 2244, ["/example/box"], "hop"),
+        ("bob", 2222, ["/example/new"], "hop2"),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["strict", "ignore"])
+async def test_selected_alias_options_follow_the_call_and_share_one_dial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    async def connect(host: str, **kwargs: object) -> _MockConn:
+        seen.append((host, kwargs))
+        return _MockConn()
+
+    monkeypatch.setattr(asyncssh, "connect", connect)
+    (tmp_path / "known_hosts").touch()
+    monkeypatch.setattr(sshpool, "_known_hosts_path", lambda: str(tmp_path / "known_hosts"))
+    cfg = tmp_path / "config"
+    extra = tmp_path / "included"
+    extra.write_text(
+        'Host bo*\n Port\t"2233"\n User "default"\n'
+        'Match originalhost box user alice\n  ProxyJump "via"\n  HostKeyAlias "name"\n'
+    )
+    cfg.write_text(
+        f'Include {extra}\nHost box\n HostName "192.0.2.7"\n'
+        ' Port 1234\n User later\n IdentityFile "/example/key %r %p"\n'
+        " ConnectTimeout 10s\n ForwardAgent yes\n"
+    )
+    settings = Settings(ssh_config=str(cfg), ssh_known_hosts=mode)
+    pool = SshPool(settings=settings, inventory=Inventory(str(cfg), "").load())
+    try:
+        conn = await pool.connect("alice@box")
+        assert await pool.connect("box", user="alice") is conn
+        await pool.connect("box")
+        await pool.connect("box", port=2022, user="alice", jump="hop")
+    finally:
+        await pool.close_all()
+    assert len(seen) == 3 and all(h == "192.0.2.7" for h, _ in seen)
+    for _, opts in seen:
+        assert opts["client_keys"] == [f"/example/key {opts['username']} {opts['port']}"]
+        assert "agent_forwarding" not in opts
+    assert [(o["username"], o["port"], o.get("tunnel")) for _, o in seen] == [
+        ("alice", 2233, "via"),
+        ("default", 2233, None),
+        ("alice", 2022, "hop"),
+    ]
+    assert seen[0][1].get("host_key_alias") == ("name" if mode == "strict" else None)
+
+
+async def test_aliases_with_distinct_keys_never_share_an_unverified_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+
+    async def connect(host: str, **kwargs: object) -> _MockConn:
+        calls.append(kwargs.get("client_keys"))
+        return _MockConn()
+
+    monkeypatch.setattr(asyncssh, "connect", connect)
+    cfg = tmp_path / "config"
+    cfg.write_text(
+        "Host one two\n HostName 192.0.2.5\n"
+        "Match originalhost one\n IdentityFile /example/one\n"
+        "Match originalhost two\n IdentityFile /example/two\n"
+    )
+    pool = SshPool(
+        settings=Settings(ssh_known_hosts="ignore"), inventory=Inventory(str(cfg), "").load()
+    )
+    try:
+        a = await pool.connect("one")
+        assert a is not await pool.connect("two")
+        assert a is await pool.connect("one")
+    finally:
+        await pool.close_all()
+    assert calls == [["/example/one"], ["/example/two"]]
+
+
+@pytest.mark.parametrize("line", ["", " HostName 192.0.2.1\n Port 99999\n"])
+async def test_a_missing_alias_or_invalid_port_cannot_silently_change_the_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    line: str,
+) -> None:
+    cfg = tmp_path / "config"
+    good = "Host box\n HostName 192.0.2.1\n Port 2222\n"
+    cfg.write_text(good)
+    pool = SshPool(
+        settings=Settings(ssh_known_hosts="ignore"), inventory=Inventory(str(cfg), "").load()
+    )
+    dial = AsyncMock(return_value=_MockConn())
+    monkeypatch.setattr(asyncssh, "connect", dial)
+    try:
+        cfg.write_text("Host box\n" + line)
+        with pytest.raises(ValueError, match="alias"):
+            await pool.connect("box")
+        dial.assert_not_called()
+        cfg.write_text(good)
+        await asyncio.wait_for(pool.connect("box"), 3)
+        assert dial.await_count == 1
+        assert dial.await_args and dial.await_args.kwargs["port"] == 2222
+    finally:
+        await pool.close_all()

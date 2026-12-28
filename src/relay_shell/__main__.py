@@ -3,7 +3,7 @@
 Without flags it serves MCP on the configured transport. ``--version`` prints
 the package version before loading settings. Other operator tasks include
 ``--check-config``, ``--verify-deploy``,
-``--verify-audit`` and ``--auth-list`` / ``--auth-approve`` / ``--auth-reject``.
+``--verify-audit`` and OAuth client administration (``--auth-*``).
 
 Transport and all behaviour come from ``RELAY_SHELL_*`` environment variables (see
 ``.env.example``). Logging goes to **stderr** only: the stdio transport owns
@@ -17,9 +17,15 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
+import stat
 import sys
 from pathlib import Path
+from typing import BinaryIO
+
+import anyio
+from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .audit import verify_chain
@@ -27,6 +33,29 @@ from .config import get_settings
 from .notices import config_warnings
 from .server import Relay, build_server, http_transport_kwargs
 from .verifier import Status, verify_deploy
+
+
+def _access_path_only(record: logging.LogRecord) -> bool:
+    """Remove queries before Uvicorn or a parent handler formats the access event."""
+    # Uvicorn 0.58.0 passes the raw request target as the third of five
+    # arguments. Its AccessFormatter also unpacks these fields directly.
+    args = record.args
+    if (
+        record.msg == '%s - "%s %s HTTP/%s" %d'
+        and isinstance(args, tuple)
+        and len(args) == 5
+        and isinstance(args[2], str)
+    ):
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+        return True
+
+    # A changed format could put a query in the message itself. Keep a
+    # visible diagnostic without sending the original to an access formatter.
+    logging.getLogger("relay_shell").log(
+        max(record.levelno, logging.WARNING),
+        "Omitted request details due to an unexpected Uvicorn access log format",
+    )
+    return False
 
 
 def _configure_logging() -> None:
@@ -71,7 +100,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the package version and exit without loading settings. Use alone.",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--check-config",
         action="store_true",
         help=(
@@ -82,7 +112,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "for CI pipelines that bake an image."
         ),
     )
-    parser.add_argument(
+    modes.add_argument(
         "--verify-deploy",
         action="store_true",
         help=(
@@ -113,7 +143,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "image-bake validation."
         ),
     )
-    parser.add_argument(
+    modes.add_argument(
         "--verify-audit",
         action="store_true",
         help=(
@@ -149,7 +179,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "missing/empty log and a broken chain still fail regardless."
         ),
     )
-    parser.add_argument(
+    modes.add_argument(
         "--auth-list",
         action="store_true",
         help=(
@@ -158,13 +188,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "pending until approved."
         ),
     )
-    parser.add_argument(
+    modes.add_argument(
+        "--auth-import-client",
+        nargs=2,
+        metavar=("CLIENT_ID", "FILE"),
+        help=(
+            "Import reviewed local metadata for an HTTPS client ID. "
+            "Requires HTTP, OAuth and separate operator approval. No network lookup."
+        ),
+    )
+    modes.add_argument(
         "--auth-approve",
         metavar="CLIENT_ID",
         default=None,
         help="Approve a pending OAuth client so /authorize will issue it a code.",
     )
-    parser.add_argument(
+    modes.add_argument(
         "--auth-reject",
         metavar="CLIENT_ID",
         default=None,
@@ -354,19 +393,37 @@ def _verify_audit(audit_path: str | None, json_out: bool, segment: bool = False)
 
 
 def _auth_admin(args: argparse.Namespace) -> int:
-    """``--auth-list`` / ``--auth-approve`` / ``--auth-reject``. 0 ok, 2 on any failure."""
-    from .auth.admin import approve_client, list_clients, reject_client
+    """Manage local OAuth registrations. 0 ok, 2 on any failure."""
+    from .auth.admin import approve_client, import_client, list_clients, reject_client
     from .auth.oauth import StoreUnreadableError
 
     try:
-        state_dir = get_settings().auth_state_dir
+        settings = get_settings()
+        state_dir = settings.auth_state_dir
     except Exception as exc:  # noqa: BLE001
         print(f"relay_shell: invalid configuration: {exc}", file=sys.stderr)
         return 2
+    if args.auth_import_client is not None:
+        client_id, filename = args.auth_import_client
+        try:
+            import_client(settings, client_id, Path(filename))
+        except (OSError, ValueError, RecursionError, StoreUnreadableError):
+            # Neither the document nor decoder or filesystem errors are safe to echo.
+            print(
+                "relay_shell: import refused. Check settings, metadata and local state. "
+                "Inspect --auth-list before retrying.",
+                file=sys.stderr,
+            )
+            return 2
+        print("Client pending. Verify the registration with --auth-list before --auth-approve.")
+        return 0
     try:
         if args.auth_approve is not None:
             if not approve_client(state_dir, args.auth_approve):
-                print(f"relay_shell: no such client: {args.auth_approve}", file=sys.stderr)
+                print(
+                    f"relay_shell: no such client or registration expired: {args.auth_approve}",
+                    file=sys.stderr,
+                )
                 return 2
             print(f"approved {args.auth_approve}")
             return 0
@@ -413,7 +470,8 @@ def _install_sigterm_handler() -> None:
     process without raising, which would skip ``relay.sessions.shutdown()``
     and ``relay.ssh.close_all()`` and leave long-running PTY children and
     SSH forwards behind. Re-raising as KeyboardInterrupt threads through
-    the same path Ctrl-C uses.
+    the same path Ctrl-C uses. While serving stdio, the loop instead
+    cancels the transport and its input together.
     """
 
     def _on_sigterm(_signum: int, _frame: object) -> None:
@@ -421,6 +479,63 @@ def _install_sigterm_handler() -> None:
 
     with contextlib.suppress(ValueError):  # main thread only
         signal.signal(signal.SIGTERM, _on_sigterm)
+
+
+async def _feed_stdin(source: int, writer: BinaryIO) -> None:
+    """Pass bytes without interpreting lines or modifying the client's fd flags."""
+    try:
+        os.set_blocking(writer.fileno(), False)
+        while True:
+            await anyio.wait_readable(source)
+            try:
+                data = os.read(source, 65536)
+            except BlockingIOError:
+                continue
+            if not data:
+                return
+            while data:
+                await anyio.wait_writable(writer.fileno())
+                written = writer.write(data)
+                if written:
+                    data = data[written:]
+    finally:
+        # EOF also releases a worker blocked halfway through a line.
+        writer.close()
+
+
+async def _run_stdio(server: MCPServer, relay: Relay | None) -> None:
+    """Cancel the SDK and its input together, then clean up on the serving loop."""
+    loop = asyncio.get_running_loop()
+    try:
+        async with contextlib.AsyncExitStack() as stack, anyio.create_task_group() as group:
+            mode = os.fstat(0).st_mode
+            if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(0):
+                # The SDK reads in a worker thread. Cancelling its awaiter cannot
+                # wake read(2) on the client's pipe. Give it a pipe we can end,
+                # leaving the SDK in charge of JSON-RPC and stdio isolation.
+                source = os.dup(0)
+                stack.callback(os.close, source)
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, "rb", buffering=0):
+                    writer = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+                    inheritable = os.get_inheritable(0)
+                    os.dup2(read_fd, 0, inheritable=False)
+                stack.callback(os.dup2, source, 0, inheritable=inheritable)
+                group.start_soon(_feed_stdin, source, writer)
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                old = signal.getsignal(sig)
+                if old != signal.SIG_IGN:
+                    loop.add_signal_handler(sig, group.cancel_scope.cancel)
+                    stack.callback(signal.signal, sig, old)
+                    stack.callback(loop.remove_signal_handler, sig)
+            try:
+                await server.run_stdio_async()
+            finally:
+                group.cancel_scope.cancel()
+    finally:
+        if relay is not None:
+            await _shutdown(relay)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -446,7 +561,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_audit:
         return _verify_audit(args.audit_path, args.json_out, args.segment)
 
-    if args.auth_list or args.auth_approve is not None or args.auth_reject is not None:
+    if (
+        args.auth_list
+        or args.auth_import_client is not None
+        or args.auth_approve is not None
+        or args.auth_reject is not None
+    ):
         return _auth_admin(args)
 
     if args.check_config:
@@ -473,12 +593,14 @@ def main(argv: list[str] | None = None) -> int:
         settings.policy_mode,
         settings.audit_path,
     )
+    relay: Relay | None = getattr(server, "relay", None)
     exit_code = 0
     try:
         if settings.transport == "http":
+            logging.getLogger("uvicorn.access").addFilter(_access_path_only)
             server.run(transport="streamable-http", **http_transport_kwargs(settings))
         else:
-            server.run(transport="stdio")
+            asyncio.run(_run_stdio(server, relay))
     except KeyboardInterrupt:
         log.info("relay_shell stopped (interrupt)")
     except Exception as exc:  # noqa: BLE001
@@ -488,8 +610,7 @@ def main(argv: list[str] | None = None) -> int:
         # Graceful shutdown: tear down live PTY sessions and the SSH
         # connection cache + forwards so long-running children are reaped
         # instead of waiting on GC / process exit.
-        relay: Relay | None = getattr(server, "relay", None)
-        if relay is not None:
+        if settings.transport == "http" and relay is not None:
             with contextlib.suppress(Exception):
                 asyncio.run(_shutdown(relay))
     return exit_code

@@ -32,6 +32,12 @@ The commands use Ubuntu 24.04 and CPython 3.12. On Ubuntu 26.04, use `python3.14
 contains yet. To run the release, add `git checkout v0.7.0` after the first line. Read the
 [changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md) before you choose.
 
+<span class="rs-unreleased">Not in v0.7.0</span> The locks on `main` use
+`python-dotenv` 1.2.5. The release pins 1.2.4. Check the
+[advisory and affected uses](release-trust.md#dependency-review-2026-12-28).
+Record `git rev-parse HEAD` in the checkout used to install the package.
+The package version alone cannot identify an unreleased checkout.
+
 ```bash
 git clone https://github.com/rmednitzer/relay-shell.git && cd relay-shell
 python3.12 -m venv .venv
@@ -94,6 +100,11 @@ Any process that can reach this unauthenticated listener has the relay's authori
 on a trusted host. Read [network edge](deployment.md#4-network-edge-http-transport) before you
 expose a service.
 
+<span class="rs-unreleased">Not in v0.7.0</span> On unauthenticated loopback
+HTTP the MCP route checks `Host` and, when present, `Origin`. If a local client
+is refused, check the exact address and port it sends. Keep the listener
+on loopback while diagnosing the failure.
+
 ## 4. Verify
 
 1. Call [`server_info`](tools.md#server_info) through the client. Check the version, the policy
@@ -101,6 +112,11 @@ expose a service.
 2. Call `shell_exec(command="df -h")`. The result starts with `[exit 0]`.
 3. Call [`audit_tail`](tools.md#audit_tail). Both calls are in the log. The record for `df -h`
    has the command, the exit code and the hash of the output, but not the output.
+
+<span class="rs-unreleased">Not in v0.7.0</span> For HTTP, inspect
+`protocol_version` and `http_legacy_sessions` on that `server_info` response.
+A successful connection alone does not establish that the client can
+[cancel a running call](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record).
 
 ## Next steps
 

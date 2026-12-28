@@ -6,13 +6,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from relay_shell.__main__ import main
 from relay_shell.config import Settings, get_settings
 from relay_shell.inventory import Inventory
 from relay_shell.policy import Policy, Tier
-from relay_shell.server import build_server
+from relay_shell.server import build_server, http_transport_kwargs
 
 
 def _text(result: Any) -> str:
@@ -72,6 +73,82 @@ async def test_the_cap_covers_session_input_too(settings: Settings) -> None:
         assert out.startswith("[DENIED")
     finally:
         await mcp.call_tool("session_kill", {"session_id": sid})
+
+
+@pytest.mark.parametrize(
+    "host", ["²", "bad.example.org\x00", "1" * 5000], ids=["digit", "nul", "long"]
+)
+@pytest.mark.parametrize("where", ["host", "jump", "scan", "destination"])
+async def test_malformed_ssh_host_is_audited_before_any_dial(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, host: str, where: str
+) -> None:
+    async def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("invalid host reached the network or command executor")
+
+    monkeypatch.setattr("asyncssh.connect", unexpected)
+    monkeypatch.setattr("relay_shell.server.run_command", unexpected)
+    calls = {
+        "host": ("ssh_exec", {"host": host, "command": "true"}),
+        "jump": ("ssh_exec", {"host": "example.org", "jump": host, "command": "true"}),
+        "scan": ("ssh_keyscan", {"hosts": host}),
+        "destination": ("ssh_forward", {"host": "example.org", "spec": f"L:0:{host}:80"}),
+    }
+    tool, args = calls[where]
+    mcp = build_server(settings)
+    result = await mcp.call_tool(tool, args)
+    assert result.is_error and _text(result).startswith("[ERROR")
+    (record,) = _audit(settings)
+    assert record["tool"] == tool and record["exit_code"] is None
+    assert mcp.relay.ssh.forward_count() == 0
+
+
+async def test_malformed_host_does_not_hide_a_later_deny(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("deny must run before the tool")
+
+    monkeypatch.setattr("relay_shell.server.run_command", unexpected)
+    mcp = build_server(settings.model_copy(update={"policy_deny": r"127\.0\.0\.1"}))
+    result = await mcp.call_tool("ssh_keyscan", {"hosts": "²,2130706433"})
+    assert result.is_error and _text(result).startswith("[DENIED")
+    (record,) = _audit(settings)
+    assert record["tool"] == "ssh_keyscan" and record["denied"]
+
+
+def test_ip_probe_keeps_numeric_near_misses_and_never_raises() -> None:
+    from relay_shell.server import _canonical_ips
+
+    for bad in ("²", "host.example.org\x00", "host.example.org\udcff", "9" * 5000):
+        assert _canonical_ips(bad) == []
+    assert _canonical_ips("65535") == []
+    assert _canonical_ips("000022") == []
+    assert _canonical_ips("65536") == ["0.1.0.0"]
+    assert _canonical_ips("2130706433") == ["127.0.0.1"]
+    assert _canonical_ips("0" * 250 + "17700000001") == ["127.0.0.1"]
+
+
+async def test_scan_and_forward_destination_host_length(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relay_shell.sshpool import SshPool
+
+    calls: list[str] = []
+
+    async def scan(command: str, **kwargs: Any) -> tuple[str, int]:
+        calls.append(command)
+        return "ok", 0
+
+    monkeypatch.setattr("relay_shell.server.run_command", scan)
+    mcp = build_server(settings)
+    host = "a" * 255
+    assert not (await mcp.call_tool("ssh_keyscan", {"hosts": host})).is_error
+    assert (await mcp.call_tool("ssh_keyscan", {"hosts": host + "a"})).is_error
+    assert len(calls) == 1 and host in calls[0]
+    assert SshPool._parse_forward_spec(f"R:0:{host}:80")[2] == host
+    assert SshPool._parse_forward_spec("L:0:café.example.org:80")[2] == "café.example.org"
+    with pytest.raises(ValueError, match="invalid R forward spec"):
+        SshPool._parse_forward_spec(f"R:0:{host}a:80")
 
 
 # --- M5: unauthenticated HTTP off loopback is refused at startup --------------
@@ -171,3 +248,61 @@ async def test_open_mode_ssh_check_is_unchanged_for_any_host(
     monkeypatch.setattr(mcp.relay.ssh, "run", fake_run)  # type: ignore[attr-defined]
     out = _text(await mcp.call_tool("ssh_check", {"hosts": "anything.example"}))
     assert "anything.example: ok" in out
+
+
+@pytest.mark.parametrize(
+    ("bind", "authority"),
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.5.5.5", "127.5.5.5"),
+        ("LOCALHOST", "localhost"),
+        ("[::1]", "[::1]"),
+        ("0:0:0:0:0:0:0:1", "[::1]"),
+        ("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]"),
+    ],
+)
+@pytest.mark.parametrize("port", [80, 8080])
+async def test_loopback_mcp_checks_the_host_and_origin(
+    settings: Settings, bind: str, authority: str, port: int
+) -> None:
+    cfg = settings.model_copy(update={"transport": "http", "http_host": bind, "http_port": port})
+    server = build_server(cfg)
+    options = http_transport_kwargs(cfg)
+    assert options.pop("port") == cfg.http_port
+    assert options["host"] == bind
+    app = server.streamable_http_app(**options)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    if port != 80:
+        authority += f":{cfg.http_port}"
+    origin = "http://" + authority
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-03-26",
+    }
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8080",
+            headers=headers,
+        ) as client,
+    ):
+        for extra in ([], [("Origin", origin)]):
+            good = await client.post("/mcp", headers=[("Host", authority), *extra], json=request)
+            assert good.status_code == 200 and good.json()["result"] == {}
+        for bad, status in (
+            ([("Host", "other.example.org:8080")], 421),
+            ([("Host", authority), ("Host", authority)], 421),
+            ([("Host", authority), ("Origin", "http://other.example.org:8080")], 403),
+            ([("Host", authority), ("Origin", origin), ("Origin", origin)], 403),
+        ):
+            denied = await client.post("/mcp", headers=bad, json=request)
+            assert denied.status_code == status
+
+
+def test_loopback_guard_does_not_change_oauth_or_network_options() -> None:
+    for cfg in (
+        Settings(transport="http", auth_enabled=True, http_host="127.4.3.2"),
+        Settings(transport="http", allow_unauth_network=True, http_host="0.0.0.0"),
+    ):
+        assert "transport_security" not in http_transport_kwargs(cfg)

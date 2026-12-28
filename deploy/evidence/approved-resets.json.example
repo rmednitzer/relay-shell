@@ -1,5 +1,6 @@
 {
   "version": 1,
   "approved_resets": [],
-  "approved_heads": []
+  "approved_heads": [],
+  "approved_epoch_changes": []
 }

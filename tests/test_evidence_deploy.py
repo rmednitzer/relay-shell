@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import configparser
+import gzip
 import importlib.util
+import itertools
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +67,7 @@ def _run_verifier(
         capture_output=True,
         text=True,
         env=env,
+        timeout=15,  # a FIFO in the segment set must never block the verifier
     )
     evidence_file = log_dir / "chain-verification.jsonl"
     evidence = None
@@ -84,6 +90,7 @@ def _run_sync(
     remote_anchor: dict[str, Any] | None = None,
     local_anchor: dict[str, Any] | None = None,
     pull_status: int = 23,
+    pull_stdout: str = "",
     pull_stderr: str = 'rsync: [sender] link_stat "/evidence/latest-anchor.json" failed: '
     "No such file or directory (2)\n"
     "rsync error: some files/attrs were not transferred (code 23)",
@@ -112,6 +119,7 @@ case "$last" in
   */latest-anchor.json)
     # The rollback check pulls the remote anchor into a local temp file.
     if [ -n "${FAKE_REMOTE_ANCHOR:-}" ]; then cp "$FAKE_REMOTE_ANCHOR" "$last"; exit 0; fi
+    [ -z "${FAKE_PULL_STDOUT:-}" ] || printf '%s\n' "$FAKE_PULL_STDOUT"
     [ -z "${FAKE_PULL_STDERR:-}" ] || printf '%s\n' "$FAKE_PULL_STDERR" >&2
     exit "${FAKE_PULL_STATUS:-23}"
     ;;
@@ -133,11 +141,13 @@ esac
     env = {
         **os.environ,
         "RELAY_AUDIT_REMOTE_CHECK": remote_check,
+        "RELAY_AUDIT_APPROVALS": str(tmp_path / "approvals.json"),
         "RELAY_AUDIT_COMPARE_BIN": str(VERIFIER),
         "FAKE_REMOTE_ANCHOR": (
             str(remote_file) if remote_anchor is not None or remote_bytes is not None else ""
         ),
         "FAKE_PULL_STATUS": str(pull_status),
+        "FAKE_PULL_STDOUT": pull_stdout,
         "FAKE_PULL_STDERR": pull_stderr,
         "RELAY_AUDIT_LOG_DIR": str(evidence_dir),
         "RELAY_AUDIT_RSYNC_DEST": "test.invalid:/evidence/",
@@ -213,6 +223,41 @@ def _anchor(seq: int, chain: str = "c" * 64, *, epoch: str | None = _EPOCH) -> d
     return {"valid": True, "latest_seq": seq, "latest_chain": chain, "latest_epoch": epoch}
 
 
+def test_evidence_service_bounds_the_whole_oneshot() -> None:
+    unit = configparser.ConfigParser(interpolation=None)
+    unit.read(SCRIPT.with_name("relay-audit-evidence.service"), encoding="utf-8")
+    service = unit["Service"]
+    assert service["Type"] == "oneshot"
+    # The timer fires hourly with up to five minutes of jitter. Leave recovery
+    # time even if a responsive SSH peer never completes the remote rsync.
+    assert service["TimeoutStartSec"] == "45min"
+    assert service["TimeoutStopSec"] == "30s"
+
+
+@pytest.mark.parametrize(("mode", "steps"), [("pull", 3), ("off", 2)])
+def test_sync_bounds_every_ssh_connection(tmp_path: Path, mode: str, steps: int) -> None:
+    result, log, _ = _run_sync(
+        tmp_path, remote_check=mode, remote_anchor=_anchor(3), local_anchor=_anchor(3)
+    )
+    assert result.returncode == 0, result.stderr
+    calls = _calls(log)
+    assert len(calls) == steps
+    for args in calls:
+        shell = shlex.split(args[args.index("-e") + 1])
+        assert shell[0] == "/usr/bin/ssh"
+        for option in (
+            "ConnectTimeout=30",
+            "ServerAliveInterval=30",
+            "ServerAliveCountMax=3",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            f"UserKnownHostsFile={tmp_path / 'known_hosts'}",
+            "ControlMaster=no",
+            "ControlPath=none",
+        ):
+            assert ("-o", option) in itertools.pairwise(shell)
+
+
 def test_sync_publishes_when_the_local_chain_is_ahead_of_the_remote_one(tmp_path: Path) -> None:
     result, log, count = _run_sync(
         tmp_path,
@@ -262,24 +307,223 @@ def test_sync_accepts_the_same_sequence_with_the_same_chain(tmp_path: Path) -> N
     assert result.returncode == 0, result.stderr
 
 
-def test_sync_does_not_compare_across_chain_epochs(tmp_path: Path) -> None:
-    """An approved genesis reset starts a new epoch at seq 0; the approvals ledger covers it."""
-    result, _log, _count = _run_sync(
+@pytest.mark.parametrize("epoch", ["c" * 64, None])
+def test_sync_refuses_an_unreviewed_epoch_before_copying(tmp_path: Path, epoch: str | None) -> None:
+    # A previous approval is not evidence that this transition was reviewed.
+    result, log, count = _run_sync(
         tmp_path,
         remote_check="pull",
         remote_anchor=_anchor(500, epoch="b" * 64),
-        local_anchor=_anchor(3, epoch="c" * 64),
+        local_anchor={**_anchor(3, epoch=epoch), "approved_historic_resets": 1},
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 4, result.stderr
+    assert "refusing to publish" in result.stderr
+    assert count.read_text(encoding="utf-8").strip() == "1"
+    assert len(_calls(log)) == 1
 
 
-def test_sync_skips_the_check_when_there_is_no_readable_remote_anchor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("side", ["local", "remote"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("valid", False),
+        ("latest_seq", True),
+        ("latest_seq", -1),
+        ("latest_seq", None),
+        ("latest_epoch", "bad"),
+        ("latest_chain", None),
+    ],
+)
+def test_sync_refuses_incomplete_anchor_feedback(
+    tmp_path: Path, side: str, field: str, value: Any
+) -> None:
+    local, remote = _anchor(10), _anchor(1, epoch="b" * 64)
+    (local if side == "local" else remote)[field] = value
     result, _log, count = _run_sync(
-        tmp_path, remote_check="pull", local_anchor=_anchor(5), pull_status=23
+        tmp_path, remote_check="pull", remote_anchor=remote, local_anchor=local
+    )
+    assert result.returncode == 2, result.stderr
+    assert count.read_text(encoding="utf-8").strip() == "1"
+
+
+def test_sync_refuses_duplicate_anchor_fields(tmp_path: Path) -> None:
+    # The first sequence would stop a rollback. A decoder keeping only the
+    # second would instead authorize publication.
+    raw = b'{"latest_seq":20,' + json.dumps(_anchor(5)).encode()[1:]
+    result, _log, count = _run_sync(
+        tmp_path, remote_check="pull", remote_bytes=raw, local_anchor=_anchor(10)
+    )
+    assert result.returncode == 2, result.stderr
+    assert count.read_text().strip() == "1"
+
+
+def _epoch_change() -> dict[str, str]:
+    return {
+        "remote_chain": "1" * 64,
+        "local_epoch": "b" * 64,
+        "approved_at": "2026-02-01T12:00:00+00:00",
+        "reason": "Compared snapshot and reviewed replacement chain.",
+    }
+
+
+def test_duplicate_ledger_fields_are_ambiguous(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_verifier()
+    entry = '{"remote_chain":null,' + json.dumps(_epoch_change())[1:]
+    raw = ('{"version":1,"approved_resets":[],"approved_epoch_changes":[' + entry + "]}").encode()
+    monkeypatch.setattr(mod, "_read_ledger", lambda: raw)
+    assert mod.load_approvals()[-1] is not None
+
+
+def test_only_the_reviewed_epoch_may_replace_the_reviewed_tip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RELAY_AUDIT_LOG_DIR", str(tmp_path))
+    mod = _load_verifier()
+    genesis = _record(0, GENESIS, "2026-02-01T10:00:00+00:00")
+    _write_segment(tmp_path / "audit.jsonl", [genesis])
+    change = {**_epoch_change(), "local_epoch": mod.chain_epoch(genesis)}
+    ledger = {"version": 1, "approved_resets": [], "approved_epoch_changes": [change]}
+    raw = json.dumps(ledger).encode()
+    # Supply the bytes after the ownership check. Parse the real ledger twice.
+    monkeypatch.setattr(mod, "_read_ledger", lambda: raw)
+    assert mod.main() == 0
+    local = json.loads(mod.ANCHOR.read_text(encoding="utf-8"))
+    assert local["latest_epoch"] == change["local_epoch"]
+    assert local["approved_historic_resets"] == 0
+    remote = tmp_path / "remote.json"
+    reviewed = _anchor(500, "1" * 64)
+    remote.write_text(json.dumps(reviewed), encoding="utf-8")
+    assert mod.compare_remote_anchor(str(remote))[0] == 0
+
+    remote.write_text(json.dumps(_anchor(501, "2" * 64)), encoding="utf-8")
+    assert mod.compare_remote_anchor(str(remote))[0] == 4
+    remote.write_text(json.dumps(reviewed), encoding="utf-8")
+    mod.ANCHOR.write_text(json.dumps({**local, "latest_epoch": "d" * 64}), encoding="utf-8")
+    assert mod.compare_remote_anchor(str(remote))[0] == 4
+
+    mod.ANCHOR.write_text(json.dumps(local), encoding="utf-8")
+    raw += b"\n"
+    assert mod.compare_remote_anchor(str(remote))[0] == 4
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        "all",
+        [None],
+        [_epoch_change(), _epoch_change()],
+        [{**_epoch_change(), "remote_chain": "1" * 63}],
+        [{**_epoch_change(), "local_epoch": None}],
+        [{**_epoch_change(), "approved_at": "2026-01-01"}],
+        [{**_epoch_change(), "reason": " "}],
+    ],
+)
+def test_malformed_epoch_approvals_fail_verification(
+    changes: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_verifier()
+    ledger = {"version": 1, "approved_resets": [], "approved_epoch_changes": changes}
+    monkeypatch.setattr(mod, "_read_ledger", lambda: json.dumps(ledger).encode())
+    assert "approved_epoch_changes" in mod.load_approvals()[-1]
+
+
+def test_sync_skips_the_check_only_for_a_successful_empty_pull(tmp_path: Path) -> None:
+    result, log, count = _run_sync(
+        tmp_path,
+        remote_check="pull",
+        local_anchor=_anchor(5),
+        pull_status=0,
+        pull_stdout="Number of files: 0\nNumber of created files: 0",
+        pull_stderr="",
     )
     assert result.returncode == 0, result.stderr
     assert "skipping the rollback check" in result.stderr
     assert count.read_text(encoding="utf-8").strip() == "3"
+    pull, payload, anchor = _calls(log)
+    for option in ("--ignore-missing-args", "--stats"):
+        assert option in pull and option not in payload and option not in anchor
+
+
+@pytest.mark.parametrize(
+    ("status", "stats", "diagnostic"),
+    [
+        (0, "", ""),
+        (0, "Number of files: 1 (reg: 1)", ""),  # skipped oversized source
+        (0, "Number of files: 0\nNumber of files: 1", ""),
+        (0, "Number of files: 0", "read failed"),
+        (
+            23,
+            "Number of files: 0",
+            'rsync: link_stat "anchor" failed: No such file or directory (2)',
+        ),
+        (24, "Number of files: 0", "file vanished"),
+    ],
+)
+def test_sync_refuses_an_ambiguous_first_pull(
+    tmp_path: Path, status: int, stats: str, diagnostic: str
+) -> None:
+    result, _log, count = _run_sync(
+        tmp_path,
+        remote_check="pull",
+        local_anchor=_anchor(5),
+        pull_status=status,
+        pull_stdout=stats,
+        pull_stderr=diagnostic,
+    )
+    assert result.returncode == (status or 2)
+    assert "refusing to publish" in result.stderr
+    assert count.read_text().strip() == "1"
+
+
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="requires rsync")
+def test_first_sync_over_the_rsync_remote_protocol(tmp_path: Path) -> None:
+    # Keep both rsync processes real. Replace only the SSH transport with a local pipe.
+    # On rsync 3.5.0 a missing argument can report both ENOENT and a broken pipe.
+    wrapper = tmp_path / "paired"
+    _executable(
+        wrapper,
+        f"""#!{sys.executable}
+import os, shlex, sys
+args = sys.argv[1:]
+if args[:3] == ["127.0.0.1", "rsync", "--server"]:
+    args = args[2:]
+else:
+    args[args.index("-e") + 1] = shlex.quote(sys.argv[0])
+os.execvp("rsync", ["rsync", *args])
+""",
+    )
+    logs, mirror = tmp_path / "logs", tmp_path / "mirror"
+    logs.mkdir()
+    mirror.mkdir()
+    _write_segment(logs / "audit.jsonl", _chain(2))
+    env = {
+        **os.environ,
+        "RELAY_AUDIT_VERIFY_BIN": str(VERIFIER),
+        "RELAY_AUDIT_COMPARE_BIN": str(VERIFIER),
+        "RELAY_AUDIT_LOG_DIR": str(logs),
+        "RELAY_AUDIT_APPROVALS": str(tmp_path / "no-approvals.json"),
+        "RELAY_AUDIT_RSYNC_BIN": str(wrapper),
+        "RELAY_AUDIT_RSYNC_DEST": f"127.0.0.1:{mirror}/",
+        "RELAY_AUDIT_RSYNC_PATH": "rsync",
+        "RELAY_AUDIT_RSYNC_CHOWN": "",
+        "RELAY_AUDIT_REMOTE_CHECK": "pull",
+    }
+
+    def sync() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(SCRIPT)], env=env, timeout=20, text=True, capture_output=True)
+
+    first = sync()
+    assert first.returncode == 0, first.stderr
+    assert "skipping the rollback check" in first.stderr
+    anchor = mirror / "latest-anchor.json"
+    assert anchor.read_bytes() == (logs / anchor.name).read_bytes()
+    assert (mirror / "audit.jsonl").read_bytes() == (logs / "audit.jsonl").read_bytes()
+    second = sync()
+    assert second.returncode == 0 and "skipping the rollback check" not in second.stderr
+    anchor.write_bytes(b"x" * 65537)
+    before = {p.name: p.read_bytes() for p in mirror.iterdir()}
+    assert sync().returncode == 2
+    assert before == {p.name: p.read_bytes() for p in mirror.iterdir()}
 
 
 def test_sync_fails_closed_on_a_generic_partial_transfer_error(tmp_path: Path) -> None:
@@ -349,17 +593,162 @@ def test_sync_check_can_be_switched_off_for_a_write_only_destination(tmp_path: P
     assert count.read_text(encoding="utf-8").strip() == "2"
 
 
-def test_anchor_comparison_ignores_an_invalid_or_unreadable_remote_anchor(tmp_path: Path) -> None:
-    mod = _VERIFIER_MOD
+def test_anchor_comparison_rejects_an_invalid_or_unreadable_remote_anchor(tmp_path: Path) -> None:
+    mod = _load_verifier()
     local = tmp_path / "latest-anchor.json"
     local.write_text(json.dumps(_anchor(1)), encoding="utf-8")
     mod.ANCHOR = local
     remote = tmp_path / "remote.json"
     remote.write_text(json.dumps({**_anchor(99), "valid": False}), encoding="utf-8")
-    assert mod.compare_remote_anchor(str(remote))[0] == 0
+    assert mod.compare_remote_anchor(str(remote))[0] == 2
     remote.write_text("not json", encoding="utf-8")
     assert mod.compare_remote_anchor(str(remote))[0] == 2
     assert mod.compare_remote_anchor(str(tmp_path / "absent.json"))[0] == 2
+
+
+# --- A24-E2: an unverified segment must stop publication ---
+
+
+@pytest.mark.parametrize("kind", ["live", "rotated", "empty-archive", "prefix"])
+def test_verifier_rejects_a_gap_in_the_chained_region(tmp_path: Path, kind: str) -> None:
+    first, last = _chain(2)
+    _write_segment(tmp_path / "audit.jsonl.2", [first])
+    path = tmp_path / ("audit.jsonl" if kind in {"live", "prefix"} else "audit.jsonl.1")
+    legacy = {"tool": "shell_exec", "ts": last["ts"]}
+    if kind == "empty-archive":
+        path.touch()
+    elif kind == "prefix":
+        _write_segment(path, [legacy, last])
+    else:
+        _write_segment(path, [legacy])
+    if kind in {"rotated", "empty-archive"}:
+        _write_segment(tmp_path / "audit.jsonl", [last])
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None and not evidence["valid"]
+    assert any(error.startswith(f"{path.name}:") for error in evidence["errors"])
+    assert not (tmp_path / "retained-checkpoints.json").exists()
+    assert json.loads((tmp_path / "latest-anchor.json").read_bytes())["valid"] is False
+
+
+@pytest.mark.parametrize("kind", ["live-link", "gzip-link", "dangling", "fifo", "directory"])
+def test_verifier_rejects_linked_or_nonregular_segments(tmp_path: Path, kind: str) -> None:
+    first, last = _chain(2)
+    _write_segment(tmp_path / "audit.jsonl.1", [first])
+    path = tmp_path / ("audit.jsonl.0.gz" if kind == "gzip-link" else "audit.jsonl")
+    target = tmp_path / "other"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        if kind == "live-link":
+            _write_segment(target, [last])
+        elif kind == "gzip-link":
+            target.write_bytes(gzip.compress(json.dumps(last).encode() + b"\n"))
+        path.symlink_to(target)
+
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None and not evidence["valid"]
+    assert any(error.startswith(f"{path.name}: read error") for error in evidence["errors"])
+    assert evidence["records"] == 1  # never read a record through the link
+    assert not (tmp_path / "retained-checkpoints.json").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "no-approvals.json",
+        "retained-checkpoints.json",
+        "retained-checkpoints.tmp",
+        "chain-verification.jsonl",
+        "latest-anchor.json",
+        "latest-anchor.tmp",
+    ],
+)
+def test_verifier_refuses_linked_inputs_and_outputs(tmp_path: Path, name: str) -> None:
+    _write_segment(tmp_path / "audit.jsonl", _chain(2))
+    other = tmp_path / "other"
+    other.write_bytes(b'{"version":1,"approved_resets":[]}\n')
+    expected = other.read_bytes(), other.stat().st_mode
+    (tmp_path / name).symlink_to(other)
+    result, _ = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert (other.read_bytes(), other.stat().st_mode) == expected
+
+
+@pytest.mark.parametrize("name", ["latest-anchor.tmp", "chain-verification.jsonl"])
+def test_verifier_never_truncates_or_appends_through_a_hard_link(tmp_path: Path, name: str) -> None:
+    _write_segment(tmp_path / "audit.jsonl", _chain(2))
+    other = tmp_path / "other"
+    other.write_bytes(b'{"keep":true}\n')
+    (tmp_path / name).hardlink_to(other)
+    result, _ = _run_verifier(tmp_path)
+    assert result.returncode == 1 and "single-link" in result.stderr
+    assert other.read_bytes() == b'{"keep":true}\n'
+
+
+def test_verifier_checks_the_descriptor_even_after_a_name_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, other = tmp_path / "audit.jsonl", tmp_path / "other"
+    _write_segment(path, _chain(1))
+    original = os.open
+
+    def swapped_open(target: Path, flags: int, mode: int) -> int:
+        path.rename(other)
+        path.symlink_to(other)
+        return original(target, flags, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", swapped_open)
+        with pytest.raises(OSError):
+            list(_VERIFIER_MOD.lines(path))
+    assert path.is_symlink()
+
+
+def test_real_verifier_stops_sync_before_any_transfer(tmp_path: Path) -> None:
+    _write_segment(tmp_path / "audit.jsonl.1", _chain(2))
+    _write_segment(tmp_path / "audit.jsonl", [{"tool": "shell_exec"}])
+    rsync = tmp_path / "rsync"
+    marker = tmp_path / "invoked"
+    _executable(rsync, '#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+    result = subprocess.run(
+        [str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={
+            **os.environ,
+            "RELAY_AUDIT_LOG_DIR": str(tmp_path),
+            "RELAY_AUDIT_APPROVALS": str(tmp_path / "no-approvals.json"),
+            "RELAY_AUDIT_VERIFY_BIN": str(VERIFIER),
+            "RELAY_AUDIT_RSYNC_DEST": "test.invalid:/evidence/",
+            "RELAY_AUDIT_RSYNC_BIN": str(rsync),
+            "RELAY_AUDIT_REMOTE_CHECK": "pull",
+            "MARKER": str(marker),
+        },
+    )
+    assert result.returncode == 1 and "no chained audit records" in result.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("fresh", [b"", b'{"ts":"'])
+def test_verifier_accepts_a_legacy_prefix_and_a_freshly_rotated_log(
+    tmp_path: Path, fresh: bytes
+) -> None:
+    rows = [{"tool": "shell_exec"}, *_chain(2)]
+    raw = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+    (tmp_path / "audit.jsonl.1.gz").write_bytes(gzip.compress(raw))
+    (tmp_path / "audit.jsonl").write_bytes(fresh)
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert evidence is not None and evidence["valid"]
+    assert evidence["records"] == 2 and evidence["torn_tails"] == int(bool(fresh))
 
 
 # --- EVID-1: verifier segment ordering + torn-write tolerance ---
@@ -474,6 +863,137 @@ def _chain(count: int, *, start_seq: int = 0, prev: str = GENESIS) -> list[dict[
         rows.append(row)
         prev = row["chain"]
     return rows
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"seq": False},
+        {"seq": -1},
+        {"seq": 0.0},
+        {"prev": "x" * 64},
+        {"ts": "2026-01-01"},
+        {"ts": "0001-01-01T00:00:00+01:00"},
+        {"ts": None},
+        {"args": {"value": float("nan")}},
+    ],
+)
+def test_both_verifiers_reject_invalid_fields_even_when_the_hash_matches(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    from relay_shell.audit import verify_chain
+
+    row = _chain(1)[0] | change
+    row["chain"] = _VERIFIER_MOD.canonical_chain(row["prev"], row)
+    path = tmp_path / "audit.jsonl"
+    _write_segment(path, [row])
+    result, evidence = _run_verifier(tmp_path)
+    local = verify_chain(str(path))
+    assert not local.ok and local.broken_at == 1
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert evidence is not None and not evidence["valid"]
+    assert any("audit.jsonl:1:" in e for e in evidence["errors"])
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"[]",
+        b'{"seq": 0}',
+        b'{"prev": "fixture-only", "chain": 1}',
+        b'{"args": {"x": "fixture-only", "\\u0078": 2}}',
+        b'{"args": {"x": 1e999}}',
+        b'{"args": {"x": "\xff"}}',
+        b'{"args": ' + b"[" * 2000 + b"]" * 2000 + b"}",
+        b'{"args": ' + b"1" * 6000 + b"}",
+    ],
+    ids=["array", "partial", "wrong-type", "duplicate", "overflow", "bytes", "deep", "integer"],
+)
+def test_both_verifiers_reject_damage_before_the_first_chained_record(
+    tmp_path: Path, line: bytes
+) -> None:
+    from relay_shell.audit import verify_chain
+
+    path = tmp_path / "audit.jsonl"
+    _write_segment(path, _chain(2))
+    path.write_bytes(line + b"\n" + path.read_bytes())
+    result, evidence = _run_verifier(tmp_path)
+    local = verify_chain(str(path))
+    assert not local.ok and local.broken_at == 1
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert evidence is not None and not evidence["valid"] and evidence["records"] == 2
+    assert evidence["errors"][0].startswith("audit.jsonl:1:")
+    assert "fixture-only" not in local.reason + result.stderr + json.dumps(evidence)
+
+
+@pytest.mark.parametrize(
+    "line", [b'{"tool":\n', b'{"tool": "\xff"}\n', b'{"tool": "\xff"}', b'{"tool": @}']
+)
+def test_a_complete_bad_last_line_is_not_an_append_in_progress(tmp_path: Path, line: bytes) -> None:
+    path = tmp_path / "audit.jsonl"
+    _write_segment(path, _chain(1))
+    with path.open("ab") as handle:
+        handle.write(line)
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1
+    assert evidence is not None and not evidence["valid"] and evidence["torn_tails"] == 0
+    assert evidence["errors"][0].startswith("audit.jsonl:2:")
+
+
+@pytest.mark.parametrize("ascii_only", [True, False])
+def test_live_append_can_end_inside_any_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ascii_only: bool
+) -> None:
+    first, second = _chain(2)
+    second["args"] = {"x": ['雪🌲\\"\x01', -2.35e-20, True, False, None, {}]}
+    second["chain"] = _VERIFIER_MOD.canonical_chain(second["prev"], second)
+    encoded = json.dumps(second, ensure_ascii=ascii_only).encode()
+    before = json.dumps(first).encode() + b"\n"
+    pieces = [before, b""]
+    monkeypatch.setattr(_VERIFIER_MOD, "lines", lambda _: iter(pieces))
+    for stop in range(1, len(encoded)):
+        pieces[1] = encoded[:stop]
+        *_, torn, errors = _VERIFIER_MOD.verify_segment(tmp_path / "audit.jsonl")
+        assert torn and not errors, (stop, errors)
+
+
+@pytest.mark.parametrize(("depth", "valid"), [(512, True), (513, False)])
+def test_record_depth_limit_includes_the_top_level_object(
+    tmp_path: Path, depth: int, valid: bool
+) -> None:
+    from relay_shell.audit import verify_chain
+
+    path = tmp_path / "audit.jsonl"
+    _write_segment(path, _chain(1))
+    prefix = b'{"args":' + b"[" * (depth - 1) + b"0" + b"]" * (depth - 1) + b"}\n"
+    path.write_bytes(prefix + path.read_bytes())
+    result, evidence = _run_verifier(tmp_path)
+    assert verify_chain(str(path)).ok is valid
+    assert result.returncode == (0 if valid else 1)
+    assert evidence is not None and evidence["valid"] is valid
+
+
+def test_broken_compressed_segment_reports_the_failure(tmp_path: Path) -> None:
+    # A gzip header followed by a reserved DEFLATE block type.
+    (tmp_path / "audit.jsonl.1.gz").write_bytes(b"\x1f\x8b\x08" + bytes(7) + b"\x07")
+    result, evidence = _run_verifier(tmp_path)
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert evidence is not None and not evidence["valid"]
+    assert "audit.jsonl.1.gz: read error" in evidence["errors"][0]
+
+
+def test_both_verifiers_still_accept_legacy_objects_and_valid_numbers(tmp_path: Path) -> None:
+    from relay_shell.audit import verify_chain
+
+    path = tmp_path / "audit.jsonl"
+    row = _chain(1)[0] | {"args": {"duration": 0.25, "nested": {"seq": True}}}
+    row["chain"] = _VERIFIER_MOD.canonical_chain(GENESIS, row)
+    _write_segment(path, [{"tool": "old"}, row], trailing_newline=False)
+    result, evidence = _run_verifier(tmp_path)
+    local = verify_chain(str(path))
+    assert local.ok and local.anchored and local.records == 1
+    assert result.returncode == 0
+    assert evidence is not None and evidence["valid"] and evidence["records"] == 1
 
 
 def _rotated_history(log_dir: Path, segments: int = 4) -> list[list[dict[str, Any]]]:

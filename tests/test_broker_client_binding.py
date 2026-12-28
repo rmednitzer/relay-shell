@@ -106,8 +106,9 @@ async def test_second_client_cannot_ride_the_first_clients_confirmation(
     assert victim.exists(), "another client must not execute on Alice's confirmation"
 
     # Bob cannot arm Alice's token either.
-    r3 = _text((await mcp.call_tool("operation_confirm", {"token": token})).content)
-    assert "invalid or expired" in r3
+    rejected = await mcp.call_tool("operation_confirm", {"token": token})
+    assert "invalid or expired" in _text(rejected.content)
+    assert rejected.is_error
 
     # Alice's armed token still works for Alice.
     who["client"] = "alice"

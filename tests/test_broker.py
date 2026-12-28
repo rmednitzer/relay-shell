@@ -196,8 +196,9 @@ async def test_on_bad_token_rechallenges(tmp_path: Path) -> None:
     mcp = build_server(cfg)
     cmd = "rm -rf /tmp/relay-nope-xyz"
     _text((await mcp.call_tool("shell_exec", {"command": cmd})).content)  # plan
-    r = _text((await mcp.call_tool("operation_confirm", {"token": "bogus-token"})).content)
-    assert "invalid or expired" in r
+    result = await mcp.call_tool("operation_confirm", {"token": "bogus-token"})
+    assert _text(result.content) == "[invalid or expired confirmation token]"
+    assert result.is_error
     # Still gated: an unarmed op is re-challenged.
     again = _text((await mcp.call_tool("shell_exec", {"command": cmd})).content)
     assert "CONFIRM REQUIRED" in again
@@ -215,8 +216,32 @@ async def test_on_non_tier3_is_unaffected(tmp_path: Path) -> None:
 async def test_operation_confirm_disabled_reports(settings: Settings) -> None:
     # Broker off: operation_confirm reports disabled and changes nothing.
     mcp = build_server(settings)
-    r = _text((await mcp.call_tool("operation_confirm", {"token": "x"})).content)
-    assert "disabled" in r
+    result = await mcp.call_tool("operation_confirm", {"token": "x"})
+    assert "disabled" in _text(result.content)
+    assert result.is_error
+
+
+async def test_expired_and_successful_arms_match_their_metrics(tmp_path: Path) -> None:
+    mcp = build_server(_on_settings(tmp_path))
+    clock = _Clock()
+    broker = mcp.relay.broker = ConfirmationBroker(ttl=30, clock=clock)
+    expired = broker.plan("shell_exec", "first")
+    clock.advance(31)
+    rejected = await mcp.call_tool("operation_confirm", {"token": expired.token})
+    assert rejected.is_error and "invalid or expired" in _text(rejected.content)
+    assert not broker.consume("shell_exec", "first")
+    current = broker.plan("shell_exec", "second")
+    for _ in range(2):  # re-arming a live token is idempotent
+        armed = await mcp.call_tool("operation_confirm", {"token": current.token})
+        assert not armed.is_error and _text(armed.content).startswith("[armed:")
+    assert broker.consume("shell_exec", "second")
+    assert not broker.consume("shell_exec", "second")
+    counters = mcp.relay.metrics.snapshot_counters()["relay_shell_tool_calls_total"]
+    assert {
+        dict(labels)["outcome"]: count
+        for labels, count in counters.items()
+        if dict(labels)["tool"] == "operation_confirm"
+    } == {"error": 1, "ok": 2}
 
 
 async def test_raw_token_never_written_to_audit(tmp_path: Path) -> None:

@@ -272,3 +272,100 @@ transfer does not cover the start of the SFTP client (A24-S5). If the server clo
 it received the command but before it answered, the call reports a refused session, although the
 command may have run (A24-S10). Aborting an SFTP channel uses an internal attribute of asyncssh
 2.25.0. The transfer tests fail if an update changes it.
+
+**2026-12-27** <span class="rs-unreleased">Not in v0.7.0</span> The transfer deadline now includes SFTP startup
+([ADR 0018](0018-failure-output-and-unknown-outcomes.md#transfers-and-late-replies-2026-12-27)).
+The limit on unanswered channel requests still applies.
+
+**2026-12-27** <span class="rs-unreleased">Not in v0.7.0</span> A lost command reply on a closed channel now
+reports an unknown outcome
+([ADR 0018](0018-failure-output-and-unknown-outcomes.md#lost-ssh-command-replies-2026-12-27)).
+
+## Local signals after the shell exits (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-R2 extends SC-6 to local one-shot calls and to a signal sent
+without closing a PTY. The shell can exit while a child keeps the output pipe or the
+terminal open (CS-31). The event loop reaps the shell, so looking up its group by
+its PID fails. The relay then misses the requested signal (UCA-18, omitted), leaving
+work running after a timeout or cancellation (H-1, H-3 → L-1, L-2, L-3).
+
+**SC-15.** Use the group ID established by `start_new_session=True` at spawn.
+The client supplies no group ID. Send the requested signal to that group, including
+on `session_kill(close=false)`. For one-shot calls send SIGKILL only on timeout or
+cancellation. Keep the existing close grace period. A signal is a discrete action.
+An exit status describes the leader alone.
+
+An unrelated group must never be selected by looking up a recycled PID (UCA-19,
+wrong target). Check for the group at terminal EOF and retire its ID once the
+kernel reports it gone. A numeric ID could be reused before the check. POSIX
+offers no stable handle here.
+Delivery is best effort, and a process which changed groups is outside this control
+(CS-5). Inspect remaining work before retrying. No new privileges or output are
+needed. `tests/test_http_cancel.py::test_stop_reaches_the_group_after_its_leader_exits`
+checks the three stop paths with a live child and a reaped leader.
+`tests/test_sessions.py::test_an_observed_empty_group_is_never_signalled_again`
+checks that a later request and final cleanup both leave a retired ID alone.
+
+### 2026-12-27 — Forwards after a disconnect (A24-S7)
+
+A client deciding whether to reuse or open a forward needs the current state of
+the SSH connection. A stale list can direct it to a port a different listener
+now uses. Stale handles can also occupy every slot (L-2, H-2, UCA-16).
+For SC-12 and SC-13, use the closed signal of the connection that owns the
+listener. A replacement for the same host says nothing about that connection.
+
+AsyncSSH 2.25.0 closes its listeners during connection cleanup before it reports
+the connection closed. Discard the handle and release its pin once, before
+listing, counting or reserving a slot. Check again when a listener opens so a
+late reply cannot publish a forward already lost. Leave other connections and
+explicit closes alone. Exercise all three forward kinds, a full pool and a late
+open in `tests/test_ssh_channels.py`.
+
+A broken link can go undetected until keepalives fail. A list is a snapshot,
+and does not prove that the destination is available. Check the endpoint
+before opening a new forward. There is no automatic retry. Reverting leaves
+stale handles for the operator to close by id.
+
+### 2026-12-27 · Blocked local input and split output (A24-S6)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The client controls when to send and receive. The
+program controls when to read, and a descendant can keep the PTY open.
+The relay can observe the bytes the terminal takes. It cannot tell which
+operations ran. Apply the server's default timeout, capped at its maximum,
+to waiting behind another writer and to writing the local input together.
+
+- L-2 and H-3. UCA-20 and CS-20, a session that never reads holds the writer
+  indefinitely and delays later input. SC-16 requires one deadline for both
+  waits. End the wait, remove the writable callback and release the lock.
+  A timeout does not close a session or terminate a running command.
+- L-1 and H-1. UCA-21 and CS-21, a stale success or a silent retry after a
+  partial write duplicates an operation. SC-17 requires an error, keeping
+  only the accepted prefix in the line model and no replay. Preserve prompt
+  handling for the accepted bytes. Inspect the session before sending more.
+- UCA-22 and CS-22, a client acts on damaged output because a read ended in
+  the middle of a character. SC-18 keeps an incomplete UTF-8 suffix inside
+  the same bounded ring until more data or EOF. Return a replacement for
+  malformed bytes. Check split positions, byte caps and EOF. A ring overflow
+  can still drop data and a program can still print misleading text.
+
+The tests use a real blocked terminal and staged local and SSH output.
+Rollback restores unbounded local waits and can lose a split character.
+Closing a session cannot undo a prefix already received by its program.
+
+## Stdio termination (2026-12-27, A24-R6)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The supervisor sends SIGTERM to stop the local relay. A client
+can still hold its input open, even halfway through a frame. Logging that the
+server stopped does not prove that the process exited. The SDK reads lines in a
+worker thread that the interpreter joins on exit. Closing the event loop first
+also leaves session and SSH cleanup on the wrong loop.
+
+L-1/L-2 → H-1/H-3 → UCA-1/UCA-4 → SC-1/SC-3/SC-4. Treat an unresponsive writer
+as a denial-of-service risk. Cancel the transport and interrupt the pipe read
+together, keep the SDK's isolation of the wire from child processes, then run
+cleanup on the serving loop. Do not treat a partial request as a new command at
+shutdown. The entrypoint tests keep the input open over one signal, check that
+a PTY child has gone and cover normal EOF. They use exit status and process
+state as feedback. This does not bound a blocked output consumer, a hung
+kernel operation or remote effects. Check the surviving processes and remote
+state before restarting or replaying a command.

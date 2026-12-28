@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import patterns
-from .binding import REFERENCE_PARSE_LIMIT, ScriptSources, scan_code
+from .binding import REFERENCE_PARSE_LIMIT, CodeScan, ScriptSources, scan_code
 from .shellsyntax import logical_text as _strip_line_continuations
 from .util import quoted_name
 
@@ -144,12 +144,37 @@ def _named(what: str, names: list[str]) -> str:
     return f"{what} ({shown}{more})"
 
 
+def _powershell_lines(text: str) -> str:
+    """An additional view for PowerShell. Pairs of backticks quote each other."""
+    if "`\n" not in text and "`\r\n" not in text:
+        return text
+    return re.sub(
+        r"(?<!`)(`+)\r?\n",
+        lambda m: m[1][:-1] if len(m[1]) % 2 else m[0],
+        text,
+    )
+
+
+def _command_strings(found: CodeScan, commands: dict[str, None] | None) -> list[str]:
+    """Reuse the bounded scan. A command string has its own quotes and line breaks."""
+    reasons: list[str] = []
+    for code, powershell in found.commands:
+        text = _powershell_lines(code) if powershell else _strip_line_continuations(code)
+        if commands is not None:
+            if text in commands:
+                continue
+            commands[text] = None
+        reasons += patterns.opaque_matches(text)
+    return reasons
+
+
 def opaque_reasons(
     text: str,
     *,
     resolved: frozenset[str] = frozenset(),
     references: bool = True,
     also: tuple[str, ...] = (),
+    commands: dict[str, None] | None = None,
 ) -> list[str]:
     """Why ``text`` runs code its words do not show, or ``[]``.
 
@@ -165,6 +190,7 @@ def opaque_reasons(
             found = scan_code(text)
             refs, complete = list(found.refs), found.complete
             reasons += found.reasons
+            reasons += _command_strings(found, commands)
         except Exception:  # noqa: BLE001 - a parse failure must not fail the call
             refs, complete = [], False
         if not complete:
@@ -175,7 +201,7 @@ def opaque_reasons(
     return reasons
 
 
-def _script_reasons(texts: tuple[str, ...]) -> list[str]:
+def _script_reasons(texts: tuple[str, ...], commands: dict[str, None]) -> list[str]:
     """Why the scripts the relay read run code their text does not show (ADR 0022).
 
     A script's own hidden code is named as for a command; the scripts and programs it runs
@@ -197,12 +223,19 @@ def _script_reasons(texts: tuple[str, ...]) -> list[str]:
             continue
         reasons += found.reasons
         nested += found.refs
+        reasons += _command_strings(found, commands)
     if nested:
         reasons.append(_named("a script or program its scripts run", list(dict.fromkeys(nested))))
     return reasons
 
 
-def assess(tool: str, command: str = "", *, scripts: ScriptSources | None = None) -> Assessment:
+def assess(
+    tool: str,
+    command: str = "",
+    *,
+    scripts: ScriptSources | None = None,
+    _deny_views: dict[str, None] | None = None,
+) -> Assessment:
     """Best-effort tier for ``tool`` given an optional command string, with its basis.
 
     It is a regex heuristic over the command text, not a parse of the shell language.
@@ -216,14 +249,38 @@ def assess(tool: str, command: str = "", *, scripts: ScriptSources | None = None
     command = command or ""
     scripts = scripts or ScriptSources()
     opaque: tuple[str, ...] = ()
+    commands: dict[str, None] = {}
+    logical = _strip_line_continuations(command)
     if tool in _COMMAND_TOOLS:
-        reasons = opaque_reasons(command, resolved=scripts.resolved, also=scripts.unread)
+        reasons = opaque_reasons(
+            command, resolved=scripts.resolved, also=scripts.unread, commands=commands
+        )
+        if _deny_views is not None:
+            # Snapshot only command input. Never turn files read for tier
+            # classification into a deny-list oracle or put code in Assessment.
+            if logical != command:
+                _deny_views[logical] = None
+            _deny_views.update(commands)
         reasons += scripts.reasons
-        reasons += _script_reasons(scripts.texts)
+        reasons += _script_reasons(scripts.texts, commands)
+        if tool in {"ssh_exec", "ssh_spawn", "ssh_fanout", "session_send"}:
+            # The remote or interactive shell can be PowerShell. Keep the original view.
+            other = _powershell_lines(command)
+            if other != command and _deny_views is not None:
+                _deny_views[other] = None
+            if other != command and other not in commands:
+                commands[other] = None
+                reasons += patterns.opaque_matches(other)
         opaque = tuple(dict.fromkeys(reasons))
     # Each text on its own: a quote left open in one must not change how the next reads.
-    text = "\n".join(_strip_line_continuations(part) for part in (command, *scripts.texts))
+    text = "\n".join((logical, *map(_strip_line_continuations, scripts.texts)))
     tier, basis = _assess_text(tool, text)
+    for code in commands:
+        if tier == Tier.IRREVERSIBLE:
+            break
+        candidate, why = _assess_text(tool, code)
+        if candidate > tier:
+            tier, basis = candidate, why
     return Assessment(tier, basis, opaque)
 
 
@@ -275,9 +332,12 @@ class Policy:
         deny: str = "",
         allow: str = "",
         opaque_tier: Tier = Tier.STATEFUL,
+        *,
+        deny_logical: bool = False,
     ) -> None:
         self.mode = mode
         self._deny = re.compile(deny) if deny else None
+        self._deny_logical = deny_logical
         self._allow = re.compile(allow) if allow else None
         self.opaque_tier = opaque_tier
 
@@ -285,6 +345,26 @@ class Policy:
     def restricts(self) -> bool:
         """Whether any call can be refused for its text (ADR 0013: by default none is)."""
         return self.mode != "open" or self._deny is not None
+
+    def _rating(
+        self,
+        tool: str,
+        command: str,
+        min_tier: Tier,
+        scripts: ScriptSources | None,
+        opaque: tuple[str, ...],
+        deny_views: dict[str, None] | None,
+    ) -> tuple[Tier, str]:
+        assessment = assess(tool, command, scripts=scripts, _deny_views=deny_views)
+        tier = max(assessment.tier, min_tier)
+        basis = assessment.basis
+        if min_tier > assessment.tier:
+            basis = "raised by the tool (a target the command text does not show)"
+        reasons = tuple(dict.fromkeys((*opaque, *assessment.opaque)))
+        if reasons and self.opaque_tier > tier:
+            tier = self.opaque_tier
+            basis = f"{BASIS_OPAQUE}: {'; '.join(reasons)}"
+        return tier, basis
 
     def check(
         self,
@@ -294,23 +374,32 @@ class Policy:
         *,
         scripts: ScriptSources | None = None,
         opaque: tuple[str, ...] = (),
+        also: tuple[str, ...] = (),
     ) -> PolicyDecision:
         """Admit or refuse. ``min_tier`` raises the tier a caller knows is warranted
         but the text cannot show (for example a probe of a host outside the inventory).
         ``scripts`` is the text of local scripts the command runs; ``opaque`` adds reasons
-        the tool knows its input is code the classifier cannot read (a python script)."""
-        assessment = assess(tool, command, scripts=scripts)
-        tier = max(assessment.tier, min_tier)
-        basis = assessment.basis
-        if min_tier > assessment.tier:
-            basis = "raised by the tool (a target the command text does not show)"
-        reasons = tuple(dict.fromkeys((*opaque, *assessment.opaque)))
-        if reasons and self.opaque_tier > tier:
-            tier = self.opaque_tier
-            basis = f"{BASIS_OPAQUE}: {'; '.join(reasons)}"
-        probe = f"{tool} {command}".strip()
+        the tool knows its input is code the classifier cannot read (a python script).
+        ``also`` gives other possible readings of interactive input. Check each separately:
+        a quote or an allow match in one must not change the decision for another.
+        """
+        deny = self._deny
+        views: dict[str, None] | None = {} if deny is not None and self._deny_logical else None
+        tier, basis = self._rating(tool, command, min_tier, scripts, opaque, views)
+        probes = [(tier, f"{tool} {command}".strip())]
+        for text in dict.fromkeys(also):
+            if text == command:
+                continue
+            other, why = self._rating(tool, text, min_tier, None, (), views)
+            probes.append((other, f"{tool} {text}".strip()))
+            if other > tier:
+                tier, basis = other, why
 
-        if self._deny is not None and self._deny.search(probe):
+        # Additional deny views cannot authorize the enclosing call.
+        if deny is not None and (
+            any(deny.search(probe) for _, probe in probes)
+            or (views and any(deny.search(f"{tool} {view}".strip()) for view in views))
+        ):
             return PolicyDecision(False, tier, "matched RELAY_SHELL_POLICY_DENY", basis)
 
         if self.mode == "readonly" and tier != Tier.READ_ONLY:
@@ -319,7 +408,10 @@ class Policy:
             )
 
         if self.mode == "guarded" and tier >= Tier.STATEFUL:
-            if self._allow is not None and self._allow.search(probe):
+            allow = self._allow
+            if allow is not None and all(
+                allow.search(probe) for level, probe in probes if level >= Tier.STATEFUL
+            ):
                 return PolicyDecision(
                     True, tier, "guarded: allowed by RELAY_SHELL_POLICY_ALLOW", basis
                 )

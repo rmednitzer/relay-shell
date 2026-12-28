@@ -83,3 +83,48 @@ type safety, and how much transport/auth code we own versus delegate.
   behaviour, weaker error semantics than `asyncssh`.
 - `paramiko`: synchronous core; bridging to async for PTY/forwarding is more
   code and more failure modes than `asyncssh`.
+
+## 2026-12-28 · Unauthenticated loopback HTTP (A24-A2)
+
+<span class="rs-unreleased">Not in v0.7.0</span> The relay recognizes the full IPv4 loopback range,
+local IPv6 and case variants of `localhost`. The pinned SDK 2.4.0
+activates automatic header checks for three literal bind strings. A
+browser can send requests to local services. L-HTTP is unintended
+execution. H-HTTP is an unauthenticated MCP route that trusts the
+wrong authority. UCA-A2 is omitting the Host and Origin checks when
+the operator selects another accepted spelling. CS-A2 is a stale
+assumption that a loopback listener itself authenticates requests.
+
+SC-A2. Pass the SDK an explicit loopback allowlist before serving
+unauthenticated MCP requests. Keep the usual loopback names and the
+configured literal. Test a valid ping, foreign and duplicate headers,
+and a request without Origin through the ASGI application. Exercise
+the same transport options that the CLI passes at startup. Check
+that an OAuth-enabled edge and explicit network override retain their
+configuration. A header check is per request, so duration does not
+apply. It cannot authenticate native clients or protect custom health
+routes. Keep the edge restrictions in place. If an upstream proxy
+sends the wrong host, correct it before routing traffic. During a
+rollback use a standard loopback bind and restrict reachability.
+
+## Implementation note, 2026-12-28 · OAuth callbacks
+
+<span class="rs-unreleased">Not in v0.7.0</span> The SDK asks the registered client to select a redirect
+URI on authorization, including when it constructs an error response.
+An HTTP callback outside loopback can expose the code to a network observer.
+A native client using a loopback IP may need a port chosen by the OS
+([RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)).
+Only the port may vary, only for that literal IP and only at authorization.
+
+The provider refuses ineligible callbacks on registration and selection.
+The SDK compares the submitted URL to the one stored in the authorization
+code at exchange, including the port. The provider also checks this binding.
+Both operate on the URL the SDK has parsed. A mismatch must yield no tokens.
+The in-process HTTP tests in `tests/test_oauth_resource.py` exercise those
+three decisions, including an error response and a second port at exchange.
+
+This exception does not authenticate the native application or the user.
+The lack of user login on the authorization route remains material for a
+public client. Review the [residual risk](../auth.md#residual-approval-gates-the-client-not-each-authorization)
+and the edge allowlist before admitting a client. Restoring older code does
+not revoke credentials already issued.

@@ -161,7 +161,15 @@ def rehearse(python: str, output: Path) -> None:
         run([executable, "-c", "import relay_shell.server"], checkout, env)
 
         names = {item["name"].lower().replace("_", "-") for item in sbom["components"]}
-        if not {"relay-shell", "mcp", "asyncssh"} <= names or names & {
+        project = sbom["metadata"]["component"]
+        if (
+            project["type"] != "application"
+            or project["name"].lower().replace("_", "-") != "relay-shell"
+            or not project["bom-ref"]
+            or "relay-shell" in names
+        ):
+            raise ValueError("SBOM root identity mismatch")
+        if not {"mcp", "asyncssh"} <= names or names & {
             "pytest",
             "twine",
             "cyclonedx-bom",
@@ -177,7 +185,7 @@ def rehearse(python: str, output: Path) -> None:
             "python": target_version,
             "bootstrap_pip": bootstrap_pip,
             "artifacts": {p.name: digest(p) for p in files},
-            "runtime_components": len(names),
+            "runtime_components": len(names) + 1,
             "restored_files": len(expected),
             "dependency_failure_detected": True,
             "complete_restore_identical": True,

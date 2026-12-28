@@ -177,6 +177,18 @@
       ],
       dependencyDashboardCategory: 'CI and validation',
     },
+    {
+      description: 'Require review for actions used only in privileged release jobs.',
+      matchManagers: ['github-actions'],
+      matchPackageNames: [
+        'actions/attest-build-provenance',
+        'actions/download-artifact',
+        'pypa/gh-action-pypi-publish',
+      ],
+      groupName: 'release actions',
+      automerge: false,
+      platformAutomerge: false,
+    },
   ],
   customManagers: [
     {

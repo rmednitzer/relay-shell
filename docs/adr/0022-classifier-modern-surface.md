@@ -468,3 +468,40 @@ tier: the strings of the test suite, the commands in the documentation and 699 s
 
 Residual: the patterns join lines as a POSIX shell does. A quoted command string, which a second
 shell reads, and text for PowerShell follow other rules, as before (A24-C7).
+
+### 2026-12-28 · Command strings (A24-C7)
+
+<span class="rs-unreleased">Not in v0.7.0</span> If the outer shell passes a quoted string to
+a second shell, joining lines only for the outer one can give too low a
+tier. The reference scan already reads these programs under its depth
+and character limits. Keep them for the patterns, including those in a
+local script already read. Check each for hidden code. Use the highest
+tier, keeping the original basis on ties. Do not fetch further scripts.
+
+For an explicit PowerShell `-Command` and for remote and session input,
+also check lines joined at an odd number of trailing backticks. The
+remote shell is unknown. This conservative view can flag data inside
+quotes or comments and does not parse PowerShell or decode programs.
+Normal deny and allow expressions still see the original policy text.
+Review raised tiers before relying on guarded mode or confirmation.
+The existing opaque floor covers a parse stopped at its bound. See
+`tests/test_patterns.py` and `tests/test_binding_syntax.py`.
+
+### 2026-12-28 · Shell program input (A24-C9)
+
+<span class="rs-unreleased">Not in v0.7.0</span> When the shell reader identifies a program supplied
+by another command, omitting a reason can let it run below the requested
+opaque tier. Report `a program read from standard input` for input from
+another descriptor, an expansion in a here-string, a substitution in an
+unquoted here-document, a function or substitution with unknown input,
+or a runner that can supply the program. A shell inside a command string
+can inherit the same input. Also keep this reason when a command can
+consume part of the separate `stdin` argument before the shell sees it.
+
+An ordinary shell with no indication of hidden input still has no such
+reason. Files, process substitutions and pipes keep their existing checks.
+A conservative result can include text a shell would leave literal, for
+example a dollar sign in a here-string. The reader cannot infer every
+program an interpreter may obtain. Use operating system restrictions for
+commands that must never run. Check raised tiers and allow rules on update.
+See `tests/test_patterns.py` and `tests/test_binding_syntax.py`.

@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     transport: str = "stdio"
     http_host: str = "127.0.0.1"
     http_port: int = Field(default=8080, ge=1, le=65535)
+    # Protocol sessions for legacy cancellation, distinct from shell sessions.
+    http_legacy_sessions: bool = False
     # Serving HTTP on anything but loopback with no authentication hands shell and SSH
     # access to every host that can reach the port, and /metrics is outside OAuth by
     # design. That combination is refused at startup unless the operator says it is
@@ -99,6 +101,7 @@ class Settings(BaseSettings):
     # Policy
     policy_mode: str = "open"
     policy_deny: str = ""
+    policy_deny_logical: bool = False
     policy_allow: str = ""
     # Least tier of a command whose effect its text does not show: a script or local
     # program, inline code, eval, a command name built at run time, a program piped into
@@ -155,13 +158,13 @@ class Settings(BaseSettings):
     # Syscall-level audit channel (ADR 0006; opt-in, default off). When on,
     # locally-spawned children get a seccomp-bpf USER_NOTIF filter and the
     # supervisor appends one `syscall_notify` audit line per observed syscall
-    # (execve, privilege/namespace/mount changes, write-opens, creat, openat2,
-    # privilege-relevant prctl options; ADR 0014 for the launcher). It never blocks
-    # a syscall and activates only when the process holds CAP_SYS_ADMIN (so
-    # set-uid/sudo behaviour is preserved); otherwise it no-ops.
+    # (execve, privilege/namespace/mount changes, write or truncating opens,
+    # creat, openat2 and selected prctl options). The filter requires
+    # CAP_SYS_ADMIN to preserve set-uid/sudo behaviour. The kernel waits for
+    # CONTINUE and can return ENOSYS if every listener closes (ADR 0014).
     # `seccomp_notify_cap` bounds per-call event volume: beyond it one
-    # `syscall_notify_overflow` line is written and emission stops (the child
-    # still runs to completion).
+    # `syscall_notify_overflow` line is written. The supervisor keeps answering
+    # notifications without recording more events for this child.
     seccomp_notify: bool = False
     seccomp_notify_cap: int = Field(default=256, ge=1, le=65536)
 
@@ -192,15 +195,16 @@ class Settings(BaseSettings):
     # no login step, so without this the first party to register obtains tokens
     # (shell execution as the service user). When true, a new client is *pending*
     # and /authorize refuses it until the operator approves it on the host
-    # (`relay-shell --auth-approve CLIENT_ID`). Clients that exist at upgrade are
-    # carried over as approved. Set false only where the edge itself authenticates
-    # the caller.
+    # (`relay-shell --auth-approve CLIENT_ID`). Only unmarked legacy stores
+    # without an approvals file or imported IDs qualify for carry-over.
+    # Set false only where the edge authenticates callers. Imported HTTPS
+    # clients always require explicit approval.
     auth_require_approval: bool = True
     # Each public OAuth route has its own rolling window. Zero disables it.
     auth_requests_per_minute: int = Field(default=0, ge=0, le=60_000)
-    auth_access_ttl: int = Field(default=3600, ge=60)
-    auth_refresh_ttl: int = Field(default=2_592_000, ge=300)
-    auth_code_ttl: int = Field(default=300, ge=30)
+    auth_access_ttl: int = Field(default=3600, ge=60, le=86_400)
+    auth_refresh_ttl: int = Field(default=2_592_000, ge=300, le=7_776_000)
+    auth_code_ttl: int = Field(default=300, ge=30, le=600)
 
     @field_validator("transport")
     @classmethod
@@ -255,6 +259,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _v_http_exposure(self) -> Settings:
+        if self.http_legacy_sessions and not (self.transport == "http" and self.auth_enabled):
+            raise ValueError("http_legacy_sessions requires HTTP with OAuth enabled")
         if (
             self.transport == "http"
             and not self.auth_enabled

@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from relay_shell import audit
 from relay_shell.config import Settings
 from relay_shell.metrics import (
     DURATION_BUCKETS,
@@ -77,6 +78,40 @@ async def test_degraded_audit_is_not_ready(tmp_path: Path) -> None:
     # Readiness reports; calls still run (ADR 0013).
     result = await mcp.call_tool("shell_exec", {"command": "echo still-open"})
     assert "still-open" in "".join(b.text for b in result.content if hasattr(b, "text"))
+
+
+@pytest.mark.parametrize(
+    ("fmt", "chain", "offload"),
+    [("jsonl", True, False), ("jsonl", True, True), ("cef", False, False), ("leef", False, True)],
+)
+async def test_formatter_failure_reaches_readiness_without_breaking_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str, chain: bool, offload: bool
+) -> None:
+    mcp = build_server(
+        _http_settings(tmp_path, audit_format=fmt, audit_chain=chain, audit_offload=offload)
+    )
+    log = mcp.relay.audit
+
+    def broken(_entry: dict[str, Any]) -> str:
+        raise ValueError("synthetic private detail")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(audit._FORMATTERS, fmt, broken)
+        call = await mcp.call_tool("shell_exec", {"command": "echo completed"})
+        assert "completed" in "".join(b.text for b in call.content if hasattr(b, "text"))
+    assert log.tail(1) == ""
+    ready = await _get(mcp, "/readyz")
+    assert ready.status_code == 503
+    assert ready.json() == {"ready": False, "checks": {"audit": False}}
+    assert (await _get(mcp, "/healthz")).status_code == 200
+    assert log.degraded_reason and "synthetic" not in log.degraded_reason
+
+    log.record(tool="after", args={}, output="", exit_code=0, tier=0)
+    assert "after" in log.tail(1)
+    assert log.degraded
+    if chain:
+        assert json.loads(log.tail(1))["seq"] == 0
+        assert audit.verify_chain(log.path).ok
 
 
 def _oauth_settings(tmp_path: Path) -> Settings:

@@ -155,10 +155,17 @@ async def test_flag_reaches_the_wire(tmp_path: Path) -> None:
         ).json()
         # readonly admits Tier-0 tools only; server_info is one.
         allowed = (await client.post("/mcp", json=call(2, "server_info", {}))).json()
+        disabled = (
+            await client.post("/mcp", json=call(3, "operation_confirm", {"token": "test"}))
+        ).json()
     assert denied["result"]["isError"] is True
     assert denied["result"]["content"][0]["text"].startswith("[DENIED tier ")
     assert not allowed["result"].get("isError", False)
     assert '"name": "relay-shell"' in allowed["result"]["content"][0]["text"]
+    assert disabled["result"]["isError"] is True
+    assert disabled["result"]["content"][0]["text"] == (
+        "[confirmation broker disabled (RELAY_SHELL_CONFIRM_TIER3 is off)]"
+    )
 
 
 def test_mark_failed_outside_a_call_is_a_no_op() -> None:

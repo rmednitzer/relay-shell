@@ -118,3 +118,20 @@ continue or stop after a call. Feedback: the result text and the `isError` flag.
   refused, planned or contained a failure; re-deriving that from text in a second
   place would drift. Prefix matching is used only for the documented strings a
   work function returns without raising.
+
+## Confirmation results (2026-12-27)
+
+<span class="rs-unreleased">Not in v0.7.0</span> A24-R8 extends SC-2. A client can receive a success flag
+after a token expires, a signature fails or the broker is disabled. It may
+then proceed on the assumption that a change was approved (CS-2, H-2,
+UCA-2 → L-1). The broker still checks the token, client, expiry and any
+required signature. Reissuing a planned call still requires a live matching
+confirmation and a fresh policy decision.
+
+Mark the refusal where the arm attempt returns it. The runner uses that
+marker for both `isError` and the error metric, independent of the wording.
+Keep the original response and audit fields. A successful arm, including
+an idempotent one, still reports success. A stale acknowledgement never
+extends the token's lifetime. Review a new plan if approval has expired.
+`tests/test_broker.py`, `tests/test_broker_client_binding.py` and
+`tests/test_confirm_signature.py` cover rejected attempts and successful arms.

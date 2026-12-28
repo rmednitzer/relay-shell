@@ -29,6 +29,9 @@ dependencies = [
   "uvicorn>=0.34,<1",
   "starlette>=1.11.2,<2",
   "anyio>=4.14.2,<5",
+  # Security floors for MCP dependencies when installing the wheel without a lock.
+  "PyJWT>=2.15.0,<3",
+  "python-multipart>=0.0.36,<1",
 ]
 
 [project.optional-dependencies]
@@ -49,7 +52,6 @@ dev = [
   "mypy>=1.13,<3",
   "coverage[toml]>=7.6,<8",
   "pre-commit>=4.0,<5",
-  "PyJWT>=2.15.0,<3",
   "cryptography>=51.0.1,<52",
 ]
 
@@ -102,6 +104,9 @@ ignore = ["B008", "RUF006", "ASYNC109", "ASYNC240"]
 # `httpx` (already pinned) or `anyio`+`asyncssh` instead.
 "requests" = { msg = "Use httpx (async) instead; synchronous requests blocks the event loop." }
 "urllib3" = { msg = "Use httpx (async) instead; synchronous urllib3 blocks the event loop." }
+# A24-D17 / GHSA-g36m-r6gw-cj73. Keep process launch out of AnyIO.
+"anyio.open_process" = { msg = "Use the relay's asyncio process helpers (A24-D17)." }
+"anyio.run_process" = { msg = "Use the relay's asyncio process helpers (A24-D17)." }
 
 [tool.mypy]
 python_version = "3.12"
@@ -125,6 +130,7 @@ disallow_any_generics = false
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # `-m "not fuzz"` so the default `pytest` run skips the hypothesis fuzz
 # suite (which lives behind a marker and runs on a nightly schedule).
@@ -137,7 +143,8 @@ markers = [
 filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.coverage.run]
-source = ["src/relay_shell"]
+# The stdio test launches the installed package with a temporary working directory.
+source_pkgs = ["relay_shell"]
 # parallel + COVERAGE_PROCESS_START let the stdio e2e subprocess contribute;
 # without it server.py's wrappers register near-zero. See `docs/runbook.md` §4.3.
 parallel = true

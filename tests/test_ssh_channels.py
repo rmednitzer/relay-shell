@@ -62,6 +62,10 @@ class _Session(asyncssh.SSHServerSession):  # type: ignore[type-arg]
             self.state.proxy.hold()  # the reply to this request is still to be written
         if command == "lost":
             self.state.connections[-1].abort()
+        if command == "lost-reply":
+            # No failure reply reaches the client. Only this channel closes.
+            self.chan.abort()
+            return False
         return command != "refused"
 
     def session_started(self) -> None:
@@ -626,6 +630,7 @@ async def test_a_full_connection_stays_open_for_its_holder(env: _Env, holder: st
         await _cancel(task)
     else:
         assert handle is not None
+        assert [row["id"] for row in env.pool.list_forwards()] == [handle.id]
         await env.pool.close_forward(handle.id)
     await _until(lambda: env.state.lost == 1)
     assert not env.pool._retired and env.pins() == 0
@@ -809,6 +814,28 @@ async def test_a_command_that_was_sent_is_not_sent_again(
     assert len(env.state.connections) == 1
 
 
+@pytest.mark.parametrize("pty", [False, True])
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [("refused", asyncssh.ChannelOpenError), ("lost-reply", OutcomeUnknownError)],
+)
+async def test_a_closed_channel_is_distinct_from_an_explicit_command_refusal(
+    env: _Env, pty: bool, command: str, error: type[Exception]
+) -> None:
+    await env.run("ok")  # a pre-dispatch channel refusal would qualify for a fresh login
+    with pytest.raises(error) as caught:
+        if pty:
+            await env.pool.open_process(
+                "127.0.0.1", command=command, cols=80, rows=24, connect_kwargs=env.kw
+            )
+        else:
+            await env.run(command)
+    if command == "lost-reply":
+        assert "outcome unknown" in str(caught.value)
+    assert env.state.commands == ["ok", command]
+    await env.assert_released()
+
+
 async def test_an_unknown_kind_of_channel_is_not_tried_again(env: _Env) -> None:
     env.state.slots = 1
     env.state.refusal = asyncssh.OPEN_UNKNOWN_CHANNEL_TYPE
@@ -917,6 +944,68 @@ async def test_a_waiting_call_that_leaves_does_not_end_the_login(
     release.set()
     assert await asyncio.wait_for(first, 3) == ("ready\n", 0)
     assert logins == 1 and env.state.commands == ["ok"]
+
+
+@pytest.mark.parametrize(
+    ("spec", "first_check"),
+    [("L:0:127.0.0.1:9", "list"), ("R:0:127.0.0.1:9", "count"), ("D:0", "limit")],
+)
+async def test_a_lost_connection_frees_its_forward_slot(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, spec: str, first_check: str
+) -> None:
+    monkeypatch.setattr(
+        env.pool, "settings", env.pool.settings.model_copy(update={"max_forwards": 1})
+    )
+    old = await env.forward(spec)
+    entry = old.entry
+    assert entry.pins == 1 and env.pool.forward_count() == 1
+    with pytest.raises(ForwardError, match="forward limit reached"):
+        await env.forward(spec)
+    env.state.connections[0].abort()
+    await _until(entry.conn.is_closed)
+    if first_check == "list":
+        assert env.pool.list_forwards() == []
+    elif first_check == "count":
+        assert env.pool.forward_count() == 0
+    # Even without a list or metrics scrape, a new forward can use the slot.
+    new = await env.forward(spec)
+    assert entry.pins == 0 and new.entry.pins == 1
+    assert env.pool.forward_count() == 1
+    assert [row["id"] for row in env.pool.list_forwards()] == [new.id]
+    assert "unknown forward" in await env.pool.close_forward(old.id)
+    assert new.entry.pins == 1
+    await env.pool.close_forward(new.id)
+    await _until(lambda: new.entry.pins == 0)
+
+
+async def test_a_connection_removed_before_pinning_cannot_own_a_forward(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A caller sharing a login can wake after the pool has removed the entry.
+    async def lost_owner(conn: Any) -> None:
+        return None
+
+    monkeypatch.setattr(env.pool, "_pin", lost_owner)
+    with pytest.raises(ForwardError, match="no longer in the pool"):
+        await env.forward("D:0")
+    assert env.pool.list_forwards() == []
+
+
+async def test_a_forward_that_lost_its_connection_while_opening_is_not_listed(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listen = asyncssh.SSHClientConnection.forward_local_port
+
+    async def lose_reply(conn: Any, *args: Any) -> Any:
+        listener = await listen(conn, *args)
+        env.state.connections[0].abort()
+        await _until(conn.is_closed)
+        return listener
+
+    monkeypatch.setattr(asyncssh.SSHClientConnection, "forward_local_port", lose_reply)
+    with pytest.raises(ForwardError, match="connection closed"):
+        await env.forward("L:0:127.0.0.1:9")
+    assert env.pool.list_forwards() == [] and env.pins() == 0
 
 
 async def test_a_forward_without_a_free_slot_does_not_block_the_pool(
@@ -1084,6 +1173,31 @@ async def test_calls_that_leave_during_the_login_report_nothing(
     assert logins == 1 and not env.pool._pending
 
 
+@pytest.mark.parametrize("direction", ["put", "get"])
+async def test_sftp_timeout_while_opening_never_starts_the_copy(
+    env: _Env, tmp_path: Path, direction: str
+) -> None:
+    env.state.sftp = True
+    env.state.gate = asyncio.Event()
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    source.write_bytes(b"content")
+    move = env.pool.sftp_put if direction == "put" else env.pool.sftp_get
+    task = asyncio.create_task(
+        move("127.0.0.1", str(source), str(dest), recurse=False, connect_kwargs=env.kw, timeout=1)
+    )
+    await asyncio.wait_for(env.state.asked.wait(), 3)
+    try:
+        result = await asyncio.wait_for(task, 3)
+        assert result.startswith("[TIMEOUT after 1s]") and "no copy requested" in result
+        assert env.pins() == 0
+    finally:
+        env.state.gate.set()
+    # The late answer must release only this channel, without touching the destination.
+    await _until(lambda: env.state.sftp_ended == 1 and not env.pool._opening)
+    assert not dest.exists()
+    assert not next(iter(env.pool._conns.values())).conn.is_closed()
+
+
 async def test_sftp_cancelled_while_the_client_starts_leaves_no_channel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1140,7 +1254,7 @@ async def test_sftp_cancelled_while_the_client_starts_leaves_no_channel(
     ("direction", "stuck"),
     [("put", "open"), ("put", "write"), ("put", "close"), ("get", "read")],
 )
-@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "lost"])
 async def test_sftp_transfer_ends_when_the_server_stops_answering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str, stuck: str, ending: str
 ) -> None:
@@ -1196,15 +1310,22 @@ async def test_sftp_transfer_ends_when_the_server_stops_answering(
         if ending == "cancel":
             await asyncio.wait_for(asked.wait(), 3)
             task.cancel()
+        elif ending == "lost":
+            await asyncio.wait_for(asked.wait(), 3)
+            connections[0].abort()
         done, _ = await asyncio.wait((task,), timeout=5)
         assert done, "the transfer did not end"
         if ending == "timeout":
             assert task.result().startswith("[TIMEOUT after 1s] outcome unknown")
+        elif ending == "lost":
+            with pytest.raises(OutcomeUnknownError, match=r"outcome unknown.*before retrying"):
+                task.result()
+            assert len(connections) == 1
         else:
             assert task.cancelled()
         await _until(lambda: not connections[0]._channels)
         assert [entry.pins for entry in pool._conns.values()] == [0]
-        assert not next(iter(pool._conns.values())).conn.is_closed()
+        assert next(iter(pool._conns.values())).conn.is_closed() == (ending == "lost")
     finally:
         task.cancel()
         await asyncio.wait((task,), timeout=2)

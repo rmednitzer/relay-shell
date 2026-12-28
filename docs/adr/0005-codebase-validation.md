@@ -369,6 +369,24 @@ Baseline `36bc25e`, CPython 3.12 and 3.14 from the hash-locked profiles, `mcp==2
 | P3 | `docs/deployment.md` §8c | `AUTH_REQUESTS_PER_MINUTE` was missing from the settings reference. Added, with a test that compares the table to `Settings`. |
 | P3 | `docs/adr/0001-runtime-and-sdk.md`, `0004`, `0012`, `0016`, `0017`, `0020` | Dated notes for the SDK class name, the edge validation command and four limits. |
 
+## Validation outcome (2026-12-28)
+
+The coordinated changes are recorded in [PR #344](https://github.com/rmednitzer/relay-shell/pull/344).
+
+This follow-up compared the operating guides, configuration comments
+and release records with the December backlog changes. It used the
+locked Python 3.12 and 3.14 profiles, synthetic OAuth clients, local
+terminals and the rendered site. Line numbers identify the text before
+the corrections. The [release review](../release-trust.md#dependency-review-2026-12-28)
+records the separate dependency findings.
+
+| Priority | Location | Correction |
+|---|---|---|
+| P2 | `.env.example:188`, `src/relay_shell/config.py:198` | Distinguish legacy carry-over from pending registrations and imported IDs. Restore the matching approval store. |
+| P2 | `README.md:254`, `SECURITY.md:145`, `docs/architecture.md:263` | Explain that a notified syscall waits for a listener. Check handoff and listener loss separately. |
+| P2 | `src/relay_shell/inventory.py:4`, `src/relay_shell/seccomp.py:22` | Describe mapped alias resolution and the controlling terminal setup that runs even with auditing off. |
+| P3 | `.github/workflows/pip-audit.yml:5` | Distinguish the daily audit schedule from upstream publication and feed latency. |
+
 ## Consequences
 
 - The runbook §2 audit pass is a concrete, repeatable procedure rather than a

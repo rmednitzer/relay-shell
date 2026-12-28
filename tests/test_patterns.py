@@ -15,13 +15,36 @@ A new pattern in ``patterns.py`` needs such a pair here.
 
 from __future__ import annotations
 
+import gc
 import re
-import time
 
 import pytest
 
+from helpers import assert_linear, assert_linear_text
 from relay_shell import patterns, policy, redaction
 from relay_shell.policy import Tier
+
+
+@pytest.mark.parametrize("control", [b"\x1b[>4;2m", b"\x1b[=5u", b"\x1b[<u", b"\x1b[38:2::1:2:3m"])
+def test_secret_prompt_with_csi_parameters(control: bytes) -> None:
+    from relay_shell.sessions import _looks_like_secret_prompt
+
+    prompt = b"Password: " + control
+    assert _looks_like_secret_prompt(prompt)
+    assert _looks_like_secret_prompt(prompt + b"***" + control, answering=True)
+    assert not _looks_like_secret_prompt(prompt + b"changed")
+    assert not _looks_like_secret_prompt(prompt + b"\r\n" + control)
+    assert not _looks_like_secret_prompt(b"user> " + control)
+    assert not _looks_like_secret_prompt(b"Password: " + control[2:])
+    assert not _looks_like_secret_prompt(b"Password: " + control[:-1])
+
+
+def test_masked_echo_with_unfinished_csi_is_bounded() -> None:
+    from relay_shell.sessions import _MASKED_ECHO_RE
+
+    data = b"\x1b[>" + b":;=" * 6000
+    small = data[: len(data) // 4]
+    assert assert_linear(lambda raw: _MASKED_ECHO_RE.sub(b"", raw), small, data) == data
 
 
 def _synth(prefix: str, body: str) -> str:
@@ -258,9 +281,7 @@ def test_curl_values_do_not_change_cookie_positions(option: str) -> None:
 )
 def test_positional_rules_are_bounded(unit: str) -> None:
     text = unit * (200_000 // len(unit))
-    start = time.perf_counter()
-    redaction.redact(text)
-    assert time.perf_counter() - start < 3.0
+    assert_linear_text(redaction.redact, text)
 
 
 def test_authorization_header_positive_and_negative() -> None:
@@ -413,15 +434,10 @@ def test_redaction_is_linear_on_recurring_prefix() -> None:
     # RED-6 regression: a quoted-value lookahead form (`[^"'\r\n]+(?=["'])`)
     # is O(n^2) when the keyword prefix recurs across a large quote-free
     # argument, a ReDoS on the synchronous audit path (it bit an early draft
-    # of the RED-6 fix). The shipped char-class form is linear; the ceiling is
-    # generous (the lookahead form took tens of seconds on ~1 MB).
-    import time
+    # of the RED-6 fix). The lookahead form took tens of seconds on ~1 MB.
 
     payload = ("DB_PASSWORD=" + "x" * 50 + " ") * 20000  # ~1.2 MB, no quotes
-    t0 = time.perf_counter()
-    out = redaction.redact(payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0, f"redact() took {elapsed:.1f}s — possible ReDoS regression"
+    out = assert_linear_text(redaction.redact, payload)
     assert "xxxxx" not in out
 
 
@@ -447,13 +463,9 @@ def test_tier3_long_option_is_bounded_no_redos() -> None:
     # RED-7 regression: the long-option alternative bounds the intervening-token
     # count (`{0,16}?`); an unbounded `*?` is O(n^2) on `rm rm rm ...` because
     # classify retries every `rm ` position with no `--force` to find.
-    import time
 
     payload = "rm " * 200000  # ~600 KB of `rm `, no destructive flag
-    t0 = time.perf_counter()
-    policy.classify("shell_exec", payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0, f"classify() took {elapsed:.1f}s — possible ReDoS regression"
+    assert_linear_text(lambda text: policy.classify("shell_exec", text), payload)
 
 
 def test_pem_block_positive_and_negative() -> None:
@@ -765,17 +777,13 @@ def test_windows_classification_is_redos_bounded() -> None:
     # -Recurse`, `del ... /s`, `format ... <drive>`) use the same `{0,N}?`
     # ceiling as the RED-7 `rm` long-option rule, so classify stays linear on
     # a large argument that repeats the verb with no destructive flag.
-    import time
 
     for payload in (
         "Remove-Item " * 100000,  # ~1.2 MB, never a -Recurse/-Force
         "del " * 200000,  # ~0.8 MB, never a /s or /q
         "format " * 200000,  # never a drive letter
     ):
-        t0 = time.perf_counter()
-        policy.classify("ssh_exec", payload)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 3.0, f"classify() took {elapsed:.1f}s — possible ReDoS regression"
+        assert_linear_text(lambda text: policy.classify("ssh_exec", text), payload)
 
 
 def test_redaction_compound_keyword_assignments() -> None:
@@ -808,7 +816,6 @@ def test_redaction_compound_keyword_assignments() -> None:
 
 
 def test_pem_redaction_matches_and_is_redos_bounded() -> None:
-    import time
 
     # Still redacts a real PEM private-key block. v19: this one is unquoted, where each
     # line would be a separate shell command, so the line breaks stay visible and each
@@ -817,13 +824,9 @@ def test_pem_redaction_matches_and_is_redos_bounded() -> None:
     assert redaction.redact(key) == "[REDACTED]\n[REDACTED]\n[REDACTED]"
     assert redaction.redact(f"echo '{key}'") == "echo '[REDACTED]'"
     # RED-2: many unterminated BEGIN markers must not drive O(n^2) backtracking
-    # on the synchronous audit redaction path. The length-bounded matcher is
-    # linear; the generous guard catches an O(n^2) regression (this input took
-    # ~7.6s before the fix, ~1s after).
+    # on the synchronous audit redaction path.
     blob = "-----BEGIN PRIVATE KEY-----\n" * 6400
-    t0 = time.perf_counter()
-    out = redaction.redact(blob)
-    assert time.perf_counter() - t0 < 5.0
+    out = assert_linear_text(redaction.redact, blob)
     # v16: an unterminated block is collapsed too (header plus key-like body),
     # so a key cut off by the argument cap cannot leak its first 500 characters.
     assert "[REDACTED]" in out
@@ -846,17 +849,60 @@ def test_pem_redaction_matches_and_is_redos_bounded() -> None:
 def test_classifier_is_linear_on_whitespace_and_dd_runs(payload: str) -> None:
     # The classifier runs before the deny list on every call, so super-linear
     # backtracking here blocks the event loop for every connected session.
-    t0 = time.perf_counter()
-    policy.classify("shell_exec", payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0, f"policy.classify() took {elapsed:.1f}s - possible ReDoS regression"
+    assert_linear_text(lambda text: policy.classify("shell_exec", text), payload)
 
 
 def test_cli_flag_redaction_is_not_quadratic_on_hyphen_digit_runs() -> None:
-    t0 = time.perf_counter()
-    redaction.redact("-1" * 9000)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0, f"redact() took {elapsed:.1f}s - possible ReDoS regression"
+    assert_linear_text(redaction.redact, "-1" * 9000)
+
+
+def test_growth_check_distinguishes_slow_linear_and_quadratic_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = gc.isenabled()
+    now = 0
+
+    def work(cost: int) -> int:
+        nonlocal now
+        now += cost
+        return cost
+
+    monkeypatch.setattr("helpers.thread_time", lambda: now)
+    assert assert_linear(lambda n: work(10 * n), 1, 4) == 40
+    # Both large batches in the first pair were interrupted. Subsequent
+    # pairs run on a slower machine and must be compared at its own speed.
+    delays = iter([1, 12, 1, 12, 4, 16, 4, 16, 4, 16, 4, 16])
+    assert assert_linear(lambda _: work(next(delays)), 1, 4) == 12
+    with pytest.raises(AssertionError, match="4x input"):
+        assert_linear(lambda n: work(n * n), 1, 4)
+    delays = iter([1, 16, 1, 16, 1, 4, 1, 4, 1, 16, 1, 16])
+    with pytest.raises(AssertionError, match="4x input"):
+        assert_linear(lambda _: work(next(delays)), 1, 4)
+    with pytest.raises(ZeroDivisionError):
+        assert_linear(lambda n: n // 0, 1, 4)
+    assert gc.isenabled() == before
+
+
+@pytest.mark.parametrize("quadratic", [False, True])
+def test_growth_check_compares_sizes_at_the_same_speed(
+    monkeypatch: pytest.MonkeyPatch, quadratic: bool
+) -> None:
+    # Each speed lasts for two batches. Measuring both small batches first
+    # would reject linear work on a slowdown and miss quadratic work on a speedup.
+    now = 0
+    speeds = iter(([3, 3, 1, 1] if quadratic else [1, 1, 3, 3]) * 3)
+    monkeypatch.setattr("helpers.thread_time", lambda: now)
+
+    def work(n: int) -> int:
+        nonlocal now
+        now += next(speeds) * (n * n if quadratic else n)
+        return n
+
+    if quadratic:
+        with pytest.raises(AssertionError, match="4x input"):
+            assert_linear(work, 1, 4)
+    else:
+        assert assert_linear(work, 1, 4) == 4
 
 
 def test_tier_still_detected_after_the_redos_rewrite() -> None:
@@ -900,3 +946,199 @@ def test_pgp_private_key_block_is_redacted() -> None:
 
 def test_patterns_version_is_17_or_later() -> None:
     assert int(patterns.PATTERNS_VERSION) >= 17
+
+
+@pytest.mark.parametrize(
+    ("keyword", "ordinary"),
+    [
+        ("ssh_passphrase=", "ssh_passphrase_file="),
+        ("AWS_ACCESS_KEY_ID=", "AWS_ACCESS_KEY_ID_PATH="),
+        ("WIFI_PSK=", "worktopsK="),
+        ("client_assertion=", "client_assertion_type="),
+        ("Mcp-Session-Id: ", "Mcp-Session-Identity: "),
+        ("SESSION_ID=", "SESSION_IDLE_TIMEOUT="),
+        ("--access-key ", "--access-key-file "),
+        ("--psk ", "--psk-file "),
+        ("--client-assertion ", "--client-assertion-type "),
+        ("--session-id ", "--session-id-file "),
+        ("--pass ", "--pass-through "),
+        ("--signing-key ", "--signing-key-path "),
+    ],
+)
+def test_credential_names_keep_other_options_visible(keyword: str, ordinary: str) -> None:
+    target = "tool " + keyword + '"SAMPLE VALUE"; echo visible'
+    red = redaction.redact(target)
+    assert "SAMPLE" not in red and "VALUE" not in red and "[REDACTED]" in red
+    assert red.endswith("; echo visible")
+    clean = "tool " + ordinary + "sample"
+    assert redaction.redact(clean) == clean
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value"),
+    [
+        ("ASIA", "Q" * 16),
+        ("glrt-", "a_3-" * 5),
+        ("gldt-", "a" * 20),
+        ("gloas-", "A" * 48),
+        ("xapp-", "1-A12345678-123456789-" + "a" * 32),
+    ],
+)
+def test_additional_credential_shapes_have_a_matching_fast_path(prefix: str, value: str) -> None:
+    example = _synth(prefix, value)
+    assert redaction.redact(example + "; echo ok") == "[REDACTED]; echo ok"
+    ordinary = _synth(prefix, "example")
+    assert redaction.redact(ordinary) == ordinary
+
+
+@pytest.mark.parametrize(
+    ("pattern", "direct", "other"),
+    [
+        (patterns.SUDO_STDIN_COMMAND, "/usr/bin/sudo -u ops -S id", "sudo -u ops id -S"),
+        (patterns.SHELL_COMMAND_STRING, "bash -lc 'echo hello'", "sh script 'echo hello'"),
+    ],
+)
+def test_credential_input_is_scoped_to_the_reader(
+    pattern: re.Pattern[str], direct: str, other: str
+) -> None:
+    assert pattern.fullmatch(direct)
+    assert not pattern.fullmatch(other)
+
+
+@pytest.mark.parametrize(
+    ("tool", "command", "tier"),
+    [
+        ("shell_exec", "sh -c 're\\\nboot'", Tier.IRREVERSIBLE),
+        ("shell_exec", "sh -c 'trun\\\ncate -s 0 log'", Tier.STATEFUL),
+        ("shell_exec", "sh -c 'sh -c \"re\\\nboot\"'", Tier.IRREVERSIBLE),
+        ("shell_exec", "bash <<< 're\\\nboot'", Tier.IRREVERSIBLE),
+        ("shell_exec", "eval 're\\\nboot'", Tier.IRREVERSIBLE),
+        ("shell_exec", "printf '%s' 're\\\nboot'", Tier.REVERSIBLE),
+        ("shell_exec", "sh -c 'printf \"%s\" re\\\nboot'", Tier.REVERSIBLE),
+        ("shell_exec", "pwsh -C 'Restart-`\nComputer'", Tier.IRREVERSIBLE),
+        ("shell_exec", "PowerShell.exe -Command 'Stop-`\r\nService sample'", Tier.STATEFUL),
+        ("shell_exec", "pwsh -Command 'Get-`\nService sample'", Tier.REVERSIBLE),
+        ("shell_exec", "pwsh -Command 'Stop-``\nService sample'", Tier.REVERSIBLE),
+        ("shell_exec", "printf 'Stop-`\nService sample'", Tier.REVERSIBLE),
+        ("ssh_exec", "Restart-`\nComputer", Tier.IRREVERSIBLE),
+        ("ssh_spawn", "Stop-`\nService sample", Tier.STATEFUL),
+        ("ssh_fanout", "Get-`\nService sample", Tier.REVERSIBLE),
+        ("session_send", "Stop-`\r\nService sample", Tier.STATEFUL),
+    ],
+)
+def test_a_program_has_its_own_continuations(tool: str, command: str, tier: Tier) -> None:
+    assert policy.classify(tool, command) == tier
+
+
+def test_a_command_string_keeps_the_stricter_decision() -> None:
+    command = "sh -c 're\\\nboot'"
+    assert policy.Policy("open").check("shell_exec", command).allowed
+    guarded = policy.Policy("guarded").check("shell_exec", command)
+    assert not guarded.allowed and guarded.tier is Tier.IRREVERSIBLE
+    assert policy.classify("shell_exec", "reboot; sh -c 'true'") is Tier.IRREVERSIBLE
+    deny = policy.Policy("guarded", allow="sh", deny="boot").check("shell_exec", command)
+    assert not deny.allowed and "DENY" in deny.reason
+    assert "eval" in policy.opaque_reasons("sh -c 'ev\\\nal echo'")
+    assert "eval" not in policy.opaque_reasons("printf '%s' 'ev\\\nal echo'")
+
+
+def test_only_a_program_from_an_open_descriptor_raises_the_floor() -> None:
+    guarded = policy.Policy("guarded")
+    assert guarded.check("shell_exec", "cat <&3").allowed
+    assert guarded.check("shell_exec", "sh -c 'cat' <&3").allowed
+    hidden = "sh -c bash <&3"
+    call = guarded.check("shell_exec", hidden)
+    assert not call.allowed and call.tier == Tier.STATEFUL
+    assert "a program read from standard input" in call.basis
+    assert policy.Policy("open").check("shell_exec", hidden).allowed
+    relaxed = policy.Policy("guarded", opaque_tier=Tier.REVERSIBLE)
+    assert relaxed.check("shell_exec", hidden).allowed
+    assert not policy.Policy("open", deny="bash").check("shell_exec", hidden).allowed
+
+
+@pytest.mark.parametrize(
+    ("action", "read"),
+    [
+        ("btrfs subvolume delete /example", "btrfs subvolume list /example"),
+        ("btrfs -q subvol delete /example", "btrfs subvol show /example"),
+        ("restic forget --prune example", "restic snapshots"),
+        ("restic prune", "restic stats"),
+        ("borg delete example", "borg list example"),
+        ("borg repo-delete", "borg repo-info"),
+        ("borg compact", "borg info"),
+        ("rclone purge sample:example", "rclone ls sample:example"),
+        ("qm destroy 101", "qm status 101"),
+        ("pct destroy 101", "pct status 101"),
+        ("virsh vol-delete image", "virsh vol-info image"),
+        ("btrfs --format json subvolume delete /x", "btrfs --format json subvolume list /x"),
+        ("restic -r 'my repo' prune", "restic -r prune snapshots"),
+        ("borg --repo=example compact", "borg --repo delete list"),
+        ("rclone --config cfg purge sample:", "rclone --config purge ls sample:"),
+        ("virsh -c qemu:///system vol-delete image", "virsh -c vol-delete list"),
+    ],
+)
+def test_storage_and_guest_actions_in_command_position(action: str, read: str) -> None:
+    for command in (action, f"true && /usr/bin/{action}", f"sudo -n {action}"):
+        assert patterns.TIER3_PATTERN.search(command)
+        assert patterns.matches_tier3(command)
+        assert policy.classify("shell_exec", command) is Tier.IRREVERSIBLE
+    for data in (read, f'printf "%s" "{action}"', f"my-{action}"):
+        assert not patterns.TIER3_PATTERN.search(data)
+        assert not patterns.matches_tier3(data)
+        assert policy.classify("shell_exec", data) is Tier.REVERSIBLE
+
+
+def test_storage_verbs_end_at_command_breaks() -> None:
+    for text in ("restic prune; true", "sh -c 'borg repo-delete'", "ssh host qm destroy 101"):
+        assert policy.classify("shell_exec", text) is Tier.IRREVERSIBLE
+    for text in (
+        "restic forgetful",
+        "qm destroy-template 101",
+        "virsh vol-delete.xml",
+        "borg list delete",
+        "rclone ls purge",
+        "btrfs subvolume\ndelete /example",
+        "restic --repo path\nprune",
+        "borg -v; compact",
+    ):
+        assert policy.classify("shell_exec", text) is Tier.REVERSIBLE
+
+
+def test_storage_option_scan_stays_linear() -> None:
+    prefix = "restic " + "--quiet " * 6
+    assert patterns.matches_tier3(prefix + "prune")
+    assert not patterns.matches_tier3(prefix + "--quiet prune")
+    assert not assert_linear_text(patterns.matches_tier3, "restic --repo prune snapshots;" * 2500)
+
+
+@pytest.mark.parametrize("opened", ["$(('", '$(("', "\"${x#'", '"${x#"'])
+@pytest.mark.parametrize("key", ["\x03", "\x08", "\x0c", "\x15", "\x17", "\x1b", "\x1c", "\x7f"])
+@pytest.mark.parametrize("field", ["", "data", "line", "stdin"])
+def test_editing_keys_end_nested_quoted_values(opened: str, key: str, field: str) -> None:
+    text = (
+        opened
+        + "password=synthetic-before"
+        + key
+        + "Authorization:synthetic-after;echo visible"
+        + opened[-1]
+    )
+    shown = redaction.redact(text, field=field)
+    assert ";echo visible" in shown
+    assert "synthetic-before" not in shown
+    assert "synthetic-after" not in shown
+    assert key in shown
+
+
+@pytest.mark.parametrize("opened", ["$(('", '$(("', "\"${x#'", '"${x#"'])
+@pytest.mark.parametrize("field", ["command", "script"])
+def test_nested_quote_control_characters_in_scripts_remain_data(opened: str, field: str) -> None:
+    text = opened + "\x03Authorization:synthetic;echo visible" + opened[-1]
+    assert (
+        redaction.redact(text, field=field) == opened + "\x03Authorization:[REDACTED]" + opened[-1]
+    )
+
+
+@pytest.mark.parametrize("opened", ["$(('", '$(("', "\"${x#'", '"${x#"'])
+def test_nested_quoted_values_without_editing_keys_remain_masked(opened: str) -> None:
+    text = opened + "Authorization:synthetic;echo data" + opened[-1]
+    assert redaction.redact(text, field="data") == opened + "Authorization:[REDACTED]" + opened[-1]

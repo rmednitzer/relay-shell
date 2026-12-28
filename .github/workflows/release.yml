@@ -241,8 +241,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      # Sigstore OIDC + attestation publishing for the SLSA v1.2 Build Track
-      # L3 provenance attestation. Job-level `permissions:` REPLACES the
+      # Sigstore OIDC and publication of the build provenance attestation.
+      # Job-level `permissions:` REPLACES the
       # workflow-level default, so keep `contents: read` explicit and add
       # `actions: read` for the artifact download. This job runs no package
       # installs and no repository code.
@@ -259,9 +259,8 @@ jobs:
       - name: Generate SLSA Build Provenance attestation
         # Produces a Sigstore-signed in-toto attestation linking the workflow
         # run + commit SHA to every artifact under dist/ (the exact files the
-        # publish job uploads). PyPI OIDC trusted publishing already provides
-        # L2; this adds a verifier-checkable provenance record in Sigstore's
-        # public transparency log.
+        # publish job uploads). Verify the provenance separately from the
+        # identity used for trusted publishing to PyPI.
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4
         with:
           subject-path: 'dist/*'

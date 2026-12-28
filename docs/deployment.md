@@ -61,6 +61,13 @@ Use a trusted, reviewed checkout on a qualified host. Do not
 install v0.6.0 or older: their locks pin versions with published security advisories
 ([changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md)).
 
+<span class="rs-unreleased">Not in v0.7.0</span> The dependency locks of v0.7.0
+include `python-dotenv` 1.2.4. The current profiles use 1.2.5. Read the
+[dependency review](release-trust.md#dependency-review-2026-12-28), including
+the open AnyIO advisory. Record the approved commit and the matching profile
+before stopping the service. Check the effective settings in a protected
+environment if the service reads a `.env` file.
+
 The `relay-shell` account must be able to read the checkout, because the installer builds as
 that account. Ubuntu home directories are mode 0750, so do not keep the checkout in one. Use
 a root-owned path such as `/opt/relay-shell-src` (mode 0755).
@@ -104,6 +111,12 @@ OAuth, SSH trust and audit state are outside that rollback. See
 [interruption recovery](#11d-recovery-after-an-interrupted-installer).
 Review the unit and effective configuration before activation.
 
+<span class="rs-unreleased">Not in v0.7.0</span> If the transaction driver fails before publishing a
+pending record, the installer reports the preparation failure and retains
+the snapshot. It has not yet changed the managed targets. Check the original
+error before retrying. An interrupted begin with a pending record still
+requires restoration, as does a failure after mutation starts.
+
 ### Validate the service configuration
 
 On a fresh install, edit `/etc/relay-shell/relay-shell.env` before starting.
@@ -127,6 +140,11 @@ sudo systemd-run --wait --pipe --collect \
   /var/lib/relay-shell/venv/bin/relay-shell --check-config
 ```
 
+<span class="rs-unreleased">Not in v0.7.0</span> Use a separate invocation for each of `--check-config`,
+`--verify-deploy`, `--verify-audit`, `--auth-list`, `--auth-import-client`, `--auth-approve` and
+`--auth-reject`. Combining modes exits with status 2 before performing any
+of the requested actions. Use `--version` alone.
+
 `--check-config` loads the settings, builds the server and checks the audit
 sink without starting a transport. It can create audit and OAuth state.
 Expect exit 0, `transport=http`, the chosen policy and the intended audit path.
@@ -141,10 +159,16 @@ caps (`MemoryMax`, `CPUQuota`, `TasksMax`), restart limits and umask 0077 remain
 `TasksMax=128` counts every process and thread in the unit, the commands' children
 included; raise it together with `RELAY_SHELL_MAX_SESSIONS` and
 `RELAY_SHELL_MAX_CONCURRENT_CALLS` (defaults 64 and 32) if a busy relay reaches it.
-`MemoryMax=1024M` covers the same processes together. If a command makes the kernel
-kill a process in the unit for lack of memory, systemd stops the whole service and every
-session in it, then starts it again. Raise the limit before you run memory-heavy work
-through the relay.
+`MemoryMax=1024M` covers the same processes together. In v0.7.0 the manager's
+default OOM policy applies, so one command running out of memory can cost every
+session. Raise the limit before you run memory-heavy work through the relay.
+
+<span class="rs-unreleased">Not in v0.7.0</span> The drop-in sets `OOMPolicy=continue`. When the kernel kills
+only a child, systemd leaves the relay and other sessions running. The limit
+still applies to the whole unit. If the relay itself dies, `Restart=on-failure`
+still applies subject to the start limit. A whole-cgroup kill can still end
+all sessions. Check `systemctl show relay-shell -p OOMPolicy -p MemoryMax` and
+the journal on the installed host. Check the command's effects before retrying.
 
 The host capability set and filesystem view are preserved explicitly. In
 particular, `ProtectClock`, `ProtectKernelLogs` and `ProtectKernelModules` remove
@@ -253,6 +277,14 @@ redaction, tiered policy) with host-level detection.
 
 ## 4. Network edge (HTTP transport)
 
+<span class="rs-unreleased">Not in v0.7.0</span> With OAuth disabled, the MCP route checks `Host`
+and any supplied `Origin` for every accepted loopback bind, including
+addresses such as `127.5.5.5`. It accepts the configured literal and the
+SDK's usual loopback names, with HTTP origins and numeric ports. Clients
+can omit port 80. The SDK rejects a foreign host with 421 and a foreign
+origin with 403. Native clients can supply their own headers. Keep the
+listener and the separate health and metrics routes behind the edge.
+
 The HTTP transport binds `RELAY_SHELL_HTTP_HOST:RELAY_SHELL_HTTP_PORT`, which
 defaults to `127.0.0.1:8080` (loopback by design), so a reverse proxy (below)
 is the only thing that should face the network. You can retarget the bind (a
@@ -275,8 +307,23 @@ environment variables and provides:
   code on the `/authorize` redirect,
 - `reverse_proxy` to the loopback MCP port.
 
-The access log still holds request addresses and headers, including the OAuth `state` and
-`client_id` and any `Mcp-Session-Id`. Treat it as sensitive.
+<span class="rs-unreleased">Not in v0.7.0</span> The access log filter also removes the OAuth `state` query
+parameter from request URIs and parseable `Referer` URLs, and removes
+`Mcp-Session-Id` from both request and response headers. This applies only
+to Caddy's access log. Clients and upstreams still receive these fields.
+Query filtering can reorder other parameters in the log. Treat access logs
+as sensitive. They still contain addresses, `client_id`, other request
+headers and potentially malformed input. Review retention and access for
+earlier records and other log destinations separately.
+
+<span class="rs-unreleased">Not in v0.7.0</span> The relay's HTTP entry point also removes the entire
+query string from Uvicorn access records. It keeps the method, path and
+status. Requests and OAuth callbacks are unchanged. If the access log
+format changes, the relay reports a warning and omits the request details.
+Check that access records still show the path and status after an upgrade.
+Keep secrets out of paths. Review earlier records, proxy logs, error logs
+and tracing separately. If you embed the ASGI app, configure your own
+server's logging.
 
 Set the allowlist to the CIDRs of your MCP client only. The OAuth browser
 endpoints (`/authorize`, `/.well-known/oauth-authorization-server`,
@@ -586,8 +633,17 @@ account cannot search your home directory.
 After verification, replace `--auth-list` with `--auth-approve CLIENT_ID`,
 substituting the verified ID. List the registrations again to check the result.
 Single-client lockdown blocks additional registrations once one client exists.
-Registrations predating operator approval are carried over as approved.
-Review them after upgrading. See [operator approval](auth.md#operator-approval).
+<span class="rs-unreleased">Not in v0.7.0</span> With lockdown off and approval on, up to 128 pending
+registrations are admitted. Approve a verified client within 24 hours.
+Review any registration marked as carried over. Without `approvals.json` the
+provider treats an unmarked store as predating the gate. A pending timestamp
+or imported HTTPS ID prevents carry-over of the whole store. Restore the
+matching state files and check [operator approval](auth.md#operator-approval).
+
+<span class="rs-unreleased">Not in v0.7.0</span> For [offline client import](auth.md#offline-client-import)
+use the complete service environment as in the `--check-config` example.
+The list command above passes only the state path. Confirm the effective
+lockdown and approval settings before importing a client.
 
 A plain install includes the HTTP dependencies. The `[http]` extra remains
 an empty alias. The state directory contains `clients.json`, `approvals.json`,
@@ -596,6 +652,12 @@ access and refresh tokens by hash. Refresh tokens rotate on use and expiry
 is checked on read.
 **A confidential client's secret can be present in clear text in `clients.json`.**
 Protect the entire directory and its backups. See the [OAuth lifecycle](auth.md).
+
+<span class="rs-unreleased">Not in v0.7.0</span> Give the service a dedicated local directory without
+symlinks or `..` path components. The service and CLI need advisory file
+locking. With HTTP and OAuth enabled, run `relay-shell --check-config`
+as the service user before reopening access. It constructs the provider
+and can perform existing migrations. Back up all four files together first.
 
 ## 6. Audit
 
@@ -638,13 +700,20 @@ depends on how it is connected:
 |---|---|
 | stdio | `notifications/cancelled`, or by closing the input |
 | HTTP, protocol revision `2026-07-28` | By closing the connection |
-| HTTP, an older revision | It cannot |
+| HTTP, an older revision, default settings | The client cannot cancel the call |
+| HTTP, an older revision, optional protocol sessions | <span class="rs-unreleased">Not in v0.7.0</span> `notifications/cancelled` on the same session |
 
 A call cancelled during execution is audited with `action=cancelled` (output hash of
 the fixed marker `[CANCELLED]`, `exit_code` null) and counted on `/metrics` as
-`outcome="cancelled"`. The relay kills the local command's process group and requests remote
-termination. A background process can survive if the shell that started it had already exited,
-and a remote command may continue. Reconcile the outcome before retrying a mutation.
+`outcome="cancelled"`. The relay sends SIGKILL to the local command's process group
+and requests remote termination. <span class="rs-unreleased">Not in v0.7.0</span> The local signal reaches the original
+group even after the shell exits. A process that left the group or a remote command may
+continue. Reconcile the outcome before retrying a mutation.
+
+<span class="rs-unreleased">Not in v0.7.0</span> Cancelling a local one-shot launch keeps its execution
+slot while the relay waits for the process handle, signals the group and
+waits up to three seconds for cleanup. A stalled launch can still hold a
+slot. The control tools stay available. Check the target before retrying.
 
 A call cancelled while it still waited for an execution slot never started: it is audited with
 `action=cancelled_queued` and no `intent` record, and counted as `outcome="cancelled_queued"`
@@ -661,14 +730,59 @@ answer, such as a second request, hides a later disconnect: that call runs to it
 
 Under an older revision a disconnect
 [is not a cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
-The call runs to its end or to its `timeout` and is audited as completed, although no client
-reads the result. The relay cannot use `notifications/cancelled` over HTTP: it keeps no HTTP
-session, so it cannot tell which client's call is meant. Set a `timeout` that fits the work,
-and stop a command that must end now from a second call, for example with `kill`.
+By default HTTP is stateless. The relay cannot match an older client's
+`notifications/cancelled` to a call. Set a `timeout` that fits the work.
+The call can run to completion even if nobody reads the result.
 
-`ssh_upload` and `ssh_download` have no deadline unless you pass `timeout`, and that deadline
-does not cover opening the SFTP channel. Such a call can hang until it is cancelled, the
-connection drops or the relay restarts.
+Check the **request revision** before relying on cancellation.
+<span class="rs-unreleased">Not in v0.7.0</span> Call `server_info` through the intended client and
+inspect `transport` and `protocol_version`. Over stateless HTTP each
+request stands alone. The field describes that call only. An absent
+version header selects the SDK's legacy default (`2025-03-26` in 2.4.0).
+A missing field or `null` gives no assurance. An advertised revision
+alone cannot tell you whether the client uses it or the proxy forwards
+a disconnect.
+
+In loopback tests with the default settings, the Python MCP SDK 2.4.0
+negotiated `2025-11-25` with `initialize()` and
+`2026-07-28` with `discover()`. Cancelling one client task let its command
+finish in the first case and stopped it in the second. The other client's
+command finished in both. Set the tool's `timeout` separately from the
+client's read timeout. If a reply is lost, check the audit record and the
+target state before repeating an operation.
+
+<span class="rs-unreleased">Not in v0.7.0</span> **Optional legacy sessions.** For a client that sends a
+cancellation notification, set `RELAY_SHELL_HTTP_LEGACY_SESSIONS=true`
+with `TRANSPORT=http` and `AUTH_ENABLED=true` under the same prefix.
+Keep a single relay process. Check `server_info.http_legacy_sessions`
+after restarting. Revision `2026-07-28` still uses disconnects. Older
+clients must initialize, return the `Mcp-Session-Id` response header with
+each subsequent request and send `notifications/cancelled` with the
+original request ID. A disconnect alone still leaves the call running.
+
+- Forward session headers over TLS in both directions. Exclude them from
+  proxy, client and tracing logs. Verify the [OAuth grant binding](auth.md#legacy-http-sessions).
+  Keep DELETE available for closing a session and a separate connection
+  available for cancellation. The relay returns 405 for a standalone GET
+  event stream. It keeps no replay store.
+- Each process has 32 legacy protocol slots, separate from `MAX_SESSIONS`
+  for interactive shells. All clients share the slots. An active HTTP
+  request holds its session open. An idle session expires after five
+  minutes. A full pool returns 503 on new sessions. Close unused sessions
+  and check for stalled calls or clients before retrying initialization.
+- A cancellation notification can return 202 before cleanup finishes.
+  Check the audit and target state. DELETE closes the whole protocol
+  session and can interrupt its other calls. After 404 or a restart,
+  initialize a new session. Never replay a mutation on that basis alone.
+- To disable, reconcile outstanding work, drain the clients, set the flag
+  to `false` and restart. In-memory protocol sessions disappear. Verify
+  the new setting and keep timeouts on older clients.
+
+`ssh_upload` and `ssh_download` have no deadline unless you pass `timeout`.
+<span class="rs-unreleased">Not in v0.7.0</span> A positive timeout covers SFTP setup and copying after SSH login.
+A late channel is closed without starting a copy. Once copying starts, check the
+destination for partial files on a timeout or lost connection. See the
+[transfer limits](tools.md#ssh_upload-ssh_download) for login and cleanup time.
 
 **After a lost connection, a missing record does not prove that the call did not run.** The
 completion record is written when the call ends, so the call can still be waiting or running.
@@ -717,6 +831,10 @@ The relay recognizes a secret prompt by either sign:
 - **The terminal**, in local sessions only. Echo is off, and the other terminal
   settings are those of a program that reads a password.
 
+<span class="rs-unreleased">Not in v0.7.0</span> The text check ignores a wider range of terminal control
+sequences when reading a prompt or a masked answer. A missing, unfamiliar
+or delayed prompt can still leave input in a record or a signed line.
+
 Input typed at the prompt of an interactive `bash`, `zsh`, `fish` or `python3` is
 recorded. These programs also turn echo off, because they show the typed
 characters themselves, so v0.6.0 withholds every command typed there. With v0.6.0, use
@@ -730,6 +848,13 @@ Keys that edit the line are shown as they were sent, for example `\u0017` for Ct
 effect depends on the program that reads them. An Enter directly behind a control character that the
 relay does not model, for example Tab or Esc, or behind an unfinished escape sequence, may not have
 submitted the line. The plan then still shows what came before it.
+
+<span class="rs-unreleased">Not in v0.7.0</span> With signature approval the relay also refuses a
+Tier 3 send if a key could change earlier text and the input or line
+contains a masked or withheld value. This applies in hash mode too.
+The audit record says `confirm_ambiguous`. No token is issued or used.
+A refusal leaves earlier input at the terminal. Check the program before
+closing the session. Do not send Enter to clear it.
 
 If both do not fit into the 4,096 characters of a plan, the call is refused. Shorter calls do not
 help then, because they add to the same line. Close the session with `session_kill`, start a new one
@@ -841,6 +966,14 @@ before the chain are skipped. Enable chaining on a **freshly rotated** log so th
 chain runs from genesis (a log that still holds CEF or LEEF lines before its
 chain fails verification).
 
+<span class="rs-unreleased">Not in v0.7.0</span> Both verifiers require UTF-8 JSON objects with unique field
+names, finite numbers and at most 512 levels of objects and arrays. A record
+with any chain field needs all three. The sequence is a non-negative integer,
+both hashes have 64 lowercase hexadecimal digits and the timestamp needs an
+offset and must convert to UTC. The off-host check reports a malformed line
+ending in a newline even at the end of the live log. Preserve failing files
+and check them against an independent copy before trusting the trail.
+
 On the relay host, run the check as the service account, because the log is private to it. The
 installer puts no `relay-shell` on the search path. With a non-default audit path, pass
 `--audit-path`. The second command checks a rotation segment. It reads plain text only, so
@@ -896,12 +1029,28 @@ off the event loop. Since filter version 3, the channel observes every
 not establish write intent.
 See [ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md).
 
+<span class="rs-unreleased">Not in v0.7.0</span> Local PTY sessions also use the isolated launcher with
+syscall auditing disabled. It claims the controlling terminal before starting
+the requested program. No new capability or filter is required.
+
 **Upgrading an AArch64 host.**
 Filter version 4 can activate an existing
 `RELAY_SHELL_SECCOMP_NOTIFY=true` setting that previously had no effect.
 To keep the previous behavior, set it to `false` before upgrading. The
 default remains off. On AArch64, libc implements `creat()` through `openat`.
-The x86-64 filter program is unchanged.
+Version 4 left the x86-64 filter unchanged.
+
+<span class="rs-unreleased">Not in v0.7.0</span> Filter version 5 changes both native programs. It adds
+`open_tree`, `open_tree_attr`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,
+`fspick`, `mount_setattr` and `O_TRUNC` even with `O_RDONLY`. These events
+report attempts. Check the version in `server_info` and watch for overflow
+under your workload. The event cap and the default off setting stay the same.
+
+At shutdown a stalled log callback no longer delays handing a live listener
+to the shared thread. A response already in progress finishes first. After
+handover the relay continues calls without recording them. A blocked kernel
+request can still stall progress. Check for degradation and surviving jobs.
+Let those jobs finish before stopping or replacing the relay.
 
 **Activation is gated, by design.** A seccomp filter installs with
 `CAP_SYS_ADMIN` *or* by latching `no_new_privs`; the latter would silently
@@ -948,12 +1097,29 @@ accepts the shortened history when it continues a checkpointed record (and hosts
 before checkpoints existed need one reviewed `approved_heads` entry). Before publishing, the wrapper
 pulls the remote anchor (capped at 64 KiB) and refuses (exit 4) a local chain that is behind it
 or that differs from it at the same sequence number, since the sync is a mirror. A chain that
-is ahead is accepted without proving the remote anchor is its ancestor. A new chain epoch is not
-compared, and its files replace off-host files of the same name. Keep snapshots there, and compare
-every change of `latest_epoch` with a snapshot from before it. A missing anchor on the
+is ahead is accepted without proving the remote anchor is its ancestor. <span class="rs-unreleased">Not in v0.7.0</span>
+Changing epochs in pull mode needs an `approved_epoch_changes` entry for the current remote
+`latest_chain` and the new local `latest_epoch`. Review the backup snapshot before adding
+the pair to the root-owned ledger. Rerun verification and sync together. Invalid anchors
+stop the run. Keep snapshots since the mirror replaces files of the same name. A missing anchor on the
 first sync is skipped; any other pull failure stops the run, and write-only destinations must
 set `RELAY_AUDIT_REMOTE_CHECK=off` explicitly (any value other than `pull` or `off` is refused).
-The sync sets no network timeout, so watch the age of the last anchor for a run that hangs.
+<span class="rs-unreleased">Not in v0.7.0</span> The first sync in pull mode requires rsync to report a successful
+empty file list with no diagnostics (`--ignore-missing-args --stats`). Check both
+rsync versions and read access if the pull fails. Do not ignore a partial transfer.
+<span class="rs-unreleased">Not in v0.7.0</span> The hourly service limits a run to 45 minutes plus a 30-second
+stop grace. Each SSH connection uses a 30-second connection timeout and encrypted
+keepalives after 30 seconds of silence (`ServerAliveCountMax=3`). A responsive
+SSH server can still stall the copy. A manual run needs its own overall deadline.
+Watch the age of the last anchor. After a timeout compare both copies with the
+last independent snapshot before retrying.
+
+<span class="rs-unreleased">Not in v0.7.0</span> The verifier requires regular segment files and rejects symbolic
+links. Every archive must contain chained records. An empty live log after rotation
+is allowed. Only the first retained genesis can have a legacy prefix in its file.
+Preserve and review any unchained archives separately before upgrading the verifier
+([ADR 0007](adr/0007-audit-hash-chain.md#retained-segments-at-the-publication-gate-2026-12-27)).
+
 The verifier and the sync read the `audit.jsonl*` files in `RELAY_AUDIT_LOG_DIR`, so the log
 must keep the name `audit.jsonl`; the chain lock `.audit.jsonl.lock` (§6a) is neither verified
 nor copied. Install steps, the ledger
@@ -994,6 +1160,19 @@ there is none, an entry under the name that v0.6.0 used still counts, so nothing
 again after an upgrade. That name is the `HostName` if the relay reads it from the alias's own
 `Host` block, otherwise the alias itself. A host certificate must name the `HostKeyAlias` as a
 principal.
+
+<span class="rs-unreleased">Not in v0.7.0</span> `user@name` preserves the inventory route and verification
+mode of `name`. An exact alias still wins. Recheck the selected account,
+port, first identity file, jump host and expected host key before upgrading.
+When an alias maps to another hostname, the relay reads its selected options
+before connecting to that hostname. The extra pass can run `Match exec`,
+even if host key checks are disabled. Keep the configuration trusted.
+Restart the relay after editing its inventory or SSH configuration so a
+previously cached connection cannot keep the old route. If a mapped alias
+loses its `HostName`, the relay refuses a new connection. `ProxyJump none`
+cancels a jump inherited from the address. With no identity left after
+`IdentityFile none`, the relay disables client keys for that alias. A
+per-call key or jump still takes precedence.
 
 Provide a JSON inventory via `RELAY_SHELL_INVENTORY` for hosts not in `ssh_config`. It is one
 object keyed by host alias:
@@ -1073,9 +1252,12 @@ already wait ([ADR 0017](adr/0017-bounded-execution-lane.md)).
   [`tools.md`](tools.md).
 - `readonly` - only Tier 0. Useful for an observation-only client.
 
-`guarded` relies on the classifier, and some commands that change state are rated too low
-([`A24-C2`](https://github.com/rmednitzer/relay-shell/blob/main/BACKLOG.md)). `readonly` refuses every command, whatever its rating. Where a command must
-not run, use OS permissions or `readonly`.
+`guarded` relies on the classifier. <span class="rs-unreleased">Not in v0.7.0</span> More package changes
+and commands with global options are rated Tier 2 or 3. Check allow rules
+before upgrading. The classifier recognizes selected verbs and up to six
+options for the [new rules](adr/0003-tiered-authority.md). Other spellings
+can still read too low. Where a command must not run, use OS permissions or
+`readonly`, which refuses every shell command.
 
 A command whose effect its text does not show counts as at least
 `RELAY_SHELL_POLICY_OPAQUE_TIER` (default 2), so `guarded` refuses it unless an allow
@@ -1098,6 +1280,13 @@ verb is Tier 2, and a read verb is Tier 1; an HTTP `DELETE` is Tier 3 and a `POS
 or `PATCH` is Tier 2. These rules read command text. A client that holds cloud
 credentials can still act through an SDK or a program the relay does not read, so give an
 AI client credentials scoped to what it needs.
+
+<span class="rs-unreleased">Not in v0.7.0</span> For `session_send` the relay checks the new input
+and the line it continues, as sent and as edited. A program may have
+consumed the previous input without waiting for Enter. The highest tier
+applies. A deny on one view refuses the call. In guarded mode check
+that each view at Tier 2 or 3 matches the allow rule. The input limit
+also covers text an editing key would erase.
 
 Interactive PTY sessions are classified per input: each `session_send` payload
 is run through the same tier scan as a one-shot command (so a destructive
@@ -1128,6 +1317,19 @@ rebinding answer can differ from the one the connection dials). Enforce hard
 prohibitions with OS/network controls, such as an egress firewall (DNS-rebinding-proof),
 seccomp/AppArmor, a restricted service account or `readonly`/`guarded` mode, not
 the deny list alone. See ADR 0003.
+
+<span class="rs-unreleased">Not in v0.7.0</span> To check more spellings of a command, set
+`RELAY_SHELL_POLICY_DENY_LOGICAL=true` as well as a deny expression. For
+example, `^shell_exec printf report$` then matches `sh -c 'printf report'`
+inside `shell_exec`. The original probes still run first. The additional
+probes cover logical lines and recognized nested commands, each with
+the same tool prefix. `ALLOW` still sees only the original probes.
+
+Test the expression on representative input first. Text that is data can
+also match. The [reader](tools.md) has limits and cannot predict runtime
+expansions. Reading a local script for its tier does not make that file
+a deny probe. The switch defaults to `false` and has no effect without
+`RELAY_SHELL_POLICY_DENY`. Remove the switch before downgrading.
 
 ### 8a. Tier-3 confirmation broker (optional)
 
@@ -1185,6 +1387,10 @@ cut, marked), signs it with
 `<file>.sig` back to the client, which passes them to
 `operation_confirm(token=..., signature=...)` and re-issues the call. Keep the
 line private. If a masked value affects the decision, decline and re-plan.
+<span class="rs-unreleased">Not in v0.7.0</span> A signed `mask_warning` flags replacements that span
+whitespace or shell syntax in the operation or target. A hidden word
+can also change the effect. Ask for an inspectable script if in doubt.
+
 A redacted operation too large to display produces `action=confirm_too_large`
 without issuing a token. So does a command or target that is longer than the
 redaction scan.
@@ -1264,6 +1470,7 @@ annotated template. Every setting, with its default:
 | `TRANSPORT` | `stdio` | `stdio`, `http` | §4, §5 |
 | `HTTP_HOST` | `127.0.0.1` | host or address | §4 |
 | `HTTP_PORT` | `8080` | 1..65535 | §4 |
+| `HTTP_LEGACY_SESSIONS` | `false` | bool, requires HTTP and OAuth | §6a-i |
 | `ALLOW_UNAUTH_NETWORK` | `false` | bool | below |
 | `MAX_OUTPUT` | `65536` | 1024..16777216 bytes | below |
 | `MAX_OUTPUT_HARD` | `1048576` | 4096..134217728 bytes | below |
@@ -1279,6 +1486,7 @@ annotated template. Every setting, with its default:
 | `SESSION_BUFFER_BYTES` | `262144` | 4096..16777216 bytes | below |
 | `POLICY_MODE` | `open` | `open`, `guarded`, `readonly` | §8 |
 | `POLICY_DENY` | empty | regex | §8 |
+| `POLICY_DENY_LOGICAL` | `false` | bool | §8, <span class="rs-unreleased">Not in v0.7.0</span> |
 | `POLICY_ALLOW` | empty | regex | §8 |
 | `POLICY_OPAQUE_TIER` | `2` | 1-3 | §8 |
 | `UNSAFE_NOTICES` | `true` | bool | §8 |
@@ -1309,9 +1517,9 @@ annotated template. Every setting, with its default:
 | `AUTH_SINGLE_CLIENT` | `true` | bool | §5 |
 | `AUTH_REQUIRE_APPROVAL` | `true` | bool | §5 |
 | `AUTH_REQUESTS_PER_MINUTE` | `0` (off) | 0..60000 | [`auth.md`](auth.md#optional-request-limits) |
-| `AUTH_ACCESS_TTL` | `3600` | at least 60 s | [`auth.md`](auth.md#defaults-at-a-glance) |
-| `AUTH_REFRESH_TTL` | `2592000` | at least 300 s | [`auth.md`](auth.md#defaults-at-a-glance) |
-| `AUTH_CODE_TTL` | `300` | at least 30 s | [`auth.md`](auth.md#defaults-at-a-glance) |
+| `AUTH_ACCESS_TTL` | `3600` | 60–86400 s (upper limit <span class="rs-unreleased">Not in v0.7.0</span>) | [`auth.md`](auth.md#defaults-at-a-glance) |
+| `AUTH_REFRESH_TTL` | `2592000` | 300–7776000 s (upper limit <span class="rs-unreleased">Not in v0.7.0</span>) | [`auth.md`](auth.md#defaults-at-a-glance) |
+| `AUTH_CODE_TTL` | `300` | 30–600 s (upper limit <span class="rs-unreleased">Not in v0.7.0</span>) | [`auth.md`](auth.md#defaults-at-a-glance) |
 
 The shipped systemd unit sets `TRANSPORT=http`, `HTTP_HOST=127.0.0.1`, `HTTP_PORT=8080` and
 `AUDIT_PATH` explicitly; values in `/etc/relay-shell/relay-shell.env` override them.
@@ -1340,7 +1548,11 @@ Notes on the settings marked "below":
   a call past that is refused `queue_full` without running (`0`: a call never waits). Session I/O, `session_kill`, listings, forward closing, `server_info`, `audit_tail`
   and `operation_confirm` never wait for a slot, and spawns and forwards have their own caps
   ([ADR 0017](adr/0017-bounded-execution-lane.md)). A `session_send` can wait for its program and for an
-  earlier text to the same session ([§6a-ii](#6a-ii-input-typed-into-sessions)). `server_info.execution` and the §9a gauges
+  earlier text to the same session ([§6a-ii](#6a-ii-input-typed-into-sessions)).
+  <span class="rs-unreleased">Not in v0.7.0</span> The two waits on a local terminal share the default
+  command timeout, capped at the maximum. Inspect the session after a
+  timeout because the terminal may have accepted a prefix.
+  `server_info.execution` and the §9a gauges
   and histograms show occupancy and waits.
 - **Input size.** `RELAY_SHELL_MAX_INPUT` bounds the combined [policy
   text](tools.md#policy-and-tiers) in characters. The runner denies oversized
@@ -1555,6 +1767,12 @@ lost. Live-host recovery, cross-version state migration beyond the
 [§11b](#11b-cross-version-migration-and-rollback-limits) fixture, OAuth with a real client,
 edge TLS, off-host custody and full-host disaster recovery are not covered by the rehearsal.
 Qualify them separately.
+
+<span class="rs-unreleased">Not in v0.7.0</span> The [loopback edge tests](runbook.md#33-security-sensitive-diffs)
+use a temporary CA to check certificate trust and the source allowlist
+with a synthetic upstream. They do not contact an ACME service. Before
+cutover, verify the public name, certificate chain and renewal, then
+[qualify each OAuth client](auth.md#authorization-response-issuer) through the edge.
 
 ### 11b. Cross-version migration and rollback limits
 

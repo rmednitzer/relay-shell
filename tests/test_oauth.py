@@ -49,7 +49,7 @@ def test_state_dir_permission_enforcement(tmp_path: Path, monkeypatch: pytest.Mo
         return d
 
     # Simulate "cannot tighten": chmod is a no-op, as for a dir we don't own.
-    monkeypatch.setattr(Path, "chmod", lambda self, mode: None)
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)
 
     loose = make(0o755)
     with pytest.raises(PermissionError, match="group/other-accessible"):
@@ -154,17 +154,13 @@ async def test_non_lockdown_still_allows_client_update(tmp_path: Path) -> None:
     assert [str(u) for u in got.redirect_uris] == ["https://b/cb"]
 
 
-async def test_revoke_access_token_removes_only_access(tmp_path: Path) -> None:
-    """Revoking an access token must not cascade to its paired refresh token.
-
-    RFC 7009 section 2.1 permits revoking the paired refresh token. This provider
-    keeps it. The test below checks revocation in the other direction.
-    """
+async def test_revoke_legacy_access_token_removes_only_access(tmp_path: Path) -> None:
+    """Without a distinct grant ID, revocation must preserve other tokens."""
     from mcp.server.auth.provider import AccessToken
     from mcp.shared.auth import OAuthClientInformationFull
 
     p = _provider(tmp_path)
-    issued = p._issue("client-a", ["mcp:tools"])
+    issued = p._issue("client-a", ["mcp:tools"], family="legacy")
     assert await p.load_access_token(issued.access_token) is not None
     await p.revoke_token(
         AccessToken(
@@ -180,12 +176,12 @@ async def test_revoke_access_token_removes_only_access(tmp_path: Path) -> None:
     assert await p.load_refresh_token(client, issued.refresh_token) is not None
 
 
-async def test_revoke_refresh_token_removes_refresh(tmp_path: Path) -> None:
+async def test_revoke_legacy_refresh_token_removes_only_refresh(tmp_path: Path) -> None:
     from mcp.server.auth.provider import RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull
 
     p = _provider(tmp_path)
-    issued = p._issue("client-a", ["mcp:tools"])
+    issued = p._issue("client-a", ["mcp:tools"], family="legacy")
     assert issued.refresh_token is not None
     client = OAuthClientInformationFull(client_id="client-a", redirect_uris=["https://x/cb"])
     assert await p.load_refresh_token(client, issued.refresh_token) is not None
@@ -198,8 +194,7 @@ async def test_revoke_refresh_token_removes_refresh(tmp_path: Path) -> None:
         )
     )
     assert await p.load_refresh_token(client, issued.refresh_token) is None
-    # The provider keeps the paired access token despite the recommendation
-    # in RFC 7009 section 2.1. Operators must account for its remaining lifetime.
+    # Legacy records cannot identify the corresponding grant.
     assert await p.load_access_token(issued.access_token) is not None
 
 
@@ -586,9 +581,9 @@ def test_store_save_uses_unique_private_temp_and_leaves_no_litter(tmp_path: Path
     from relay_shell.auth.oauth import _Store
 
     store = _Store(tmp_path / "clients.json")
-    store.save({"a": 1})
-    store.save({"a": 2})
-    assert store.load() == {"a": 2}
+    store.save({"a": {"client_id": "a"}})
+    store.save({"b": {"client_id": "b"}})
+    assert store.load() == {"b": {"client_id": "b"}}
     assert sorted(f.name for f in tmp_path.iterdir()) == ["clients.json"]
     assert stat.S_IMODE((tmp_path / "clients.json").stat().st_mode) == 0o600
 
@@ -600,6 +595,6 @@ def test_store_save_as_root_keeps_state_dir_ownership(tmp_path: Path) -> None:
     from relay_shell.auth.oauth import _Store
 
     os.chown(tmp_path, 12345, 12345)
-    _Store(tmp_path / "approvals.json").save({"a": 1})
+    _Store(tmp_path / "approvals.json").save({"a": {"approved": True}})
     st = (tmp_path / "approvals.json").stat()
     assert (st.st_uid, st.st_gid) == (12345, 12345)

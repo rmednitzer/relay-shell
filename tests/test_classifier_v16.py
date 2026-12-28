@@ -5,10 +5,9 @@ Each group pairs the commands that must now escalate with near-misses that must 
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
+from helpers import assert_linear_text
 from relay_shell.policy import Tier, classify
 
 
@@ -134,6 +133,8 @@ def test_state_changes_that_were_tier1_are_now_tier2(command: str) -> None:
         "echo x > ~/.bashrc.bak",
         "echo timeout 5 reboot",
         "man nice -n 10 reboot",
+        "man restic forget",
+        "man virsh vol-delete",
         "grep redis-cli FLUSHDB docs",
         "echo redis-cli FLUSHALL",
         "printf '%s' 'r\\\nm -rf /srv'",
@@ -237,6 +238,4 @@ def test_patterns_version_16_or_later() -> None:
     ],
 )
 def test_new_patterns_are_linear_on_adversarial_input(payload: str) -> None:
-    started = time.perf_counter()
-    classify("shell_exec", payload)
-    assert time.perf_counter() - started < 2.0
+    assert_linear_text(lambda text: classify("shell_exec", text), payload)

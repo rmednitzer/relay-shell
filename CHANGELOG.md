@@ -6,6 +6,157 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `server_info.protocol_version` reports the MCP revision of that call.
+  Check it before relying on HTTP cancellation (A24-R9).
+- `RELAY_SHELL_HTTP_LEGACY_SESSIONS=true` lets older OAuth clients cancel
+  a call using its protocol session and request ID. The default remains
+  stateless. [Review session limits and proxy handling](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+  before enabling it (A24-R9).
+- `--auth-import-client CLIENT_ID FILE` stages a reviewed public HTTPS web
+  client for separate approval. This is [offline registration](docs/auth.md#offline-client-import).
+  Automatic metadata discovery remains off (A24-A8).
+- OAuth discovery now advertises RFC 9207. Successful and error callbacks
+  carry the published `iss` exactly once, even if the SDK supplies it too.
+  Check older callback URLs for a fragment or any `iss` query parameter
+  before upgrading (A24-A8).
+- `RELAY_SHELL_POLICY_DENY_LOGICAL=true` also checks deny expressions on
+  logical shell lines and recognized nested commands. It defaults to off.
+- Added an offline check of maintainer advisory reviews for the candidate and latest
+  release. It verifies the release tag and compares both Python profiles on each commit.
+
+### Fixed
+
+- Editing keys inside nested quoted values now keep following commands
+  visible in audit records and signed descriptions (A24-S14). Literal
+  script fields retain their existing reading.
+- Selected Btrfs, restic, Borg, rclone, Proxmox and libvirt deletion
+  commands now read as Tier 3 (A24-C4). Review guarded allow rules and
+  optional confirmation before upgrading. Open mode still admits them.
+- Cancelling a local command during launch now keeps its execution slot through
+  process group cleanup. A second cancellation cannot skip that cleanup.
+- Revoking an active token from a new OAuth grant invalidates the whole
+  grant. Legacy tokens retain single-token revocation. The HTTP 401
+  challenge now includes the existing `mcp:tools` scope.
+- The optional syscall audit now keeps answering surviving jobs when the
+  audit callback stalls at shutdown. Filter 5 covers the Linux mount API
+  and truncating opens even without write access.
+- An SFTP timeout now covers opening the channel and copying, after SSH login.
+  A connection lost during a copy reports an unknown outcome. Check the destination
+  for partial files before retrying (A24-S5).
+- Losing the SSH channel before the command reply now reports an unknown
+  outcome even if the connection stays open. Check the target before retrying
+  (A24-S10).
+- Local timeouts, cancellation and `session_kill` now signal the original process group
+  even after its shell has exited. Processes that leave the group can still run (A24-R2).
+- The off-host evidence verifier rejects unchained archives, gaps after chaining
+  begins, symbolic links and special files. Check retained logs before updating
+  the verifier. A failed check stops the sync (A24-E2).
+- The evidence mirror in pull mode refuses an epoch change unless the ledger
+  lists the remote tip and new local epoch in `approved_epoch_changes` (A24-E1).
+  Existing local reset approvals still apply. Invalid anchors stop publication.
+- An audit record that fails to format marks the sink degraded and makes
+  `/readyz` return 503. Calls continue and liveness stays up (A24-R3).
+- A refused `operation_confirm` now sets MCP `isError` and counts as an error
+  on `/metrics`. The response text stays the same (A24-R8).
+- When the SSH connection closes, its forwards leave the active list, the
+  metrics count and the forward limit. Reopen them explicitly if needed (A24-S7).
+- Both audit verifiers report malformed JSON and invalid chain fields by line
+  number. A damaged last line ending in a newline now fails the off-host
+  check. Review existing logs before updating (A24-E3).
+- Malformed SSH host tokens now reach the audit log. Key scans and port
+  forwards reject host names longer than 255 characters before opening a
+  connection or listener (A24-R4).
+- The first audit sync can start an empty mirror even when rsync used to report
+  a broken pipe alongside the missing anchor. The check now requires a successful
+  pull with zero source files. A partial transfer still stops publication.
+- The hourly audit evidence job times out after 45 minutes. SSH now checks
+  for unresponsive peers on the pull and both pushes. Inspect the mirror after
+  an interrupted run before relying on its contents (A24-E6).
+- A program started with `shell_spawn` can open `/dev/tty` and receive
+  terminal signals without an intermediate interactive shell. If the
+  terminal cannot be attached, the launch fails (A24-S9).
+- `user@alias` keeps the inventory entry's port, key, jump host and
+  host verification. Mapped SSH aliases honour tabs, quotes and matching
+  blocks for the six documented options. Check the effective route before
+  upgrading. Resolving it may run a configured `Match exec` even in
+  `ignore` mode (A24-S4).
+- `session_send` bounds local input waits by the server's default
+  command timeout. A timeout can leave a partial input. `session_recv`
+  preserves UTF-8 characters split across reads (A24-S6).
+- A stdio relay now exits after one SIGTERM even when the client keeps its input open. Session and SSH cleanup runs on the serving event loop (A24-R6).
+- The systemd drop-in keeps unrelated sessions running when the kernel kills only a child for lack of memory (A24-D4).
+- The CLI rejects conflicting checks and OAuth administration modes with exit status 2 before running any action (A24-A6).
+- The health collector reports malformed HTTP replies as probe failures and still writes current metrics (A24-D7).
+- The installer distinguishes failure before a transaction is published from an incomplete restoration (A24-D5).
+- Pytest starts with deprecation warnings treated as errors. Async fixtures use a function-scoped event loop (A24-T1).
+- The node exporter drop-in permits `AF_NETLINK` for the ARP and network device collectors (A24-D3).
+- Session input at a recognized password prompt stays out of the audit record
+  and signing prompt across more terminal redraws. Prompt detection remains
+  a heuristic.
+- The runner masks oversized, non-printing or sensitive request IDs in audit records while preserving the original JSON-RPC reply ID (A24-R5).
+- The Caddy access log filters OAuth state from URI and Referer queries and drops MCP session headers in both directions (A24-D6).
+- Cancellation during session input preparation or signature checking now produces an audit record before the call exits (A24-R10).
+- Split argument lists for local `shell_exec` without a shell and for
+  `shell_spawn` in a worker. Classification of very large inputs can still
+  delay other calls (A24-R7).
+
+### Security
+
+- The HTTP entry point omits query strings from Uvicorn access logs.
+  This keeps OAuth state out of these records (A24-D6).
+- Wheel installs require PyJWT 2.15.0 and python-multipart 0.0.36 or later
+  (A24-D14). The locked versions are unchanged.
+- With OAuth approval required and single-client lockdown off, admit up to
+  128 pending registrations and refuse approval after 24 hours. Existing
+  undated pending entries get one grace period on upgrade (A24-A1).
+- Recognize more package changes and state-changing commands with
+  options before the verb. Review guarded mode allow rules and Tier 3
+  confirmations before upgrading (A24-C2).
+- Check each session input and the line it continues before and after edits.
+  A signature cannot approve a send that combines a masked value with
+  an editing key (A24-C6).
+- Update `python-dotenv` in the locked runtime and development profiles
+  to 1.2.5. CVE-2026-142609 affects shell output from the separate
+  `dotenv list` command. Relay Shell loads settings through Python.
+- Mask additional credential names and token formats, direct `sudo -S` input and quoted values in simple literal shell commands (A24-C3).
+- Preserve commands in direct shell input and sign a `mask_warning` when a replacement covers whitespace or shell syntax in the operation or target (A24-C8).
+- Check Host and Origin on the MCP route for every unauthenticated loopback HTTP bind (A24-A2).
+- Warn when OAuth approval or single-client lockdown is off. Cap access at 24 hours, refresh at 90 days per rotation and codes at 10 minutes. Check settings before upgrading (A24-A4).
+- OAuth rejects non-loopback HTTP callbacks. Native clients can choose a port on the registered HTTP loopback IP at authorization. Exchange still requires the selected URL.
+- OAuth refuses damaged or linked state. Refresh rotation replaces the token store once. Rejection checks all files first and keeps the registration until grants have been removed.
+- Refresh reuse after the grace window revokes the matching grant family. Each grant accepts up to 4,096 rotations before a new authorization is needed. Older grants share one legacy family per client.
+- Apply tier and hidden-code checks to nested shell programs and
+  PowerShell continuations. Review guarded rules and confirmations
+  before upgrading (A24-C7).
+- Apply the configured opaque tier when the reader sees a shell
+  program supplied by another command or a partially consumed input.
+  Review guarded rules and confirmations before upgrading (A24-C9).
+
+### Changed
+
+- [Review the upgrade checklist](docs/index.md#released-and-unreleased)
+  against the installed revision. The site follows `main` and links to the
+  [v0.7.0 documentation](https://github.com/rmednitzer/relay-shell/tree/v0.7.0/docs).
+- The dependency audit checks Python 3.12 as well as 3.14. Scheduled and
+  manual runs on `main` also inspect the latest public release locks.
+  [Maintainer review](docs/runbook.md#independent-advisory-review) remains
+  separate (A24-D8, A24-D16).
+- Ruff flags direct process launch through AnyIO. The pinned version
+  remains under [advisory review](docs/release-trust.md#dependency-review-2026-12-28)
+  (A24-D17).
+- Release-only action updates require review. The development setup
+  uses the locked pip bootstrap and the agent template no longer
+  preapproves arbitrary editable installs (A24-D10, A24-D11, A24-D13).
+- The stdio subprocess contributes branch coverage on both Python versions.
+  The threshold remains 90% (OPS-3).
+- The CycloneDX 1.5 inventory identifies Relay Shell in `metadata.component`.
+  Include the root when counting components. Its graph ID and distribution
+  hash stay with the application. For wheel installs, only active requirements
+  of the wheel count as direct dependencies. A package pulled in by another
+  component stays in the inventory (A24-D15).
+
 ## [0.7.0] - 2026-12-25
 
 A pre-1.0 minor release with behaviour changes (see Changed and Security). It updates

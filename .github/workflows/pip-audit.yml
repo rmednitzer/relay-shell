@@ -1,10 +1,8 @@
 name: pip-audit
 
-# CVE scan of the resolved Python dependency tree on every PR + push to
-# main, plus a daily rerun so a CVE landing against a pinned dep
-# surfaces within 24h instead of waiting for the next release-time
-# audit. dependency-review-action (on PR) only reviews *added*
-# dependencies; pip-audit covers the whole graph.
+# Check both Python profiles and the tooling locks on PRs and pushes to main.
+# Daily and manual runs also check the public release locks. A package feed
+# can lag a maintainer advisory. Keep the independent review in runbook §4.7.
 
 on:
   push:
@@ -43,6 +41,7 @@ jobs:
           python-version: "3.14"
           cache: "pip"
           cache-dependency-path: |
+            requirements/development-py3.12.txt
             requirements/development-py3.14.txt
             requirements-audit.txt
 
@@ -70,6 +69,11 @@ jobs:
         # still audited, and pip-audit still exits non-zero on any CVE found.
         run: .audit-tool/bin/pip-audit --path "$AUDIT_SITE_PACKAGES" --skip-editable
 
+      - name: Audit the Python 3.12 development and runtime pins
+        # The development profile contains every runtime pin. Read the
+        # hashed pins directly without installing them on the 3.14 runner.
+        run: .audit-tool/bin/pip-audit --disable-pip --require-hashes --strict -r requirements/development-py3.12.txt
+
       - name: Audit the bootstrap, build, SBOM, audit and documentation locks
         # These tools run outside the subject environment. Audit their pinned
         # versions directly, including the Python 3.12 docs build (SC-4).
@@ -79,3 +83,140 @@ jobs:
           .audit-tool/bin/pip-audit --disable-pip --no-deps -r requirements-audit.txt
           .audit-tool/bin/pip-audit --disable-pip --no-deps -r requirements-bootstrap.txt
           .audit-tool/bin/pip-audit --disable-pip --require-hashes --strict -r requirements-docs.txt
+
+  # Separate subjects: a failed main audit must not suppress the release audit.
+  released:
+    name: Audit latest release locks
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.14"
+
+      - name: Collect public profiles from one signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo" --jq .visibility)" = public
+          tag=$(gh api "$repo/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+.-][0-9A-Za-z.-]+)?$ ]] || exit 1
+          # Never check out release code. Use main's signing policy and
+          # compare each downloaded blob with the verified commit tree.
+          ref="refs/tags/$tag"
+          depth=()
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=(--unshallow); fi
+          git fetch --no-tags --no-recurse-submodules --filter=blob:none "${depth[@]}" \
+            origin "$GITHUB_SHA" "$ref:$ref"
+          test "$(git cat-file -t "$ref")" = tag
+          git -c "gpg.ssh.allowedSignersFile=$PWD/deploy/release-signing.pub" tag -v "$tag" >/dev/null
+          test "$(git cat-file tag "$ref" | sed -n '3s/^tag //p')" = "$tag"
+          sha=$(git rev-parse --verify "$ref^{commit}")
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          locks=$(mktemp -d "$RUNNER_TEMP/release-locks.XXXXXXXX")
+          for path in requirements/{runtime,development}-py3.{12,14}.txt requirements-{audit,bootstrap,build,docs,sbom}.txt; do
+            file="$locks/${path##*/}"
+            gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/$path?ref=$sha" > "$file"
+            test -s "$file"
+            test "$(git hash-object --no-filters "$file")" = "$(git rev-parse "$sha:$path")"
+          done
+          test "$tag" = "$(gh api "$repo/releases/latest" --jq .tag_name)"
+          echo "Auditing $tag at $sha"
+          echo "RELEASE_LOCKS=$locks" >> "$GITHUB_ENV"
+
+      - name: Install the audit tool from main
+        run: |
+          python -m venv .audit-tool
+          .audit-tool/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-bootstrap.txt
+          .audit-tool/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-audit.txt
+          .audit-tool/bin/python -m pip check
+
+      - name: Audit release pins without installing them
+        run: |
+          .audit-tool/bin/python -I - <<'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+
+          folder = Path(os.environ["RELEASE_LOCKS"])
+          profiles = {
+              f"{scope}-py{minor}.txt": "mcp"
+              for scope in ("runtime", "development") for minor in ("3.12", "3.14")
+          }
+          profiles.update({
+              "requirements-audit.txt": "pip-audit", "requirements-bootstrap.txt": "pip",
+              "requirements-build.txt": "hatchling", "requirements-docs.txt": "zensical",
+              "requirements-sbom.txt": "cyclonedx-bom",
+          })
+
+          def key(name):
+              return re.sub(r"[-_.]+", "-", name.lower())
+
+          # Admit plain hash-locked pins only. Do not follow includes,
+          # URLs, dynamic markers, index directives or pip options.
+          pins = {}
+          for name, anchor in profiles.items():
+              expected = pins[name] = {}
+              lines = (folder / name).read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+              for line in lines:
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      continue
+                  match = re.fullmatch(
+                      r"([A-Za-z0-9][A-Za-z0-9_.-]*)==([0-9][A-Za-z0-9_.+!-]*)"
+                      r"(?:[ \t]+--hash=sha256:[a-f0-9]{64})+", line.rstrip()
+                  )
+                  if not match or key(match[1]) in expected:
+                      raise SystemExit(f"Unexpected released requirement in {name}")
+                  expected[key(match[1])] = match[2]
+              if anchor not in expected:
+                  raise SystemExit(f"Incomplete release profile {name}")
+          for minor in ("3.12", "3.14"):
+              runtime = pins[f"runtime-py{minor}.txt"]
+              dev = pins[f"development-py{minor}.txt"]
+              if not runtime.items() <= dev.items():
+                  raise SystemExit(f"Different runtime pins in release profiles for {minor}")
+
+          failed = False
+          for name, expected in pins.items():
+              try:
+                  result = subprocess.run(
+                      [sys.executable, "-I", "-m", "pip_audit", "--disable-pip", "--require-hashes",
+                       "--strict", "--format", "json", "-r", str(folder / name)],
+                      stdout=subprocess.PIPE, text=True, timeout=300, check=False,
+                  )
+                  records = json.loads(result.stdout)["dependencies"]
+                  if not isinstance(records, list) or not all(
+                      isinstance(row, dict) and isinstance(row.get("name"), str)
+                      for row in records
+                  ):
+                      raise ValueError("Malformed dependencies")
+              except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+                  print(f"No valid audit for {name} ({type(error).__name__})", file=sys.stderr)
+                  failed = True
+                  continue
+              found = {key(r["name"]): r.get("version") for r in records}
+              if result.returncode or expected != found or len(records) != len(expected):
+                  print(f"Incomplete or failed release audit for {name}", file=sys.stderr)
+                  failed = True
+              for record in records:
+                  if "skip_reason" in record or not isinstance(record.get("vulns"), list):
+                      print(f"Skipped or incomplete dependency in {name}", file=sys.stderr)
+                      failed = True
+                      continue
+                  for issue in record["vulns"]:
+                      ident = issue.get("id") if isinstance(issue, dict) else None
+                      print(name, ascii(record["name"]), ascii(record.get("version")), ascii(ident))
+                      failed = True
+              print(f"{name} returned {len(records)} of {len(expected)} pins")
+          raise SystemExit(int(failed))
+          PY

@@ -143,6 +143,7 @@ def build_challenge(
     server: str,
     files: Mapping[str, Any] | None = None,
     redacted: int = 0,
+    broad_mask: bool = False,
 ) -> str:
     """The single line the operator signs to approve one planned Tier-3 call.
 
@@ -176,6 +177,11 @@ def build_challenge(
         body["files"] = rendered_files
     if redacted > 0:
         body["redacted"] = int(redacted)
+        if broad_mask:
+            body["mask_warning"] = (
+                "A redaction covers whitespace or shell syntax. "
+                "Check the hidden text independently before signing."
+            )
     return CHALLENGE_PREFIX + json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 

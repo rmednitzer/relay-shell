@@ -64,7 +64,7 @@ fi
 
 BUILD_DIR=
 TRANSACTION=
-MUTATING=false
+TRANSACTION_PHASE=building
 TARGETS=("$PREFIX/venv" /etc/relay-shell /etc/systemd/system/relay-shell.service
          /etc/systemd/system/relay-shell.service.d /etc/logrotate.d/relay-shell)
 finish() {
@@ -74,7 +74,15 @@ finish() {
     if [ -n "$BUILD_DIR" ]; then
         sudo -u relay-shell rm -rf -- "$BUILD_DIR" || result=1
     fi
-    if [ "$result" -ne 0 ] && [ "$MUTATING" = true ]; then
+    if [ "$result" -ne 0 ] && [ "$TRANSACTION_PHASE" != building ]; then
+        # begin can fail or be interrupted on either side of publishing the
+        # pending record. Once it returned, a missing record is a recovery error.
+        if [ "$TRANSACTION_PHASE" = preparing ] &&
+            [ ! -e "$RECOVERY_ROOT/pending.json" ] && [ ! -L "$RECOVERY_ROOT/pending.json" ]; then
+            log "Preparation failed with no pending transaction. Managed targets unchanged by installer."
+            log "Retained private recovery snapshot: $TRANSACTION"
+            exit "$result"
+        fi
         log "Installation failed; restoring prior runtime and managed configuration"
         if require_stopped && /usr/bin/python3 "$TRANSACTION_DRIVER" restore &&
             systemctl daemon-reload &&
@@ -90,7 +98,7 @@ finish() {
         fi
         log "Retained private recovery snapshot: $TRANSACTION"
     elif [ -n "$TRANSACTION" ]; then
-        if [ "$MUTATING" = true ] && ! /usr/bin/python3 "$TRANSACTION_DRIVER" complete; then
+        if [ "$TRANSACTION_PHASE" = mutating ] && ! /usr/bin/python3 "$TRANSACTION_DRIVER" complete; then
             log "FATAL: transaction completion unresolved; retain snapshot: $TRANSACTION" >&2
             exit 1
         fi
@@ -186,8 +194,9 @@ for index in "${!TARGETS[@]}"; do
     fi
 done
 require_stopped || exit 1
-MUTATING=true
+TRANSACTION_PHASE=preparing
 /usr/bin/python3 "$TRANSACTION_DRIVER" begin "$TRANSACTION"
+TRANSACTION_PHASE=mutating
 log "Creating venv at $PREFIX/venv"
 if [ ! -x "$PREFIX/venv/bin/python" ]; then
     sudo -u relay-shell python3 -m venv "$PREFIX/venv"

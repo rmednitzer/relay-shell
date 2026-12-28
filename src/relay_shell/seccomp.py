@@ -18,8 +18,10 @@ the ``CAP_SYS_ADMIN`` path is used. Latching ``no_new_privs`` would silently
 disable set-uid escalation in the child (``sudo`` would stop working), a
 capability regression this project forbids. So the channel activates **only**
 when the server process holds ``CAP_SYS_ADMIN`` (e.g. runs as root, a
-supported privileged posture); otherwise it no-ops and the spawn path is
-unchanged.
+supported privileged posture). Without the channel, one-shot commands
+launch directly. Local PTYs still use the isolated launcher to claim
+the inherited controlling terminal before exec. A failed claim stops
+that launch.
 
 Scope: the one-shot local executor (``shell_exec`` / ``shell_script``
 / ``ssh_keyscan`` via :mod:`relay_shell.shelltools`) and long-lived local
@@ -43,6 +45,7 @@ import asyncio
 import contextlib
 import ctypes
 import errno
+import fcntl
 import logging
 import os
 import platform
@@ -51,6 +54,7 @@ import signal
 import socket
 import struct
 import sys
+import termios
 import threading
 from array import array
 from collections.abc import Callable
@@ -64,9 +68,11 @@ __all__ = [
     "NOTIFIED_SYSCALLS",
     "PRCTL_NOTIFIED_OPTIONS",
     "SECCOMP_FILTER_VERSION",
+    "Launcher",
     "PlatformSupport",
     "SeccompMonitor",
     "SyscallEvent",
+    "await_owned",
     "build_filter",
     "clear_active",
     "get_active",
@@ -80,11 +86,12 @@ _log = logging.getLogger("relay_shell.seccomp")
 # Bump whenever the installed filter or the notified-syscall set changes, so
 # server_info can identify the filter policy in use.
 # Mirrors patterns.PATTERNS_VERSION.
+# 5: mount API and truncating opens on both native ABIs.
 # 4: native AArch64 support. The x86-64 program is unchanged.
 # 3: creat and all openat2 calls joined (pointer flags are not dereferenced).
 # 2: prctl joined the notified set, gated on the privilege-relevant
 #    PRCTL_NOTIFIED_OPTIONS via the eq-any predicate (runbook B-024).
-SECCOMP_FILTER_VERSION: Final = 4
+SECCOMP_FILTER_VERSION: Final = 5
 
 # --- kernel ABI constants (validated against a live host; see ADR 0006) -----
 
@@ -128,6 +135,14 @@ _SYSCALLS: Final[dict[str, dict[str, int]]] = {
         "open": 2,
         "creat": 85,
         "openat2": 437,
+        "open_tree": 428,
+        "move_mount": 429,
+        "fsopen": 430,
+        "fsconfig": 431,
+        "fsmount": 432,
+        "fspick": 433,
+        "mount_setattr": 442,
+        "open_tree_attr": 467,
         "prctl": 157,
     },
     # Linux arm64 UAPI (asm/unistd_64.h). libc routes open and creat to openat.
@@ -149,6 +164,14 @@ _SYSCALLS: Final[dict[str, dict[str, int]]] = {
         "setresgid": 149,
         "openat": 56,
         "openat2": 437,
+        "open_tree": 428,
+        "move_mount": 429,
+        "fsopen": 430,
+        "fsconfig": 431,
+        "fsmount": 432,
+        "fspick": 433,
+        "mount_setattr": 442,
+        "open_tree_attr": 467,
         "prctl": 167,
     },
 }
@@ -159,10 +182,9 @@ _AUDIT_ARCH: Final[dict[str, int]] = {
 # syscall(2) number for seccomp(2) itself, per arch.
 _NR_SECCOMP: Final[dict[str, int]] = {"x86_64": 317, "aarch64": 277}
 
-# Open flags marking write/create intent: O_WRONLY(1) | O_RDWR(2) | O_CREAT(0o100).
-# A read-only open ANDs to 0 and is not notified, which keeps volume bounded (a
-# plain `ls` or the dynamic linker opening libraries does not trap).
-_O_WRITE_MASK = 0o100 | 0o1 | 0o2  # 0x43
+# O_WRONLY | O_RDWR | O_CREAT | O_TRUNC. Even O_RDONLY may truncate.
+# Ordinary read-only opens (including library loads) do not trap.
+_O_WRITE_MASK = 0o1 | 0o2 | 0o100 | 0o1000
 
 # prctl(2) `option` values that change the privilege / capability / traceability
 # posture of the calling process (validated against a live host's
@@ -218,6 +240,14 @@ NOTIFIED_SYSCALLS: Final[tuple[_Notify, ...]] = (
     _Notify("ptrace"),
     _Notify("mount"),
     _Notify("umount2"),
+    _Notify("open_tree"),
+    _Notify("move_mount"),
+    _Notify("fsopen"),
+    _Notify("fsconfig"),
+    _Notify("fsmount"),
+    _Notify("fspick"),
+    _Notify("mount_setattr"),
+    _Notify("open_tree_attr"),
     _Notify("unshare"),
     _Notify("setns"),
     _Notify("chroot"),
@@ -377,7 +407,7 @@ def build_filter(arch: str) -> bytes:
     Shape: guard on ``data.arch`` (anything else -> ALLOW), then dispatch on
     ``data.nr``. Unconditional syscalls branch straight to NOTIFY; ``open`` /
     ``openat`` first load their flags argument and NOTIFY only when a
-    write/create bit is set; ``prctl`` loads its ``option`` argument and
+    write/create/truncate bit is set; ``prctl`` loads its ``option`` argument and
     NOTIFYs only when it equals one of :data:`PRCTL_NOTIFIED_OPTIONS`.
     Anything unmatched falls to ALLOW.
     """
@@ -617,12 +647,21 @@ class _DetachedServer:
                         target=self._run, name="relay-seccomp-detached", daemon=True
                     )
                     self._thread.start()
+                # One wake per batch. A full pipe must never block adoption
+                # while the thread needs this same lock to take the batch.
+                if not self._pending:
+                    assert self._wake_w is not None
+                    os.write(self._wake_w, b"x")
                 self._pending.append((fd, recv_cmd, send_cmd, size, resp_pack))
-                assert self._wake_w is not None
-                os.write(self._wake_w, b"x")
             except Exception:  # noqa: BLE001 - never raise into stop()
-                if self._pending and self._pending[-1][0] == fd:
-                    self._pending.pop()
+                if self._thread is None or not self._thread.is_alive():
+                    # Retry a failed first start on the next adoption.
+                    self._thread = None
+                    for end in (self._wake_r, self._wake_w):
+                        if end is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(end)
+                    self._wake_r = self._wake_w = None
                 return False
         return True
 
@@ -684,7 +723,7 @@ class _DetachedServer:
 _DETACHED = _DetachedServer()
 
 
-async def _await_owned[T](task: asyncio.Task[T]) -> T:
+async def await_owned[T](task: asyncio.Task[T]) -> T:
     """Finish an owned worker even if its caller is cancelled repeatedly."""
     cancelled = False
     while not task.done():
@@ -696,6 +735,74 @@ async def _await_owned[T](task: asyncio.Task[T]) -> T:
     if cancelled:
         raise asyncio.CancelledError
     return result
+
+
+class Launcher:
+    """One isolated exec, optionally with a listener socket (ADR 0014)."""
+
+    def __init__(self, channel: int = -1, arch: str = "") -> None:
+        self._channel = channel
+        self._arch = arch
+        self._read, self._write = os.pipe()
+        self.pass_fds = (self._write,) if channel < 0 else (channel, self._write)
+
+    def wrap_argv(self, argv: list[str], *, terminal: bool = False) -> list[str]:
+        return [
+            sys.executable,
+            "-I",
+            "-S",
+            str(Path(__file__).resolve()),
+            str(self._channel),
+            str(self._write),
+            self._arch,
+            "--pty" if terminal else "--",
+            *argv,
+        ]
+
+    def close(self) -> None:
+        for fd in (self._read, self._write):
+            if fd >= 0:
+                os.close(fd)
+        self._read = self._write = -1
+
+    async def _status(self) -> bytes:
+        # A successful exec closes the pipe. Require the launcher's marker too:
+        # the interpreter could have exited before terminal setup even began.
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        os.set_blocking(self._read, False)
+        loop.add_reader(self._read, ready.set)
+        try:
+            status = b""
+            while len(status) < 32:
+                await ready.wait()
+                ready.clear()
+                try:
+                    block = os.read(self._read, 32)
+                except BlockingIOError:  # stale readiness after a partial status
+                    continue
+                if not block:
+                    return status
+                status += block
+            raise OSError(errno.EIO, "invalid launcher status")
+        finally:
+            loop.remove_reader(self._read)
+
+    async def wait_exec(self, proc: asyncio.subprocess.Process) -> None:
+        os.close(self._write)
+        self._write = -1
+        try:
+            async with asyncio.timeout(_START_HANDSHAKE_TIMEOUT):
+                status = await self._status()
+                if status != b"+":
+                    raw = status.removeprefix(b"+")
+                    code = int(raw) if raw.isdigit() and len(raw) < 6 else errno.EIO
+                    raise OSError(code, os.strerror(code))
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await await_owned(asyncio.create_task(proc.wait()))
+            raise
 
 
 class SeccompMonitor:
@@ -734,8 +841,7 @@ class SeccompMonitor:
         self._fprog: ctypes.Structure | None = None
         self._psock: socket.socket | None = None
         self._csock: socket.socket | None = None
-        self._exec_r: int | None = None
-        self._exec_w: int | None = None
+        self.launcher: Launcher | None = None
         self._used = False
 
         # Supervisor state.
@@ -743,6 +849,9 @@ class SeccompMonitor:
         self._stop_r: int | None = None
         self._stop_w: int | None = None
         self._thread: threading.Thread | None = None
+        # Never hold this lock across poll, an ioctl, a join or a log callback.
+        self._state = threading.Lock()
+        self._receiving = False
         self._stopped = False
         self._count = 0
 
@@ -771,60 +880,23 @@ class SeccompMonitor:
         self._fprog = _Fprog(len(prog) // 8, ctypes.cast(self._prog_buf, ctypes.c_void_p))
         self._psock, self._csock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._stop_r, self._stop_w = os.pipe()
-        self._exec_r, self._exec_w = os.pipe()
+        self.launcher = Launcher(self._csock.fileno(), self._arch)
         self._thread = threading.Thread(
             target=self._supervise, name="relay-seccomp-notify", daemon=True
         )
         self._thread.start()
-        return {"pass_fds": (self._csock.fileno(), self._exec_w)}
+        return {"pass_fds": self.launcher.pass_fds}
 
     def wrap_argv(self, argv: list[str]) -> list[str]:
-        """Fresh isolated interpreter; target arguments are never shell-interpolated."""
-        if self._csock is None:
-            return argv
-        return [
-            sys.executable,
-            "-I",
-            "-S",
-            str(Path(__file__).resolve()),
-            str(self._csock.fileno()),
-            str(self._exec_w),
-            self._arch,
-            "--",
-            *argv,
-        ]
+        return self.launcher.wrap_argv(argv) if self.launcher else argv
 
     async def wait_exec(self, proc: asyncio.subprocess.Process) -> None:
-        """Preserve Popen's exec-failure contract across the launcher hop."""
-        if self._exec_w is None or self._exec_r is None:
-            return
-        os.close(self._exec_w)
-        self._exec_w = None
-        fd = self._exec_r
-
-        def read_status() -> bytes:
-            poller = select.poll()
-            poller.register(fd, select.POLLIN | select.POLLHUP)
-            if not poller.poll(_START_HANDSHAKE_TIMEOUT * 1000):
-                raise TimeoutError("seccomp launcher did not exec target in time")
-            return os.read(fd, 32)
-
-        task = asyncio.create_task(asyncio.to_thread(read_status))
-        try:
-            status = await _await_owned(task)
-        except BaseException:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
-            raise
-        if status:
-            code = int(status)
-            await proc.wait()
-            raise OSError(code, os.strerror(code))
+        if self.launcher is not None:
+            await self.launcher.wait_exec(proc)
 
     async def astop(self) -> None:
         """Complete owned cleanup off the event loop, including on cancellation."""
-        await _await_owned(asyncio.create_task(asyncio.to_thread(self.stop)))
+        await await_owned(asyncio.create_task(asyncio.to_thread(self.stop)))
 
     def _install_in_child(self) -> None:  # pragma: no cover
         """Install in a fresh launcher interpreter, never a post-fork callback.
@@ -874,15 +946,24 @@ class SeccompMonitor:
         filter installation, continued child execution depends on a listener;
         stop() hands surviving holders to the bounded detached server.
         """
-        listener = self._handshake()
-        if self._psock is not None:
-            with contextlib.suppress(Exception):
-                self._psock.close()
-        if listener is None:
-            self._degrade("no usable seccomp handshake from child")
-            return
-        self._listener_fd = listener
-        self._drain(listener)
+        try:
+            listener = self._handshake()
+            if self._psock is not None:
+                with contextlib.suppress(OSError):
+                    self._psock.close()
+            if listener is None:
+                self._degrade("no usable seccomp handshake from child")
+                return
+            with self._state:
+                self._listener_fd = listener
+                if self._stopped:
+                    return
+            self._drain(listener)
+        finally:
+            # Also cover a late handshake or a drain failure before stop().
+            self._retire_listener()
+            with self._state:
+                self._close_controls()
 
     def _handshake(self) -> int | None:
         """Wait for the child's status datagram; return the listener fd or None."""
@@ -892,8 +973,10 @@ class SeccompMonitor:
         poller.register(self._psock.fileno(), select.POLLIN)
         poller.register(self._stop_r, select.POLLIN)
         events = dict(poller.poll(_START_HANDSHAKE_TIMEOUT * 1000))
-        if self._stop_r in events or self._psock.fileno() not in events:
-            return None  # stop requested, or the child never sent a status
+        # A queued descriptor wins over a simultaneous stop. Dropping
+        # that datagram could close the only listener of a surviving job.
+        if not events.get(self._psock.fileno(), 0) & select.POLLIN:
+            return None
         try:
             msg, ancdata, _flags, _addr = self._psock.recvmsg(
                 1, socket.CMSG_SPACE(struct.calcsize("i"))
@@ -935,9 +1018,21 @@ class SeccompMonitor:
         assert _libc is not None
         # Answers CONTINUE first so the child unblocks with minimal latency;
         # auditing the (already-permitted) syscall happens after.
-        keep, parsed = _recv_and_continue(
-            fd, self._recv_cmd, self._send_cmd, self._sizes.notif, _RESP_PACK
-        )
+        with self._state:
+            if self._stopped:
+                return False
+            self._receiving = True
+        try:
+            keep, parsed = _recv_and_continue(
+                fd, self._recv_cmd, self._send_cmd, self._sizes.notif, _RESP_PACK
+            )
+        finally:
+            with self._state:
+                self._receiving = False
+                stopping = self._stopped
+            if stopping:
+                # The audit callback can stall. Transfer before invoking it.
+                self._retire_listener()
         if parsed is not None:
             _notif_id, pid, nr, args = parsed
             self._dispatch(pid, nr, args)
@@ -966,40 +1061,60 @@ class SeccompMonitor:
             _safe_call(self._on_overflow, pid)
         # beyond the cap: still CONTINUE every syscall, but stop emitting.
 
-    def stop(self) -> None:
-        """Signal the supervisor, join it, and release every fd. Idempotent."""
-        if self._stopped:
+    def _retire_listener(self) -> None:
+        """Take the fd exactly once, never between RECV and CONTINUE."""
+        with self._state:
+            if self._receiving:
+                return
+            listener, self._listener_fd = self._listener_fd, None
+        if listener is None:
             return
-        self._stopped = True
-        if self._stop_w is not None:
-            with contextlib.suppress(Exception):
-                os.write(self._stop_w, b"x")
-        if self._thread is not None:
-            self._thread.join(timeout=_STOP_JOIN_TIMEOUT)
-        listener = self._listener_fd
-        if (
-            listener is not None
-            and (self._thread is None or not self._thread.is_alive())
-            and not self._hung_up(listener)
-            and _DETACHED.adopt(
-                listener, self._recv_cmd, self._send_cmd, self._sizes.notif, _RESP_PACK
-            )
+        live = not self._hung_up(listener)
+        if live and _DETACHED.adopt(
+            listener, self._recv_cmd, self._send_cmd, self._sizes.notif, _RESP_PACK
         ):
-            # Some process still carries the filter (a backgrounded job): closing
-            # the listener now would make its notified syscalls fail with ENOSYS.
-            self._listener_fd = None
-        for attr in ("_listener_fd", "_stop_r", "_stop_w", "_exec_r", "_exec_w"):
-            fd = getattr(self, attr)
+            return
+        with contextlib.suppress(OSError):
+            os.close(listener)
+        if live:
+            self._degrade("failed to hand off a live seccomp listener")
+
+    def _close_controls(self) -> None:
+        """Called under _state only when the supervisor has finished with poll."""
+        for fd in (self._stop_r, self._stop_w):
             if fd is not None:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError):
                     os.close(fd)
-                setattr(self, attr, None)
-        # Defensive: close any socketpair ends a failed/partial flow left open.
-        for sock in (self._psock, self._csock):
-            if sock is not None:
-                with contextlib.suppress(Exception):
-                    sock.close()
-        self._psock = self._csock = None
+        self._stop_r = self._stop_w = None
+        if self._psock is not None:
+            with contextlib.suppress(OSError):
+                self._psock.close()
+            self._psock = None
+
+    def stop(self) -> None:
+        """Stop auditing. A live supervisor retains any resources it still needs."""
+        with self._state:
+            if self._stopped:
+                return
+            self._stopped = True
+            if self._stop_w is not None:
+                with contextlib.suppress(OSError):
+                    os.write(self._stop_w, b"x")
+        # No new receive can start. Do not wait on a stalled callback before
+        # transferring a live listener. An in-progress receive does its own handoff.
+        self._retire_listener()
+        if self.launcher is not None:
+            self.launcher.close()
+            self.launcher = None
+        if self._csock is not None:
+            with contextlib.suppress(OSError):
+                self._csock.close()
+            self._csock = None
+        if self._thread is None or self._thread.ident is None:
+            with self._state:
+                self._close_controls()
+        elif self._thread is not threading.current_thread():
+            self._thread.join(timeout=_STOP_JOIN_TIMEOUT)
 
     @staticmethod
     def _hung_up(fd: int) -> bool:
@@ -1064,15 +1179,7 @@ def clear_active(token: Token[SeccompMonitor | None]) -> None:
         _active.reset(token)
 
 
-def _launch() -> None:  # pragma: no cover - replaces this subprocess with target
-    """Internal launcher entry, invoked by absolute filename with -I -S."""
-    fd = int(sys.argv[1])
-    error_fd = int(sys.argv[2])
-    os.set_inheritable(error_fd, False)
-    arch = sys.argv[3]
-    if sys.argv[4] != "--" or len(sys.argv) < 6:
-        raise SystemExit(2)
-    target = sys.argv[5:]
+def _install_filter(fd: int, arch: str) -> None:  # pragma: no cover - child process
     monitor = SeccompMonitor(cap=1, arch=arch, on_event=lambda _: None, on_overflow=lambda _: None)
     prog = build_filter(arch)
     monitor._prog_buf = (ctypes.c_char * len(prog)).from_buffer_copy(prog)
@@ -1083,12 +1190,27 @@ def _launch() -> None:  # pragma: no cover - replaces this subprocess with targe
     monitor._fprog = Fprog(len(prog) // 8, ctypes.cast(monitor._prog_buf, ctypes.c_void_p))
     monitor._csock = socket.socket(fileno=fd)
     monitor._install_in_child()
-    # Match subprocess restore_signals=True after Python startup ignored SIGPIPE.
-    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
-        sig = getattr(signal, name, None)
-        if sig is not None:
-            signal.signal(sig, signal.SIG_DFL)
+
+
+def _launch() -> None:  # pragma: no cover - isolated subprocess entry
+    fd, error_fd = int(sys.argv[1]), int(sys.argv[2])
+    os.set_inheritable(error_fd, False)
+    if sys.argv[4] not in ("--", "--pty") or len(sys.argv) < 6:
+        raise SystemExit(2)
+    target = sys.argv[5:]
     try:
+        if sys.argv[4] == "--pty":
+            # Popen created a fresh session. Claim only the inherited slave.
+            # Zero forbids stealing a terminal from another session.
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        if fd >= 0:
+            _install_filter(fd, sys.argv[3])
+        # Match subprocess restore_signals=True after Python ignored SIGPIPE.
+        for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                signal.signal(sig, signal.SIG_DFL)
+        os.write(error_fd, b"+")
         os.execvpe(target[0], target, os.environ)
     except OSError as exc:
         os.write(error_fd, str(exc.errno or errno.EIO).encode("ascii"))

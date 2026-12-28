@@ -32,6 +32,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -42,6 +43,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextvars import Context
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import TextIOWrapper
 from logging.handlers import WatchedFileHandler
 from pathlib import Path
@@ -432,6 +434,49 @@ class ChainResult:
     present: bool = True
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def _check_json_values(value: Any, depth: int = 0) -> None:
+    if isinstance(value, (dict, list)):
+        # The decoder's nesting limit varies between Python builds. Bound the
+        # walk before canonicalising or carrying a value into the evidence.
+        if depth >= 512:
+            raise ValueError("record nesting exceeds 512")
+        for child in value.values() if isinstance(value, dict) else value:
+            _check_json_values(child, depth + 1)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+
+
+def _parse_record(raw: bytes) -> dict[str, Any]:
+    """The two verifiers run independently. Keep their record checks in step (A24-E3)."""
+    row = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if not isinstance(row, dict):
+        raise ValueError("expected an audit object")
+    _check_json_values(row)
+    if row.keys().isdisjoint(("seq", "prev", "chain")):
+        return row  # a possible legacy record
+    if type(row.get("seq")) is not int or row["seq"] < 0:
+        raise ValueError("invalid sequence number")
+    for field in ("prev", "chain"):
+        value = row.get(field)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError("invalid chain field")
+    ts = row.get("ts")
+    if not isinstance(ts, str):
+        raise ValueError("missing timestamp")
+    parsed = datetime.fromisoformat(ts)
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp needs an offset")
+    parsed.astimezone(UTC)  # must be representable when ordering segments
+    return row
+
+
 def verify_chain(path: str) -> ChainResult:
     """Verify the hash chain of an audit ``jsonl`` file.
 
@@ -475,16 +520,13 @@ def verify_chain(path: str) -> ChainResult:
     expected_seq = 0
     expected_prev = _CHAIN_GENESIS
     try:
-        with os.fdopen(
-            _open_regular_fd(p, os.O_RDONLY), "r", encoding="utf-8", errors="replace"
-        ) as fh:
+        with os.fdopen(_open_regular_fd(p, os.O_RDONLY), "rb") as fh:
             for lineno, raw in enumerate(fh, start=1):
-                line = raw.strip()
-                if not line:
+                if not raw.strip(b" \t\r\n"):
                     continue
                 try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
+                    rec = _parse_record(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     # A line that is not JSON is a break wherever it is. Before the first
                     # chained record it is most likely the fragment of an interrupted
                     # first append: the record it held is lost, and the chain the relay
@@ -498,7 +540,11 @@ def verify_chain(path: str) -> ChainResult:
                             "or a line that is not a JSON audit record)"
                         )
                     return ChainResult(False, records, start_seq, start_prev, lineno, reason)
-                if not _is_chained(rec):
+                except (ValueError, RecursionError, OverflowError):
+                    # The parser can include untrusted record text in its exception.
+                    reason = f"line {lineno}: invalid audit record"
+                    return ChainResult(False, records, start_seq, start_prev, lineno, reason)
+                if "seq" not in rec:
                     if started:
                         return ChainResult(
                             False,
@@ -543,6 +589,9 @@ def verify_chain(path: str) -> ChainResult:
                 body = {k: v for k, v in rec.items() if k != "chain"}
                 try:
                     computed = _chain_value(rec["prev"], body)
+                except (RecursionError, OverflowError):
+                    reason = f"line {lineno}: record too complex"
+                    return ChainResult(False, records, start_seq, start_prev, lineno, reason)
                 except UnicodeEncodeError:
                     lossy = _lossy_chain_value(rec["prev"], body) == rec["chain"]
                     return ChainResult(
@@ -1118,7 +1167,7 @@ class AuditLogger:
         """Format + append one record, advancing the hash chain under lock.
 
         Shared by :meth:`record` and the syscall-event recorders. Audit must
-        never break a caller, so all failure is swallowed. When chaining is on,
+        never break a caller, so failures mark the sink degraded. When chaining is on,
         the anchor advances once the line has been handed to the logging handler.
         ``logging`` swallows I/O errors from the handler itself (it reports them to
         stderr and returns), so a write that failed on disk still advances the anchor;
@@ -1131,7 +1180,7 @@ class AuditLogger:
         processes sharing the log, and ``_sync_chain`` continues from a record
         another process appended (ADR 0019).
         """
-        with contextlib.suppress(Exception):
+        try:
             formatter = _FORMATTERS.get(self.format, _format_jsonl)
             # No lone surrogate reaches the log or the chain hash (AU-2).
             entry = _clean_record(entry)
@@ -1146,15 +1195,21 @@ class AuditLogger:
                     entry["prev"] = self._prev
                     chain = _chain_value(self._prev, entry)
                     entry["chain"] = chain
+                    # Preserve a previous write gap if formatting itself fails.
+                    message = formatter(entry)
                     # The handler sets the flag again if this write fails.
                     self._append_failed = False
-                    self._write(formatter(entry))
+                    self._write(message)
                     self._seq += 1
                     self._prev = chain
                     self._ends_clean = not self._append_failed
                     self._seen = self._stat_active()
             else:
                 self._write(formatter(entry))
+        except Exception:  # noqa: BLE001 - audit failure must not break the call
+            # A formatter can include record data in the exception. Report the
+            # loss without echoing it to a health endpoint or the same sink.
+            self.mark_degraded("audit record preparation or write failed at runtime")
 
     def tail(self, lines: int) -> str:
         """Return the last ``lines`` audit records as on-disk text lines.

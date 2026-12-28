@@ -24,6 +24,7 @@ import re
 import socket
 import struct
 import sys
+import threading
 import time
 from array import array
 from collections.abc import Callable
@@ -366,6 +367,135 @@ async def test_pty_spawn_failure_stops_adopted_monitor() -> None:
     assert m._stopped  # no child: the supervisor must not outlive the attempt
 
 
+@pytest.mark.parametrize("audited", [False, True])
+async def test_pty_owns_the_controlling_terminal(tmp_path: Path, audited: bool) -> None:
+    """A24-S9: the program itself can open /dev/tty and Ctrl-C reaches its group."""
+    from relay_shell.sessions import LocalPtyTransport, SessionRegistry
+
+    (tmp_path / "sitecustomize.py").write_text("raise SystemExit(90)\\n")
+    (tmp_path / "termios.py").write_text("raise SystemExit(91)\\n")
+    code = """
+import os, signal, sys
+assert os.getcwd() == sys.argv[1]
+assert sys.argv[2] == 'literal; $HOME'
+assert os.getsid(0) == os.getpid() == os.getpgrp() == os.tcgetpgrp(0)
+with open('/dev/tty', 'wb', buffering=0) as tty:
+    assert os.tcgetpgrp(tty.fileno()) == os.getpgrp()
+    assert os.get_terminal_size(tty.fileno()) == (93, 26)
+    def stop(*args):
+        tty.write(b'interrupted')
+        raise SystemExit(0)
+    signal.signal(signal.SIGINT, stop)
+    tty.write(b'ready')
+    signal.pause()
+"""
+    reg = SessionRegistry(2, 60, 4096)
+    monitor = _monitor() if audited else None
+    token = seccomp.set_active(monitor) if monitor else None
+    try:
+        tr = await LocalPtyTransport.spawn(
+            [sys.executable, "-I", "-S", "-c", code, str(tmp_path), "literal; $HOME"],
+            cwd=str(tmp_path),
+            env={"PYTHONPATH": str(tmp_path)},
+            cols=93,
+            rows=26,
+        )
+        sess = await reg.add(kind="local", title="test", transport=tr, cols=93, rows=26)
+        async with asyncio.timeout(10):
+            for expected in ("ready", "interrupted"):
+                text = ""
+                while expected not in text:
+                    text += await reg.recv(sess.id, timeout=1, max_bytes=4096)
+                    assert "ended" not in text and "Traceback" not in text, text
+                if expected == "ready":
+                    await reg.send(sess.id, b"\x03")
+            assert await tr._proc.wait() == 0
+    finally:
+        if token is not None:
+            seccomp.clear_active(token)
+        await reg.shutdown()
+    if monitor:
+        assert monitor._stopped
+
+
+async def test_no_target_after_controlling_terminal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relay_shell import sessions
+
+    # A pipe cannot be acquired as a terminal. No fallback to a plain spawn.
+    monkeypatch.setattr(sessions.pty, "openpty", os.pipe)
+    marker = tmp_path / "ran"
+    try:
+        tr = await sessions.LocalPtyTransport.spawn(
+            ["/usr/bin/touch", str(marker)], cwd=None, env={}, cols=80, rows=24
+        )
+    except OSError as exc:
+        assert exc.errno == errno.ENOTTY
+    else:
+        await tr.aclose()
+        pytest.fail("the target was started without a controlling terminal")
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("audited", [False, True])
+async def test_a_pty_reports_a_denied_target(tmp_path: Path, audited: bool) -> None:
+    from relay_shell.sessions import LocalPtyTransport
+
+    monitor = _monitor() if audited else None
+    token = seccomp.set_active(monitor)
+    try:
+        with pytest.raises(PermissionError):
+            await LocalPtyTransport.spawn([str(tmp_path)], cwd=None, env={}, cols=80, rows=24)
+    finally:
+        seccomp.clear_active(token)
+    if monitor:
+        assert monitor._stopped
+
+
+@pytest.mark.parametrize("failure", ["early-exit", "timeout", "cancel"])
+async def test_a_pty_never_adopts_an_unconfirmed_launcher(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relay_shell.sessions import LocalPtyTransport
+
+    procs: list[asyncio.subprocess.Process] = []
+    waiting = asyncio.Event()
+    real_wait = seccomp.Launcher.wait_exec
+
+    async def observe(self: seccomp.Launcher, proc: asyncio.subprocess.Process) -> None:
+        procs.append(proc)
+        waiting.set()
+        await real_wait(self, proc)
+
+    def fake(self: seccomp.Launcher, argv: list[str], *, terminal: bool) -> list[str]:
+        assert terminal
+        if failure == "early-exit":
+            return ["/bin/true"]
+        # The marker is not a successful exec until the pipe also closes.
+        code = f"import os, time; os.write({self.pass_fds[0]}, b'+'); time.sleep(20)"
+        return [sys.executable, "-I", "-S", "-c", code]
+
+    monkeypatch.setattr(seccomp, "_START_HANDSHAKE_TIMEOUT", 1)
+    monkeypatch.setattr(seccomp.Launcher, "wrap_argv", fake)
+    monkeypatch.setattr(seccomp.Launcher, "wait_exec", observe)
+    task = asyncio.create_task(
+        LocalPtyTransport.spawn(["unused"], cwd=None, env={}, cols=80, rows=24)
+    )
+    await asyncio.wait_for(waiting.wait(), 5)
+    if failure == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif failure == "timeout":
+        with pytest.raises(TimeoutError):
+            await task
+    else:
+        with pytest.raises(OSError, match=os.strerror(errno.EIO)):
+            await task
+    assert len(procs) == 1 and procs[0].returncode is not None
+
+
 async def test_pty_spawn_without_monitor_is_unchanged() -> None:
     from relay_shell.sessions import LocalPtyTransport
 
@@ -447,7 +577,8 @@ def test_supervise_handshakes_then_drains_to_completion() -> None:
     # Full _supervise: receive a (hung-up) pipe as the fake listener, then
     # _drain sees POLLHUP and returns, covering the success tail with no
     # privilege and no real notification.
-    m = _monitor()
+    gaps: list[str] = []
+    m = _monitor(on_degraded=gaps.append)
     _wire(m)
     lr, lw = os.pipe()
     os.close(lw)  # hang up the read end so _drain breaks immediately
@@ -458,7 +589,11 @@ def test_supervise_handshakes_then_drains_to_completion() -> None:
             [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [lr]))],
         )
         m._supervise()
-        assert m._listener_fd is not None  # the dup of lr
+        # No holder remains. Even before stop(), a finished supervisor
+        # has already retired the duplicate and closed its control pipe.
+        assert not gaps
+        assert m._listener_fd is None
+        assert m._stop_r is m._stop_w is None
     finally:
         with contextlib.suppress(OSError):
             os.close(lr)
@@ -922,21 +1057,23 @@ def test_hung_up_reports_whether_the_filter_holders_are_gone() -> None:
 def test_detached_server_keeps_a_live_listener_and_closes_it_on_hangup() -> None:
     server = seccomp._DetachedServer()
     lr, lw = os.pipe()
-    assert server.adopt(lr, 0, 0, 80, seccomp._RESP_PACK)
+    # After adoption the server owns the read end. Closing its number
+    # again can affect a descriptor opened by an unrelated test.
+    adopted = server.adopt(lr, 0, 0, 80, seccomp._RESP_PACK)
     try:
+        assert adopted
         time.sleep(0.3)
         assert not _closed(lr)  # the filter holder (write end) is still alive
         assert server.count() == 1
-        os.close(lw)
-        assert _wait_closed(lr)  # hang-up -> listener released
-        deadline = time.monotonic() + 3
-        while server.count() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert server.count() == 0
     finally:
-        for fd in (lr, lw):
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        if not adopted:
+            os.close(lr)
+        os.close(lw)
+    assert _wait_closed(lr)  # hang-up -> listener released
+    deadline = time.monotonic() + 3
+    while server.count() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.count() == 0
 
 
 def test_detached_server_closes_the_oldest_beyond_its_cap(
@@ -946,16 +1083,21 @@ def test_detached_server_closes_the_oldest_beyond_its_cap(
     server = seccomp._DetachedServer()
     first_r, first_w = os.pipe()
     second_r, second_w = os.pipe()
+    owned = {first_r, first_w, second_r, second_w}
     try:
         assert server.adopt(first_r, 0, 0, 80, seccomp._RESP_PACK)
+        owned.remove(first_r)
         time.sleep(0.2)
         assert server.adopt(second_r, 0, 0, 80, seccomp._RESP_PACK)
+        owned.remove(second_r)
         assert _wait_closed(first_r)  # evicted (with a logged warning)
         assert not _closed(second_r)
     finally:
-        for fd in (first_r, first_w, second_r, second_w):
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        # After both adoptions, only the writers are ours. Let the
+        # server finish closing the last reader before another test runs.
+        for fd in owned:
+            os.close(fd)
+    assert _wait_closed(second_r)
 
 
 def test_stop_hands_a_live_listener_to_the_detached_server(
@@ -1068,7 +1210,6 @@ async def test_launcher_isolated_from_cwd_and_pythonpath(tmp_path: Path) -> None
 async def test_async_stop_keeps_loop_responsive_and_completes_on_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import threading
 
     m = _monitor()
     entered, release = threading.Event(), threading.Event()
@@ -1142,3 +1283,223 @@ print("continued")
     finally:
         seccomp.clear_active(token)
         await m.astop()
+
+
+@pytest.mark.parametrize(
+    ("abi", "audit", "openat"), [("x86_64", _SIM_ARCH, 257), ("aarch64", 0xC00000B7, 56)]
+)
+def test_filter_v5_mount_api_and_truncation(abi: str, audit: int, openat: int) -> None:
+    program = seccomp.build_filter(abi)
+    # Native Linux UAPI numbers, independent of the mapping used to assemble the filter.
+    for number, name in (
+        (428, "open_tree"),
+        (429, "move_mount"),
+        (430, "fsopen"),
+        (431, "fsconfig"),
+        (432, "fsmount"),
+        (433, "fspick"),
+        (442, "mount_setattr"),
+        (467, "open_tree_attr"),
+    ):
+        assert seccomp.syscall_name(abi, number) == name
+        assert _run_bpf(program, arch=audit, nr=number) == _NOTIF
+        assert _run_bpf(program, arch=0x40000003, nr=number) == _ALLOW
+    for number in (427, 434, 441, 443, 457, 458, 466, 468):
+        assert _run_bpf(program, arch=audit, nr=number) == _ALLOW
+    for flags, result in ((0o1000, _NOTIF), (0o2000000, _ALLOW), (0, _ALLOW)):
+        assert _run_bpf(program, arch=audit, nr=openat, args=(0, 0, flags, 0, 0, 0)) == result
+        if abi == "x86_64":
+            assert _run_bpf(program, arch=audit, nr=2, args=(0, flags, 0, 0, 0, 0)) == result
+    assert seccomp.SECCOMP_FILTER_VERSION >= 5
+
+
+def test_stop_and_handshake_ready_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = _monitor()
+    _wire(m)
+    taken: list[int] = []
+    monkeypatch.setattr(seccomp._DETACHED, "adopt", lambda fd, *args: taken.append(fd) or True)
+    read, write = os.pipe()
+    try:
+        assert m._csock is not None and m._stop_w is not None
+        m._csock.sendmsg(
+            [seccomp._HANDSHAKE_OK],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [read]))],
+        )
+        os.write(m._stop_w, b"x")
+        m._supervise()
+        m.stop()
+        assert len(taken) == 1
+        assert os.fstat(taken[0]).st_ino == os.fstat(read).st_ino
+    finally:
+        m.stop()
+        for fd in [*taken, read, write]:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("stage", ["receive", "audit", "handshake"])
+def test_stalled_supervisor_keeps_one_listener_owner(
+    stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, resume = threading.Event(), threading.Event()
+    transferred: list[int] = []
+    calls: list[int] = []
+    read, write = os.pipe()
+    os.write(write, b"x")
+
+    def hold(where: str) -> None:
+        if stage == where:
+            entered.set()
+            resume.wait(10)
+
+    def handshake() -> int:
+        hold("handshake")
+        return read
+
+    def recv(fd: int, *args: object) -> tuple[bool, tuple[int, int, int, tuple[int, ...]]]:
+        calls.append(fd)
+        hold("receive")
+        return True, (1, 2, 59, (0,) * 6)
+
+    monkeypatch.setattr(seccomp, "_STOP_JOIN_TIMEOUT", 0.02)
+    monkeypatch.setattr(seccomp, "_recv_and_continue", recv)
+    monkeypatch.setattr(seccomp._DETACHED, "adopt", lambda fd, *a: transferred.append(fd) or True)
+    m = _monitor(on_event=lambda _: hold("audit"))
+    _wire(m)
+    monkeypatch.setattr(m, "_handshake", handshake)
+    m._thread = threading.Thread(target=m._supervise, daemon=True)
+    m._thread.start()
+    try:
+        assert entered.wait(5)
+        m.stop()
+        m.stop()
+        assert m._thread.is_alive()
+        assert not _closed(read)
+        assert transferred == ([read] if stage == "audit" else [])
+        resume.set()
+        m._thread.join(5)
+        assert not m._thread.is_alive()
+        assert calls == ([] if stage == "handshake" else [read])
+        assert transferred == [read] and not _closed(read)
+        assert m._listener_fd is m._stop_r is m._stop_w is None
+    finally:
+        resume.set()
+        m._thread.join(5)
+        m.stop()
+        os.close(write)
+        if read in transferred:
+            os.close(read)
+
+
+def test_failed_handoff_marks_the_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    gaps: list[str] = []
+    m = _monitor(on_degraded=gaps.append)
+    read, write = os.pipe()
+    m._listener_fd = read
+    monkeypatch.setattr(seccomp._DETACHED, "adopt", lambda *a: False)
+    try:
+        m.stop()
+        m.stop()
+        assert _closed(read)
+        assert len(gaps) == 1 and "listener" in gaps[0]
+    finally:
+        os.close(write)
+
+
+@pytest.mark.seccomp
+@requires_seccomp
+async def test_live_stalled_sink_survivor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Block the callback *after* CONTINUE for the initial exec. A surviving filter
+    # holder must be able to write even before that callback returns.
+    entered, resume = threading.Event(), threading.Event()
+
+    def hold(event: seccomp.SyscallEvent) -> None:
+        entered.set()
+        resume.wait(30)
+
+    monkeypatch.setattr(seccomp, "_STOP_JOIN_TIMEOUT", 0.05)
+    monitor = _monitor(arch=_SUPPORT.arch, on_event=hold)
+    extras = monitor.arm()
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *monitor.wrap_argv(["/bin/sh", "-c", "read line && echo ok > continued"]),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=tmp_path,
+            start_new_session=True,
+            **extras,  # type: ignore[arg-type]
+        )
+        await monitor.wait_exec(proc)
+        assert await asyncio.to_thread(entered.wait, 5)
+        await monitor.astop()
+        assert monitor._thread is not None and monitor._thread.is_alive()
+        await asyncio.wait_for(proc.communicate(b"go\n"), 8)
+        assert proc.returncode == 0 and (tmp_path / "continued").read_text() == "ok\n"
+        assert not resume.is_set()
+        assert await asyncio.to_thread(_poll_until, lambda: seccomp._DETACHED.count() == 0, 5)
+    finally:
+        resume.set()
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.wait_for(proc.wait(), 5)
+        await monitor.astop()
+        if monitor._thread is not None:
+            await asyncio.to_thread(monitor._thread.join, 5)
+            assert not monitor._thread.is_alive()
+
+
+@pytest.mark.seccomp
+@requires_seccomp
+async def test_live_mount_api_and_truncating_read(tmp_path: Path) -> None:
+    from relay_shell.shelltools import run_script
+
+    (tmp_path / "short").write_text("before")
+    events: list[seccomp.SyscallEvent] = []
+    monitor = _monitor(arch=_SUPPORT.arch, cap=128, on_event=events.append)
+    # No mount is created. Invalid descriptors and null path arguments exercise
+    # the notification before the kernel rejects each operation.
+    script = """
+import ctypes, os
+lib = ctypes.CDLL(None)
+for nr in (428, 429, 430, 431, 432, 433, 442, 467):
+    assert lib.syscall(nr, -1, 0, 0, 0, 0, 0) == -1
+os.close(os.open('short', os.O_RDONLY | os.O_TRUNC))
+print('continued')
+"""
+    token = seccomp.set_active(monitor)
+    try:
+        out, code = await run_script(script, interpreter="python", timeout=15, cwd=str(tmp_path))
+        assert code == 0 and out == "continued\n"
+        assert (tmp_path / "short").read_bytes() == b""
+        assert {428, 429, 430, 431, 432, 433, 442, 467} <= {e.nr for e in events}
+        assert any(e.syscall == "openat" and e.args[2] & os.O_TRUNC for e in events)
+    finally:
+        seccomp.clear_active(token)
+        await monitor.astop()
+
+
+def test_detached_server_can_retry_a_failed_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = seccomp._DetachedServer()
+    read, write = os.pipe()
+    owned = True
+
+    def fail(thread: threading.Thread) -> None:
+        raise RuntimeError("unavailable")
+
+    try:
+        with monkeypatch.context() as blocked:
+            blocked.setattr(threading.Thread, "start", fail)
+            assert not server.adopt(read, 1, 2, 80, seccomp._RESP_PACK)
+        assert not _closed(read)
+        assert server._wake_r is server._wake_w is server._thread is None
+        assert server.count() == 0
+        assert server.adopt(read, 1, 2, 80, seccomp._RESP_PACK)
+        owned = False
+    finally:
+        if owned:
+            os.close(read)
+        os.close(write)
+    assert _wait_closed(read)
+    assert _poll_until(lambda: server.count() == 0, 5)

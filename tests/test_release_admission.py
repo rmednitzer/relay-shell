@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -168,21 +169,32 @@ def _write_sboms(
         json.dumps(
             {
                 "specVersion": "1.5",
+                "metadata": {"properties": []},
+                "dependencies": [{"ref": "app", "dependsOn": ["sdk"]}],
                 "components": [
-                    {"name": "mcp", "version": "2.3.0"},
-                    {"name": "relay-shell", "version": version, "externalReferences": refs},
+                    {"name": "mcp", "version": "2.3.0", "bom-ref": "sdk"},
+                    {
+                        "name": "relay-shell",
+                        "version": version,
+                        "bom-ref": "app",
+                        "type": "library",
+                        "externalReferences": refs,
+                    },
                     *({"name": "pip", "version": v} for v in pip),
                 ],
             }
         )
     )
     (directory / "sbom.xml").write_text(
-        '<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><components>'
-        "<component><name>mcp</name><version>2.3.0</version></component>"
-        f"<component><name>relay-shell</name><version>{version}</version>"
+        '<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><metadata><properties/></metadata>'
+        '<components><component bom-ref="sdk"><name>mcp</name><version>2.3.0</version></component>'
+        '<component type="library" bom-ref="app"><name>relay-shell</name>'
+        f"<version>{version}</version>"
         f'<externalReferences><reference type="distribution"><url>{uri}</url>{hashes}</reference>'
         '<reference type="website"><url>https://example.org/</url></reference>'
-        f"</externalReferences></component>{pip_xml}</components></bom>"
+        f"</externalReferences></component>{pip_xml}</components>"
+        '<dependencies><dependency ref="app"><dependency ref="sdk"/></dependency>'
+        "</dependencies></bom>"
     )
 
 
@@ -228,12 +240,23 @@ def test_sbom_refuses_different_pip_in_xml(tmp_path: Path) -> None:
     assert result.returncode != 0 and "SBOM_COMPONENTS_REFUSED" in result.stderr
 
 
-def _wheel(directory: Path) -> Path:
+def _wheel(
+    directory: Path,
+    requires: str = "Requires-Dist: mcp>=2.0",
+    *,
+    name: str = "relay-shell",
+    version: str = "0.6.0",
+) -> Path:
     (directory / "requirements").mkdir(parents=True)
     (directory / "requirements/runtime-py3.14.txt").touch()
     wheel = directory / ".sbom-dist/relay_shell-0.6.0-py3-none-any.whl"
     wheel.parent.mkdir()
-    wheel.write_bytes(b"synthetic distribution")
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "relay_shell-0.6.0.dist-info/METADATA",
+            f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"
+            f"Provides-Extra: dev\n{requires}\n\n",
+        )
     return wheel
 
 
@@ -247,7 +270,21 @@ def test_sbom_omits_build_paths_and_preserves_integrity(tmp_path: Path, legacy: 
     assert result.returncode == 0, result.stderr
     data = json.loads((directory / "sbom.json").read_bytes())
     xml = ET.parse(directory / "sbom.xml")
-    refs = data["components"][1]["externalReferences"]
+    project = data["metadata"]["component"]
+    assert project["name"] == "relay-shell" and project["version"] == "0.6.0"
+    assert project["type"] == "application" and project["bom-ref"] == "app"
+    assert [c["name"] for c in data["components"]] == ["mcp", "pip"]
+    assert data["dependencies"] == [{"ref": "app", "dependsOn": ["sdk"]}]
+    root = xml.find("./{*}metadata/{*}component")
+    assert root is not None and root.get("bom-ref") == "app" and root.get("type") == "application"
+    assert root.findtext("{*}name") == "relay-shell" and root.findtext("{*}version") == "0.6.0"
+    children = xml.findall("./{*}components/{*}component")
+    assert [c.findtext("{*}name") for c in children] == ["mcp", "pip"]
+    assert (
+        xml.find("./{*}dependencies/{*}dependency[@ref='app']/{*}dependency[@ref='sdk']")
+        is not None
+    )
+    refs = project["externalReferences"]
     urls = [ref["url"] for ref in refs]
     expected = ["https://example.org/"]
     if wheel is not None:
@@ -256,6 +293,115 @@ def test_sbom_omits_build_paths_and_preserves_integrity(tmp_path: Path, legacy: 
         assert refs[0]["hashes"] == [{"alg": "SHA-256", "content": digest}]
         assert xml.findtext(".//{*}hash[@alg='SHA-256']") == digest
     assert urls == expected == [r.text for r in xml.findall(".//{*}url")]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_sbom_root_uses_the_wheel_without_dev_extras(tmp_path: Path, active: bool) -> None:
+    requirements = 'Requires-Dist: mcp>=2.0\nRequires-Dist: demo-crypto>=2; extra == "dev"'
+    if active:
+        # A second, active requirement for the same package must survive.
+        requirements += '\nRequires-Dist: demo-crypto; python_version >= "3.12"'
+    _write_sboms(tmp_path, "0.6.0", _wheel(tmp_path, requirements))
+    path = tmp_path / "sbom.json"
+    data = json.loads(path.read_bytes())
+    data["components"].append({"name": "Demo_Crypto", "version": "2.0", "bom-ref": "crypto"})
+    data["dependencies"][0]["dependsOn"].append("crypto")
+    data["dependencies"].append({"ref": "sdk", "dependsOn": ["crypto"]})
+    path.write_text(json.dumps(data))
+    xml_path = tmp_path / "sbom.xml"
+    xml_path.write_text(
+        xml_path.read_text()
+        .replace(
+            "</components>",
+            '<component bom-ref="crypto"><name>Demo_Crypto</name>'
+            "<version>2.0</version></component></components>",
+        )
+        .replace(
+            '<dependency ref="sdk"/></dependency>',
+            '<dependency ref="sdk"/><dependency ref="crypto"/></dependency>'
+            '<dependency ref="sdk"><dependency ref="crypto"/></dependency>',
+        )
+    )
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode == 0, result.stderr
+    accepted = json.loads(path.read_bytes())
+    xml = ET.parse(xml_path)
+    direct = ["sdk", "crypto"] if active else ["sdk"]
+    assert accepted["dependencies"] == [
+        {"ref": "app", "dependsOn": direct},
+        {"ref": "sdk", "dependsOn": ["crypto"]},
+    ]
+    edges = xml.findall("./{*}dependencies/{*}dependency")
+    assert {e.get("ref"): [c.get("ref") for c in e] for e in edges} == {
+        "app": direct,
+        "sdk": ["crypto"],
+    }
+    assert accepted["components"][-1] == data["components"][-1]
+    assert xml.find("./{*}components/{*}component[@bom-ref='crypto']") is not None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "absent",
+        "invalid",
+        "multiple",
+        "name",
+        "version",
+        "range",
+        "missing",
+        "unknown",
+        "conflict",
+        "duplicate",
+    ],
+)
+def test_sbom_refuses_unexplained_dependencies(tmp_path: Path, fault: str) -> None:
+    requires = {
+        "missing": "Requires-Dist: mcp\nRequires-Dist: absent",
+        "invalid": "Requires-Dist: ===",
+        "range": "Requires-Dist: mcp>=3",
+    }.get(fault, "Requires-Dist: mcp")
+    wheel = _wheel(
+        tmp_path,
+        requires,
+        name="other" if fault == "name" else "relay-shell",
+        version="0.5.0" if fault == "version" else "0.6.0",
+    )
+    if fault == "absent":
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("unrelated", "no metadata")
+    if fault == "multiple":
+        with zipfile.ZipFile(wheel, "a") as archive:
+            archive.writestr("other-0.1.dist-info/METADATA", "extra")
+    _write_sboms(tmp_path, "0.6.0", wheel)
+    if fault == "unknown":
+        json_file = tmp_path / "sbom.json"
+        data = json.loads(json_file.read_bytes())
+        data["components"][-1]["bom-ref"] = "install"
+        data["dependencies"][0]["dependsOn"].append("install")
+        json_file.write_text(json.dumps(data))
+        xml = tmp_path / "sbom.xml"
+        xml.write_text(
+            xml.read_text()
+            .replace("<component><name>pip", '<component bom-ref="install"><name>pip')
+            .replace(
+                '<dependency ref="sdk"/>', '<dependency ref="sdk"/><dependency ref="install"/>'
+            )
+        )
+    if fault in {"conflict", "duplicate"}:
+        # The names, versions and dependency ID agree across formats, but
+        # the same ID denotes a different package or more than one package.
+        xml = tmp_path / "sbom.xml"
+        changed = xml.read_text().replace(
+            "<component><name>pip", '<component bom-ref="sdk"><name>pip'
+        )
+        if fault == "conflict":
+            changed = changed.replace('bom-ref="sdk"><name>mcp', 'bom-ref="other"><name>mcp')
+        xml.write_text(changed)
+    originals = {p: p.read_bytes() for p in tmp_path.glob("sbom.*")}
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and "SBOM_ROOT_REFUSED" in result.stderr
+    assert all(p.read_bytes() == original for p, original in originals.items())
 
 
 @pytest.mark.parametrize("extension", ["json", "xml"])
@@ -278,3 +424,30 @@ def test_sbom_refuses_inconsistent_or_private_references(
     assert result.returncode != 0 and error in result.stderr
     assert after not in result.stderr + result.stdout
     assert all(p.read_bytes() == original for p, original in originals.items())
+
+
+@pytest.mark.parametrize(
+    ("kind", "before", "after"),
+    [
+        ("json", '"metadata": {', '"metadata": {"component": {}, '),
+        ("xml", "<metadata>", "<metadata><component/>"),
+        ("json", '"bom-ref": "app"', '"bom-ref": ""'),
+        ("xml", 'bom-ref="app"', 'bom-ref="other"'),
+        ("json", '"bom-ref": "sdk"', '"bom-ref": "app"'),
+        ("xml", 'bom-ref="sdk"', 'bom-ref="app"'),
+        ("json", '"ref": "app"', '"ref": "other"'),
+        ("xml", 'ref="sdk"/>', 'ref="other"/>'),
+    ],
+)
+def test_sbom_refuses_ambiguous_or_disconnected_root(
+    tmp_path: Path, kind: str, before: str, after: str
+) -> None:
+    _write_sboms(tmp_path, "0.6.0", _wheel(tmp_path))
+    path = tmp_path / ("sbom." + kind)
+    original = path.read_text()
+    assert original.count(before) == 1
+    path.write_text(original.replace(before, after))
+    saved = {p: p.read_bytes() for p in tmp_path.glob("sbom.*")}
+    result = _check_sboms(tmp_path, "v0.6.0")
+    assert result.returncode != 0 and "SBOM_ROOT_REFUSED" in result.stderr
+    assert all(p.read_bytes() == value for p, value in saved.items())

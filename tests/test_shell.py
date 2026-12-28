@@ -1,6 +1,27 @@
 from __future__ import annotations
 
-from relay_shell.shelltools import build_env, run_command, run_script, spawn_argv
+import asyncio
+import signal
+from unittest.mock import Mock, patch
+
+import pytest
+
+from relay_shell.shelltools import _kill_tree, build_env, run_command, run_script, spawn_argv
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_direct_kill_is_only_a_fallback(failed: bool) -> None:
+    proc = Mock(spec=asyncio.subprocess.Process)
+    proc.pid = 42
+    with patch(
+        "relay_shell.shelltools.os.killpg", side_effect=OSError if failed else None
+    ) as group:
+        _kill_tree(proc)
+    group.assert_called_once_with(proc.pid, signal.SIGKILL)
+    if failed:
+        proc.kill.assert_called_once_with()
+    else:
+        proc.kill.assert_not_called()
 
 
 async def test_run_command_echo() -> None:

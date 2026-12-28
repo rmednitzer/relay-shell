@@ -12,11 +12,15 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 TIMEOUT_SECONDS = 8
+# HTTP protocol errors need not be OSErrors. BadStatusLine can carry arbitrary
+# peer text, so log just the exception class for failed HTTP probes.
+PROBE_ERRORS = (OSError, ValueError, HTTPException)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -51,7 +55,8 @@ def request(url: str) -> tuple[int, object, bytes]:
         with opener.open(req, timeout=TIMEOUT_SECONDS) as response:
             return response.status, response.headers, response.read(262144)
     except HTTPError as exc:
-        return exc.code, exc.headers, exc.read(262144)
+        with exc:
+            return exc.code, exc.headers, exc.read(262144)
 
 
 def service_active(name: str) -> float:
@@ -114,8 +119,8 @@ def main() -> int:
         redirect_ok = float(
             code in (301, 308) and headers.get("Location", "") == f"https://{domain}/"
         )
-    except (OSError, ValueError) as exc:
-        errors.append(f"HTTP redirect: {exc}")
+    except PROBE_ERRORS as exc:
+        errors.append(f"HTTP redirect: {type(exc).__name__}")
 
     try:
         code, headers, body = request(f"https://{domain}/.well-known/oauth-authorization-server")
@@ -137,14 +142,14 @@ def main() -> int:
             and headers.get("X-Frame-Options", "").upper() == "DENY"
             and headers.get("Referrer-Policy", "").lower() == "no-referrer"
         )
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
-        errors.append(f"OAuth metadata: {exc}")
+    except PROBE_ERRORS as exc:
+        errors.append(f"OAuth metadata: {type(exc).__name__}")
 
     try:
         code, _, _ = request(f"https://{domain}/authorize")
         authorize_validation_ok = float(code == 400)
-    except (OSError, ValueError) as exc:
-        errors.append(f"OAuth authorization validation probe: {exc}")
+    except PROBE_ERRORS as exc:
+        errors.append(f"OAuth authorization validation probe: {type(exc).__name__}")
 
     try:
         code, _, _ = request(f"https://{domain}/mcp")
@@ -154,8 +159,8 @@ def main() -> int:
         # keeps them apart. Anything else, 200 above all, is not a rejection.
         mcp_status = float(code)
         mcp_rejected = float(code in (401, 403))
-    except (OSError, ValueError) as exc:
-        errors.append(f"MCP unauthorized probe: {exc}")
+    except PROBE_ERRORS as exc:
+        errors.append(f"MCP unauthorized probe: {type(exc).__name__}")
 
     add(
         "relay_http_redirect_ok",
@@ -272,8 +277,8 @@ def main() -> int:
             code, _, body = request(ready_url)
             document = json_object(body)
             app_ready = float(code == 200 and document.get("ready") is True)
-        except (OSError, ValueError, AttributeError) as exc:
-            errors.append(f"readiness: {exc}")
+        except (*PROBE_ERRORS, AttributeError) as exc:
+            errors.append(f"readiness: {type(exc).__name__}")
     add(
         "relay_app_ready",
         "Whether the Relay application reports ready on /readyz (ADR 0021).",

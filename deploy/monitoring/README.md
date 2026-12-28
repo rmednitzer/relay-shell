@@ -27,6 +27,15 @@ This deployment adds host metrics without exposing the exporter publicly.
 - Validate with systemd-analyze verify, ss -lntp, a scrape of the private
   address, and a rejected connection to the public address.
 
+**Not in v0.7.0.** The node exporter drop-in permits `AF_NETLINK` for the
+ARP and network device collectors. This lets the unprivileged exporter
+query the local kernel. It does not open a new listener. After an upgrade,
+check that `node_scrape_collector_success{collector="arp"}` and
+`node_scrape_collector_success{collector="netdev"}` are both 1 and that
+`node_network_receive_bytes_total` includes the expected interfaces.
+An empty ARP cache need not produce any `node_arp_entries` series. A
+successful HTTP scrape alone does not confirm that these collectors work.
+
 The collector runs every minute and validates the Relay units (`relay_service_up` for
 `relay-shell.service`, `caddy.service` and `relay-audit-evidence.timer`), the canonical HTTP
 redirect, OAuth metadata, the rejection of an incomplete `/authorize` request (HTTP 400),
@@ -41,7 +50,13 @@ application's own readiness from `/readyz` on the relay host
 `relay_app_ready` is 0 when `/readyz` answers 503 (a degraded audit sink or, with OAuth on, an
 unusable token store), when the relay does not serve HTTP, and on a relay older than
 `/readyz`; upgrade the relay before the collector. `relay_monitor_collection_success` and
-`relay_monitor_collection_errors` report the collection itself. A collector that stops early
+`relay_monitor_collection_errors` report the collection itself.
+
+**Not in v0.7.0.** When an HTTP probe raises a protocol error, the collector
+reports the probe as failed, records an error and continues with the remaining
+checks. The diagnostic names the probe and exception class, omitting response text.
+
+A collector that stops early
 leaves the old file in place, so also alert on the age of
 `relay_monitor_generated_timestamp_seconds`. The collector
 never exports OAuth tokens, command data, certificate keys, or audit payloads.

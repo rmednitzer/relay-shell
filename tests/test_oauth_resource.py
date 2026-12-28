@@ -10,8 +10,13 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 import pytest
-from mcp.server.auth.provider import TokenError
-from mcp.shared.auth import OAuthClientInformationFull
+from mcp.server.auth.provider import RegistrationError, TokenError
+from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
+from pydantic import AnyUrl
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import RedirectResponse
+from starlette.routing import Route
 
 from relay_shell.auth.oauth import (
     FileOAuthProvider,
@@ -19,7 +24,11 @@ from relay_shell.auth.oauth import (
     build_auth_settings,
     make_oauth_provider,
 )
-from relay_shell.auth.resource import TokenResourceMiddleware, normalize_resource
+from relay_shell.auth.resource import (
+    TokenResourceMiddleware,
+    _install_response_issuer,
+    normalize_resource,
+)
 from relay_shell.config import Settings
 from relay_shell.server import build_server
 
@@ -137,6 +146,15 @@ async def test_real_http_pkce_binding_and_wrong_resource_rejection(
             headers={"Accept": "application/json, text/event-stream"},
         ) as c,
     ):
+        challenge_response = await c.post("/mcp", json={})
+        assert challenge_response.status_code == 401
+        challenge_fields = challenge_response.headers["www-authenticate"]
+        assert 'scope="mcp:tools"' in challenge_fields
+        assert (
+            'resource_metadata="http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp"'
+            in challenge_fields
+        )
+        assert "error=" not in challenge_fields
         registration = await c.post(
             "/register",
             json={
@@ -168,9 +186,16 @@ async def test_real_http_pkce_binding_and_wrong_resource_rejection(
             "/authorize", params={**args, "resource": "https://wrong.example/mcp"}
         )
         assert "code=" not in wrong_auth.headers.get("location", "")
+        failure = parse_qs(urlparse(wrong_auth.headers["location"]).query)
+        assert failure["error"] == ["invalid_target"]
+        assert failure["state"] == ["fixture"]
+        assert failure["iss"] == ["http://127.0.0.1:8080/"]
         ok = await c.get("/authorize", params=args)
         assert ok.status_code in (302, 303)
-        code = parse_qs(urlparse(ok.headers["location"]).query)["code"][0]
+        success = parse_qs(urlparse(ok.headers["location"]).query)
+        assert success["iss"] == failure["iss"]
+        assert success["state"] == ["fixture"]
+        code = success["code"][0]
         form = {
             "grant_type": "authorization_code",
             "client_id": cid,
@@ -256,6 +281,9 @@ async def test_real_http_pkce_binding_and_wrong_resource_rejection(
             now += 60_000_000_000
         assert (await c.post("/revoke", data=revocation)).status_code == 200
         assert await p.load_access_token(current) is None
+        assert not p._tokens.load()
+        assert (await c.post("/revoke", data=revocation)).status_code == 200
+        assert not p._tokens.load()
     log = Path(cfg.audit_path).read_text()
     assert tokens["access_token"] not in log and tokens["refresh_token"] not in log
     assert current not in log
@@ -287,3 +315,252 @@ async def test_token_guard_bounds_body_and_preserves_other_paths() -> None:
 
     await app(scope, disconnect, send)
     assert calls == ["/mcp"]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "http://client.example.org/cb",
+        "http://192.0.2.1:8080/cb",
+        "http://[2001:db8::1]:8080/cb",
+        "http://localhost.example.org/cb",
+        "http://example.org@127.0.0.1/cb",
+        "http://127.0.0.1:0/cb",
+        "http://[::1]:8080/cb#fragment",
+        "https://client.example.org/cb#fragment",
+        "https://client.example.org/cb?iss=https://other.example.org",
+        "http://127.0.0.1:9000/cb?mode=app&%69ss=",
+        "example:/cb?iss",
+    ],
+)
+async def test_bad_callback_cannot_be_registered_or_selected_from_old_state(
+    tmp_path: Path, uri: str
+) -> None:
+    p = provider(tmp_path)
+    info = OAuthClientInformationFull(client_id="new", redirect_uris=[uri, "https://example.org/"])
+    with pytest.raises(RegistrationError) as error:
+        await p.register_client(info)
+    assert error.value.error == "invalid_redirect_uri"
+    assert not p._clients.load() and not p._approvals.load()
+    p._clients.save({"old": {"client_id": "old", "redirect_uris": [uri]}})
+    old = await p.get_client("old")
+    assert old
+    for target in (AnyUrl(uri), None):
+        with pytest.raises(InvalidRedirectUriError):
+            old.validate_redirect_uri(target)
+
+
+@pytest.mark.parametrize("registered", ["http://localhost:9000/cb", "https://127.0.0.1:9000/cb"])
+async def test_no_port_exception_for_hostname_or_https(tmp_path: Path, registered: str) -> None:
+    p = provider(tmp_path)
+    await p.register_client(OAuthClientInformationFull(client_id="one", redirect_uris=[registered]))
+    client = await p.get_client("one")
+    assert client
+    assert client.validate_redirect_uri(None) == AnyUrl(registered)
+    assert client.validate_redirect_uri(AnyUrl(registered)) == AnyUrl(registered)
+    with pytest.raises(InvalidRedirectUriError):
+        client.validate_redirect_uri(AnyUrl(registered.replace(":9000", ":9001")))
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "127.1.2.3", "[::1]"])
+async def test_callback_port_is_chosen_only_at_authorization(tmp_path: Path, address: str) -> None:
+    cfg = Settings(
+        transport="http",
+        auth_enabled=True,
+        auth_issuer="http://127.0.0.1:8080",
+        auth_resource_url=RESOURCE,
+        auth_state_dir=str(tmp_path / "oauth"),
+        auth_require_approval=False,
+        audit_path=str(tmp_path / "audit.jsonl"),
+        ssh_config=str(tmp_path / "none"),
+    )
+    app = build_server(cfg).streamable_http_app(stateless_http=True, json_response=True)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+        ) as c,
+    ):
+        metadata = {
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        }
+        bad = await c.post(
+            "/register", json={**metadata, "redirect_uris": ["http://example.org/cb"]}
+        )
+        assert bad.status_code == 400 and bad.json()["error"] == "invalid_redirect_uri"
+        registered = f"http://{address}:9000/cb?mode=app"
+        reg = await c.post("/register", json={**metadata, "redirect_uris": [registered]})
+        assert reg.status_code == 201
+        verifier = "v" * 64
+        digest = hashlib.sha256(verifier.encode()).digest()
+        chosen = f"http://{address}:49152/cb?mode=app"
+        args = {
+            "response_type": "code",
+            "client_id": reg.json()["client_id"],
+            "redirect_uri": chosen,
+            "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("="),
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+        }
+        for uri in (
+            chosen.replace(address, "127.9.9.9"),
+            chosen.replace("/cb", "/cb2"),
+            chosen.replace("mode=app", "mode=web"),
+            chosen.replace("http:", "https:"),
+            chosen + "#extra",
+        ):
+            denied = await c.get("/authorize", params={**args, "redirect_uri": uri})
+            assert denied.status_code == 400 and "location" not in denied.headers
+        granted = await c.get("/authorize", params=args)
+        location = urlparse(granted.headers["location"])
+        assert location.netloc == f"{address}:49152" and location.path == "/cb"
+        query = parse_qs(location.query)
+        assert query["mode"] == ["app"]
+        assert query["iss"] == ["http://127.0.0.1:8080/"] and "state" not in query
+        form = {
+            "grant_type": "authorization_code",
+            "client_id": args["client_id"],
+            "code": query["code"][0],
+            "code_verifier": verifier,
+            "resource": RESOURCE,
+        }
+        for target in (registered, chosen.replace(":49152", ":49153"), None):
+            denied = await c.post(
+                "/token", data={**form, "redirect_uri": target} if target else form
+            )
+            assert denied.status_code == 400 and "access_token" not in denied.json()
+        valid = await c.post("/token", data={**form, "redirect_uri": chosen})
+        assert valid.status_code == 200 and valid.json()["access_token"]
+        assert (await c.post("/token", data={**form, "redirect_uri": chosen})).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "issuer", ["https://login.example.org/team", "https://login.example.org/team%20one/"]
+)
+async def test_mounted_authorization_response_issuer(tmp_path: Path, issuer: str) -> None:
+    """The issuer is from discovery, independent of Host, resource and client input."""
+    cfg = Settings(
+        _env_file=None,
+        transport="http",
+        auth_enabled=True,
+        auth_issuer=issuer,
+        auth_resource_url=RESOURCE,
+        auth_state_dir=str(tmp_path / "oauth"),
+        auth_require_approval=False,
+        audit_path=str(tmp_path / "audit.jsonl"),
+        ssh_config=str(tmp_path / "none"),
+    )
+    callback = "https://client.example.org/cb?tag=one&tag=two&label=iss"
+    provider = make_oauth_provider(cfg)
+    await provider.register_client(
+        OAuthClientInformationFull(client_id="fixture", redirect_uris=[callback], scope="mcp:tools")
+    )
+    app = build_server(cfg).streamable_http_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, root_path="/mounted"),
+            base_url="http://127.0.0.1:8080/mounted",
+        ) as client,
+    ):
+        discovery = "/.well-known/oauth-authorization-server"
+        origin = {"Origin": "https://client.example.org"}
+        preflight = await client.options(
+            discovery, headers={**origin, "Access-Control-Request-Method": "GET"}
+        )
+        assert (
+            preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == "*"
+        )
+        response = await client.get(discovery, headers=origin)
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == "*"
+        assert response.headers["cache-control"] == "public, max-age=3600"
+        metadata = response.json()
+        assert metadata["issuer"] == issuer
+        assert metadata["authorization_response_iss_parameter_supported"] is True
+        assert metadata["scopes_supported"] == ["mcp:tools"]
+        assert metadata["code_challenge_methods_supported"] == ["S256"]
+        for field, path in (
+            ("authorization", "/authorize"),
+            ("token", "/token"),
+            ("registration", "/register"),
+            ("revocation", "/revoke"),
+        ):
+            assert metadata[field + "_endpoint"] == issuer.rstrip("/") + path
+        resource = (await client.get("/.well-known/oauth-protected-resource/mcp")).json()
+        assert resource["resource"] == RESOURCE and resource["authorization_servers"] == [issuer]
+        assert "authorization_response_iss_parameter_supported" not in resource
+
+        args = {
+            "response_type": "code",
+            "client_id": "fixture",
+            "redirect_uri": callback,
+            "code_challenge": "v" * 43,
+            "code_challenge_method": "S256",
+            "state": "opaque +/?&iss=client#state",
+            "resource": RESOURCE,
+            "iss": "https://other.example.org",
+        }
+        for change in ({"client_id": "unknown"}, {"redirect_uri": callback + "&iss=other"}):
+            direct = await client.post("/authorize", data={**args, **change})
+            assert direct.status_code == 400 and "location" not in direct.headers
+        assert not provider._codes.load()
+        for scope in ("unknown", "mcp:tools"):
+            result = await client.post("/authorize", data={**args, "scope": scope}, headers=origin)
+            assert result.status_code == 302 and result.headers["cache-control"] == "no-store"
+            assert "access-control-allow-origin" not in result.headers
+            url = urlparse(result.headers["location"])
+            assert url._replace(query="").geturl() == "https://client.example.org/cb"
+            fields = parse_qs(url.query, keep_blank_values=True)
+            assert fields["iss"] == [metadata["issuer"]] and fields["state"] == [args["state"]]
+            assert fields["tag"] == ["one", "two"] and fields["label"] == ["iss"]
+            if scope == "unknown":
+                assert fields["error"] == ["invalid_scope"] and "code" not in fields
+                assert not provider._codes.load()
+            else:
+                assert len(fields["code"]) == 1 and "error" not in fields
+                (record,) = provider._codes.load().values()
+                assert record["redirect_uri"] == callback
+
+
+@pytest.mark.parametrize(
+    ("status", "fields", "issued"),
+    [
+        (302, "code=a%2Bb", "iss=old&iss=old"),
+        (303, "error=access_denied", "%69ss=&i%73s=other&iss"),
+        (302, "error=invalid_scope", "iss=https%3A%2F%2Flogin.example.org%2F"),
+    ],
+)
+async def test_sdk_issuer_fields_are_replaced_once(status: int, fields: str, issued: str) -> None:
+    """Model an SDK that already includes issuer fields after callback validation."""
+    issuer = "https://login.example.org/"
+    prefix = "https://client.example.org/cb?tag=&tag=one&"
+    rest = fields + "&state=a%2bb%26iss%3Dold&ISS=label&%2569ss=data"
+
+    async def redirect(_request: Request) -> RedirectResponse:
+        return RedirectResponse(prefix + issued + "&" + rest, status_code=status)
+
+    discovery = "/.well-known/oauth-authorization-server"
+    app = Starlette(routes=[Route(discovery, redirect), Route("/authorize", redirect)])
+    _install_response_issuer(app, build_auth_settings(issuer, RESOURCE))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://login.example.org"
+    ) as client:
+        advertised = (await client.get(discovery)).json()
+        result = await client.get("/authorize")
+    assert result.status_code == status
+    (location,) = result.headers.get_list("location")
+    assert parse_qs(urlparse(location).query, keep_blank_values=True)["iss"] == [
+        advertised["issuer"]
+    ]
+    assert location == prefix + rest + "&" + urlencode({"iss": issuer})
+
+
+@pytest.mark.parametrize(
+    "issuer", ["https://user@example.org", "https://example.org/?", "https://example.org/#"]
+)
+def test_response_issuer_excludes_userinfo_query_and_fragment(issuer: str) -> None:
+    with pytest.raises(ValueError):
+        build_auth_settings(issuer, RESOURCE)

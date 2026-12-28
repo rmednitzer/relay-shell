@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from relay_shell import audit
 from relay_shell.audit import AuditLogger, verify_chain
 from relay_shell.util import sha256_hex
 
@@ -654,6 +655,26 @@ def test_unicode_line_separators_do_not_fragment_a_record_or_reset_the_chain(
     restarted = AuditLogger(str(path), chain=True)
     restarted.record(tool="shell_exec", args={}, output="x", exit_code=0, tier=0)
     assert verify_chain(str(path)).ok
+
+
+def test_format_failure_keeps_an_earlier_write_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = AuditLogger(str(tmp_path / "audit.jsonl"), chain=True)
+    sink = log._file_sink
+    assert sink is not None and sink.stream is not None
+
+    def fail(_value: object) -> str:
+        raise OSError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sink.stream, "write", fail)
+        log.record(tool="first", args={}, output="", exit_code=0, tier=0)
+    assert log._append_failed and "write failed" in log.degraded_reason
+    reason = log.degraded_reason
+    monkeypatch.setitem(audit._FORMATTERS, "jsonl", fail)
+    log.record(tool="second", args={}, output="", exit_code=0, tier=0)
+    assert log._append_failed and log.degraded_reason == reason
 
 
 def test_runtime_write_failure_marks_the_audit_sink_degraded(tmp_path: Path) -> None:
