@@ -9,11 +9,11 @@ heuristic (ADR 0003); these pin the cases the audit reproduced and their near mi
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 
 import pytest
 
+from helpers import assert_linear_text
 from relay_shell.config import Settings
 from relay_shell.policy import Policy, Tier, classify
 from relay_shell.server import _policy_text_session_send, build_server
@@ -174,9 +174,7 @@ def test_new_alternatives_stay_linear_on_adversarial_input() -> None:
         "FOO=1 " * 40_000,
         "ip link set a " * 15_000,
     ):
-        t0 = time.perf_counter()
-        classify("shell_exec", blob)
-        assert time.perf_counter() - t0 < 3.0, blob[:16]
+        assert_linear_text(lambda text: classify("shell_exec", text), blob)
 
 
 # --- M3: a command split across session_send calls is classified whole --------

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from helpers import assert_linear, assert_linear_text
 from relay_shell import patterns
 from relay_shell.policy import BASIS_PRIVILEGE, Policy, Tier, assess
 
@@ -28,11 +29,12 @@ def tier(command: str) -> Tier:
 @pytest.mark.parametrize("unit", [";a=", "&&a=", "|a=", "(a=", "$(a=", "`a=", ';a=";'])
 def test_assignment_runs_are_linear(unit: str) -> None:
     # v18 took 2.6 s for 24 KB of `;a=` (x4 per doubling); this is 100 KB.
-    payload = unit * (100_000 // len(unit)) + "$"
-    started = time.perf_counter()
-    Policy("open").check("shell_exec", payload)
-    elapsed = time.perf_counter() - started
-    assert elapsed < 2.0, f"{unit!r}: {elapsed:.1f}s, possible ReDoS regression"
+    count = 100_000 // len(unit)
+    assert_linear(
+        lambda text: Policy("open").check("shell_exec", text),
+        unit * (count // 4) + "$",
+        unit * count + "$",
+    )
 
 
 @pytest.mark.parametrize(
@@ -347,6 +349,14 @@ def test_http_writes_keep_their_tier(command: str, expected: Tier) -> None:
         "mongo .drop ",
         "terraform state ",
         "git push -x ",
+        "git -C dir -c x=y ",
+        "apt-get -o name=value ",
+        "pip3 --proxy https://example.org ",
+        "pacman --sync --search ",
+        "systemctl -H x ",
+        "docker --context x ",
+        "terraform -chdir=infra ",
+        "npm --prefix x ",
         "git branch ",
         "git checkout ",
         "git restore ",
@@ -371,15 +381,12 @@ def test_http_writes_keep_their_tier(command: str, expected: Tier) -> None:
 )
 def test_new_rules_stay_linear(unit: str) -> None:
     payload = unit * (200_000 // len(unit))
-    started = time.perf_counter()
-    Policy("open").check("shell_exec", payload)
-    elapsed = time.perf_counter() - started
-    assert elapsed < 3.0, f"{unit!r}: {elapsed:.1f}s, possible ReDoS regression"
+    assert_linear_text(lambda text: Policy("open").check("shell_exec", text), payload)
 
 
 def test_patterns_version_includes_v19_classification() -> None:
-    # v20 and v21 extend redaction only, v22 joins lines. The corpus above still applies.
-    assert patterns.PATTERNS_VERSION == "22"
+    # The earlier corpus still applies after reporting indirect program input.
+    assert patterns.PATTERNS_VERSION == "30"
 
 
 # --- review: the HTTP rules match anywhere; no fix lowers a tier v18 caught ------------
@@ -612,3 +619,107 @@ def test_a_newline_costs_no_more_than_a_semicolon() -> None:
     # `\na=` cost three times `;a=`. A ratio, so the check does not depend on the machine.
     newline, semicolon = _cost("\na="), _cost(";a=")
     assert newline < 1.5 * semicolon, f"\\n: {newline:.2f}s, ;: {semicolon:.2f}s"
+
+
+# --- A24-C2: global flags before a verb ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "read"),
+    [
+        ("apt-get -y -o A=B install sample", "apt-get -o install check"),
+        ("apt --quiet update", "apt --quiet list --installed"),
+        ("aptitude -y full-upgrade", "aptitude search upgrade"),
+        ("apt-get --target-release stable autoremove", "apt-get --quiet installable"),
+        ("dnf -y --releasever 42 upgrade", "dnf --releasever upgrade list"),
+        ("yum --config x erase sample", "yum --config erase list"),
+        ("microdnf -y install sample", "microdnf list installed"),
+        ("zypper --non-interactive in sample", "zypper info sample"),
+        ("apk --no-cache add sample", "apk info add"),
+        ("brew reinstall sample", "brew info reinstall"),
+        ("snap remove sample", "snap list remove"),
+        ("flatpak --user install sample", "flatpak --user list"),
+        ("pip3.12 --quiet uninstall sample", "pip3.12 --log install list"),
+        ("python3 -m pip --proxy https://example.org install sample", "pip check"),
+        ("pipx upgrade sample", "pipx list"),
+        ("uv --directory src sync", "uv --directory sync tree"),
+        ("uv pip install sample", "uv pip show install"),
+        ("npm --prefix src ci", "npm --prefix install ls"),
+        ("npm -g uninstall sample", "npm info install"),
+        ("yarn --cwd src add sample", "yarn --cwd add list"),
+        ("pnpm -C src remove sample", "pnpm -C remove list"),
+        ("cargo --color never install sample", "cargo search install"),
+        ("bun add sample", "bun pm ls"),
+        ("gem install sample", "gem list install"),
+        ("composer update", "composer show update"),
+        ("poetry install", "poetry show install"),
+        ("conda install sample", "conda list install"),
+        ("dnf5 -y remove sample", "dnf5 info remove"),
+        ("apt-mark hold sample", "apt-mark showhold"),
+        ("dpkg -i sample.deb", "dpkg -I sample.deb"),
+        ("dpkg --purge sample", "dpkg --list sample"),
+        ("rpm -Uvh sample.rpm", "rpm -qi sample"),
+        ("rpm --erase sample", "rpm --query sample"),
+        ("pacman -Syu", "pacman -Ss sample"),
+        ("pacman -Rns sample", "pacman -Qi sample"),
+        ("pacman --sync sample", "pacman --sync --search sample"),
+        ("pacman -U sample", "pacman -S --info sample"),
+        ("pulumi --logflow up", "pulumi --logflow preview"),
+        ("systemctl --user --quiet --no-pager --no-block --now start x", "systemctl status start"),
+        ("docker --context lab run sample", "docker --context run ps"),
+        ("docker -H unix:///run/docker.sock volume prune", "docker info"),
+        ("docker --context lab compose up", "docker --context lab compose ps"),
+        ("podman --connection lab volume rm sample", "podman --connection rm ps"),
+        ('git -C "local repo" commit -m sample', "git -C commit status"),
+        ("git --git-dir=repo push origin main", "git --git-dir push log"),
+        ("git -c x=y clean -fd", "git -c x=y clean -n"),
+        ("git -C repo branch -D old", "git -C repo branch --list old"),
+        ("git -C repo stash drop", "git -C repo stash list"),
+        ("git -C repo checkout -- file", "git -C repo checkout main"),
+        ("git -C repo switch --discard-changes main", "git -C repo switch main"),
+        ("git -C repo restore file", "git -C repo restore --staged file"),
+        ("terraform -chdir=infra apply", "terraform -chdir=infra plan"),
+        ("tofu -chdir=infra apply", "tofu -chdir=infra output"),
+        ("pulumi -C infra up", "pulumi -C up preview"),
+    ],
+)
+def test_global_options_keep_writes_and_reads_distinct(change: str, read: str) -> None:
+    assert tier(change) is Tier.STATEFUL
+    assert tier(read) is Tier.REVERSIBLE
+    assert patterns.matches_tier2(change)
+    assert not patterns.matches_tier2(read)
+
+
+@pytest.mark.parametrize(
+    ("change", "read"),
+    [
+        ("git -C repo push --force-with-lease origin main", "git -C push status"),
+        ("git --work-tree src push origin --delete old", "git --work-tree push log"),
+        ("git -c x=y reset --hard", "git -c x=y reset --soft"),
+        ("systemctl --no-block poweroff", "systemctl -H poweroff status"),
+        ("systemctl --user --no-block reboot", "systemctl --user status reboot"),
+        ("terraform -chdir=infra destroy", "terraform -chdir=infra plan -destroy"),
+        ("tofu -chdir=infra destroy", "tofu -chdir=infra state list"),
+        ("pulumi --cwd infra destroy", "pulumi --cwd destroy preview"),
+    ],
+)
+def test_high_impact_verbs_after_global_options(change: str, read: str) -> None:
+    assert tier(change) is Tier.IRREVERSIBLE
+    assert not patterns.matches_tier3(read)
+    assert tier(read) is Tier.REVERSIBLE
+    assert patterns.matches_tier3(change)
+    assert bool(patterns.TIER3_PATTERN.search(change))
+
+
+def test_global_option_bounds_and_policy_precedence() -> None:
+    assert patterns.matches_tier2("apt-get " + "-q " * 6 + "install sample")
+    assert not patterns.matches_tier2("apt-get " + "-q " * 7 + "install sample")
+    for separator in (";", "|", "&&", "\n"):
+        assert not patterns.matches_tier2("apt-get -q " + separator + " install sample")
+        assert not patterns.matches_tier3("git -C x " + separator + " reset --hard")
+    command = "git -C repo push --force-with-lease"
+    assert Policy("open").check("shell_exec", command).allowed
+    assert not _GUARDED.check("shell_exec", command).allowed
+    assert Policy("guarded", allow="repo").check("shell_exec", command).allowed
+    assert not Policy("guarded", allow="repo", deny="repo").check("shell_exec", command).allowed
+    assert not Policy("readonly", allow="repo").check("shell_exec", command).allowed
