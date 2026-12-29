@@ -330,7 +330,7 @@ release qualification remain separate.
 
 ### 2026-12-28 · Listener handoff and filter 5 (A24-E4)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A supervisor can still be writing a record when its call
+A supervisor can still be writing a record when its call
 ends. Closing its descriptors after a timed join could break a surviving
 job or let a late thread use a reassigned descriptor (H-E4.1 and H-E4.2).
 In CS-E4.1 the sink stalls after CONTINUE. In CS-E4.2 the stop signal races

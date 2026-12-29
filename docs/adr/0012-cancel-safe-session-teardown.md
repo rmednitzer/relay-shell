@@ -273,17 +273,17 @@ it received the command but before it answered, the call reports a refused sessi
 command may have run (A24-S10). Aborting an SFTP channel uses an internal attribute of asyncssh
 2.25.0. The transfer tests fail if an update changes it.
 
-**2026-12-27** <span class="rs-unreleased">Not in v0.7.0</span> The transfer deadline now includes SFTP startup
+**2026-12-27** The transfer deadline now includes SFTP startup
 ([ADR 0018](0018-failure-output-and-unknown-outcomes.md#transfers-and-late-replies-2026-12-27)).
 The limit on unanswered channel requests still applies.
 
-**2026-12-27** <span class="rs-unreleased">Not in v0.7.0</span> A lost command reply on a closed channel now
+**2026-12-27** A lost command reply on a closed channel now
 reports an unknown outcome
 ([ADR 0018](0018-failure-output-and-unknown-outcomes.md#lost-ssh-command-replies-2026-12-27)).
 
 ## Local signals after the shell exits (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-R2 extends SC-6 to local one-shot calls and to a signal sent
+A24-R2 extends SC-6 to local one-shot calls and to a signal sent
 without closing a PTY. The shell can exit while a child keeps the output pipe or the
 terminal open (CS-31). The event loop reaps the shell, so looking up its group by
 its PID fails. The relay then misses the requested signal (UCA-18, omitted), leaving
@@ -328,7 +328,7 @@ stale handles for the operator to close by id.
 
 ### 2026-12-27 · Blocked local input and split output (A24-S6)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The client controls when to send and receive. The
+The client controls when to send and receive. The
 program controls when to read, and a descendant can keep the PTY open.
 The relay can observe the bytes the terminal takes. It cannot tell which
 operations ran. Apply the server's default timeout, capped at its maximum,
@@ -354,7 +354,7 @@ Closing a session cannot undo a prefix already received by its program.
 
 ## Stdio termination (2026-12-27, A24-R6)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The supervisor sends SIGTERM to stop the local relay. A client
+The supervisor sends SIGTERM to stop the local relay. A client
 can still hold its input open, even halfway through a frame. Logging that the
 server stopped does not prove that the process exited. The SDK reads lines in a
 worker thread that the interpreter joins on exit. Closing the event loop first

@@ -64,7 +64,7 @@ step that made the decision.
 ### 1. Identify
 
 The runner takes a best-effort `request_id` from the MCP context.
-<span class="rs-unreleased">Not in v0.7.0</span> Before creating call and syscall records, the relay replaces
+Before creating call and syscall records, the relay replaces
 the entire ID with `[REDACTED]` when it exceeds 256 UTF-8 bytes, contains
 non-printing text, matches a literal redaction rule or cannot be screened.
 The client still receives its original JSON-RPC ID.
@@ -80,7 +80,7 @@ mode. `readonly` admits only Tier 0. `guarded` requires an allow match for
 Tier 2 or 3. `open` still classifies calls, with no tier-based refusal.
 The runner audits a policy refusal and returns `[DENIED ...]`.
 
-<span class="rs-unreleased">Not in v0.7.0</span> For `session_send` the runner checks the new text and
+For `session_send` the runner checks the new text and
 the unfinished line with that text appended, both as typed and with the
 modelled edits. It takes the highest tier. Any deny wins and every view
 at Tier 2 or 3 needs its own allow match in guarded mode.
@@ -102,7 +102,7 @@ token ([ADR 0015](adr/0015-signed-operator-approval.md)). The same refusal
 applies when the command, input or target fields are too long to scan in full.
 Both controls are off by default.
 
-<span class="rs-unreleased">Not in v0.7.0</span> The broker binds session input before edits even at
+The broker binds session input before edits even at
 a secret prompt. A key that might change earlier text together with a
 masked or withheld value prevents safe review. In signature mode the
 runner refuses the operation before consuming or issuing a token
@@ -134,17 +134,17 @@ after the intent append too. A surviving
 `action=intent` alone cannot establish whether the operation ran. The runner
 converts ordinary work exceptions to bounded errors. If the connection drops
 after an SSH command may have been sent, the outcome is unknown.
-<span class="rs-unreleased">Not in v0.7.0</span> This also applies if just the channel closes before the
+This also applies if just the channel closes before the
 server answers the command request. Reconcile remote state before retrying.
 
 When cancellation reaches a running command, the relay attempts local process
 group cleanup or requests remote termination, records `action=cancelled` and
 propagates cancellation to the SDK. Cancellation does not prove that a remote
-process stopped. <span class="rs-unreleased">Not in v0.7.0</span> Both one-shot and PTY launches start a new session.
+process stopped. Both one-shot and PTY launches start a new session.
 The relay uses the original group ID to signal local children even after their leader
 has been reaped. A child that leaves the group can survive.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Cancellation while `session_send` reads session state
+Cancellation while `session_send` reads session state
 or `operation_confirm` checks a signature also produces a cancellation
 record. No input has been sent and no confirmation has been armed. Until
 the policy input is ready, the record carries the tool's base tier and
@@ -154,7 +154,7 @@ cannot grant approval by itself.
 A client can cancel a call over stdio. Over HTTP, a client of protocol revision
 `2026-07-28` cancels a call when it closes the connection.
 Older clients normally run to completion or timeout.
-<span class="rs-unreleased">Not in v0.7.0</span> In optional legacy mode the SDK routes cancellation
+In optional legacy mode the SDK routes cancellation
 notifications by authenticated protocol session and request ID
 ([cancelled calls](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)).
 
@@ -200,7 +200,7 @@ output ([ADR 0013](adr/0013-open-by-default-with-unsafe-notices.md)).
 The server sets MCP `isError` on refusals, pending confirmations, failures
 and timeouts. A completed command can exit non-zero without a protocol
 error ([ADR 0016](adr/0016-protocol-error-flag.md)).
-<span class="rs-unreleased">Not in v0.7.0</span> The confirmation tool marks its own refusal text for
+The confirmation tool marks its own refusal text for
 the runner. The protocol flag and error counter use that same result.
 
 ## Tier classification
@@ -231,7 +231,7 @@ rotation reopen. It uses nonblocking open to avoid FIFO stalls, rejects nonregul
 sinks and hardens only the initial regular descriptor. Invalid initialization
 falls back to stderr and skips chain-tail reads. Reopen failures mark audit health
 degraded while tool calls continue; existing rotation-file modes are preserved.
-<span class="rs-unreleased">Not in v0.7.0</span> A failure to prepare or format a record also marks the
+A failure to prepare or format a record also marks the
 sink degraded. No sequence number is consumed before formatting succeeds.
 The next append can verify even if the previous record was never formatted.
 Regular-file type checks alone do not prove storage durability or constrain an
@@ -269,35 +269,35 @@ listener can cause a notified syscall to fail with `ENOSYS`. See the
 
 | Module | Responsibility |
 |--------|----------------|
-| `scripts/check_advisory_review.py` | <span class="rs-unreleased">Not in v0.7.0</span> Offline maintainer tool for [release advisory evidence](runbook.md#independent-advisory-review). Reads committed locks and a local review. No service or CI integration. |
-| `config` | Typed `RELAY_SHELL_*` settings; invalid values fail fast at startup. <span class="rs-unreleased">Not in v0.7.0</span> Bound configured OAuth access, refresh and code lifetimes. Require HTTP and OAuth for legacy protocol sessions. |
+| `scripts/check_advisory_review.py` | Offline maintainer tool for [release advisory evidence](runbook.md#independent-advisory-review). Reads committed locks and a local review. No service or CI integration. |
+| `config` | Typed `RELAY_SHELL_*` settings; invalid values fail fast at startup. Bound configured OAuth access, refresh and code lifetimes. Require HTTP and OAuth for legacy protocol sessions. |
 | `util` | Time, hashing, byte-safe truncation (head-only, or head and tail for a failed call), the bounded output capture the executors share, id generation. |
-| `patterns` | Version-pinned compiled regex tables for redaction and tier classification. <span class="rs-unreleased">Not in v0.7.0</span> Recognize additional package operations, global options before selected verbs and [Tier 3 deletion commands](runbook.md#storage-backup-and-guest-deletion). Additional credential formats and direct password input have matching positive and negative examples. |
-| `redaction` | Mask recognized values, including command-specific password and cookie arguments. Preserve live shell syntax and report replacements and incomplete scans to the signature path. <span class="rs-unreleased">Not in v0.7.0</span> Use the shell lexer for standalone input readers. Report broad replacements in the signed effect fields. |
+| `patterns` | Version-pinned compiled regex tables for redaction and tier classification. Recognize additional package operations, global options before selected verbs and [Tier 3 deletion commands](runbook.md#storage-backup-and-guest-deletion). Additional credential formats and direct password input have matching positive and negative examples. |
+| `redaction` | Mask recognized values, including command-specific password and cookie arguments. Preserve live shell syntax and report replacements and incomplete scans to the signature path. Use the shell lexer for standalone input readers. Report broad replacements in the signed effect fields. |
 | `audit` | Rotation-safe append-only JSONL. Record output hashes only. Optional per-record hash chain, shared through an advisory lock beside the log (ADR 0019). `verify_chain` checks the record format and linkage (ADR 0007). |
-| `policy` | Tier 0..3 classification with its basis (consumes `patterns`); `open`/`guarded`/`readonly` admission. <span class="rs-unreleased">Not in v0.7.0</span> Check each reading of session input independently. Optionally check the deny rule on logical lines and recognized nested commands. |
-| `notices` | The `[NOTICE ...]` text for risky admitted calls and the standing `server_info.warnings` list (ADR 0013). <span class="rs-unreleased">Not in v0.7.0</span> Report both disabled OAuth registration gates independently and warn about retained HTTP sessions. |
+| `policy` | Tier 0..3 classification with its basis (consumes `patterns`); `open`/`guarded`/`readonly` admission. Check each reading of session input independently. Optionally check the deny rule on logical lines and recognized nested commands. |
+| `notices` | The `[NOTICE ...]` text for risky admitted calls and the standing `server_info.warnings` list (ADR 0013). Report both disabled OAuth registration gates independently and warn about retained HTTP sessions. |
 | `broker` | Opt-in Tier-3 confirmation broker: single-use, TTL-bounded tokens bound to the operation (`sha256(tool \0 op_key)`) and to the planning client, gating IRREVERSIBLE ops behind a plan → arm → execute handshake ([ADR 0009](adr/0009-tier3-confirmation-broker.md)). |
 | `binding` | Finds the local files a Tier-3 command runs or reads, hashes them within bounds and lists the references it cannot bind; the runner folds the result into the confirmation and re-checks it before the call runs ([ADR 0020](adr/0020-confirmation-content-binding.md)). |
 | `shellsyntax` | Reads a shell text once and returns its logical lines of words: quotes, comments, line continuations, here-documents and command substitutions. `binding` finds files in them, and `policy` joins continued lines by the same rules. |
 | `approval` | Opt-in operator approval of Tier-3 confirmations: the one-line challenge the operator signs and the SSHSIG verifier over an allowed-signers file loaded at startup ([ADR 0015](adr/0015-signed-operator-approval.md)). |
 | `metrics` | In-memory Prometheus counter, gauge and histogram registry rendered at `GET /metrics` (HTTP only); call duration and execution-slot wait histograms ([ADR 0021](adr/0021-readiness-and-call-latency.md)). |
 | `lanes` | The bounded FIFO execution lane for run-to-completion tools and its occupancy counters; control tools are outside it ([ADR 0017](adr/0017-bounded-execution-lane.md)). |
-| `seccomp` | Isolated launcher for local PTYs (<span class="rs-unreleased">Not in v0.7.0</span>). Optional syscall auditing for local commands and PTY sessions on native `x86_64` Linux with `CAP_SYS_ADMIN`, and on `aarch64`. The kernel waits for the supervisor to answer CONTINUE. <span class="rs-unreleased">Not in v0.7.0</span> Filter 5 records the mount API and truncating opens. A live listener can transfer while the audit sink is busy. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
+| `seccomp` | Isolated launcher for local PTYs (). Optional syscall auditing for local commands and PTY sessions on native `x86_64` Linux with `CAP_SYS_ADMIN`, and on `aarch64`. The kernel waits for the supervisor to answer CONTINUE. Filter 5 records the mount API and truncating opens. A live listener can transfer while the audit sink is busy. See [ADR 0006](adr/0006-seccomp-notify-audit-channel.md) for filter coverage and listener loss. |
 | `errors` | Error types, including `OutcomeUnknownError` for a lost SSH command or transfer result ([ADR 0018](adr/0018-failure-output-and-unknown-outcomes.md)), and the uniform `[ERROR: ...]` formatter. |
 | `outcome` | Per-call failure flag: the runner marks a refused, confirmation-pending, failed or timed-out call, and the server's `call_tool` sets `isError` on its result ([ADR 0016](adr/0016-protocol-error-flag.md)). |
-| `sessions` | Local PTY transport, process group signalling, session registry and secret prompt detection from terminal state and recent output. <span class="rs-unreleased">Not in v0.7.0</span> The local child acquires its controlling terminal before exec ([ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md)). Bounds local input waits and preserves unfinished UTF-8 output across reads. Keep the typed and edited session line within the configured limit. |
-| `shelltools` | One-shot command and script execution, including process group cleanup. <span class="rs-unreleased">Not in v0.7.0</span> Split local argument lists in a worker for `shell_exec` without a shell and for `shell_spawn`. Finish a cancelled one-shot launch and its group cleanup in the same execution slot. |
-| `inventory` | Lists literal SSH and JSON entries. <span class="rs-unreleased">Not in v0.7.0</span> Preserves the route for `user@alias` and reads selected options for a new SSH connection ([ADR 0024](adr/0024-first-contact-host-identity.md)). |
-| `sshpool` | asyncssh connection cache, exec, SFTP deadlines and channel cleanup, forward destination checks and lifetimes tied to the owning connection, PTY adapter. <span class="rs-unreleased">Not in v0.7.0</span> Connections to mapped SSH aliases stay separate even with verification off. |
+| `sessions` | Local PTY transport, process group signalling, session registry and secret prompt detection from terminal state and recent output. The local child acquires its controlling terminal before exec ([ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md)). Bounds local input waits and preserves unfinished UTF-8 output across reads. Keep the typed and edited session line within the configured limit. |
+| `shelltools` | One-shot command and script execution, including process group cleanup. Split local argument lists in a worker for `shell_exec` without a shell and for `shell_spawn`. Finish a cancelled one-shot launch and its group cleanup in the same execution slot. |
+| `inventory` | Lists literal SSH and JSON entries. Preserves the route for `user@alias` and reads selected options for a new SSH connection ([ADR 0024](adr/0024-first-contact-host-identity.md)). |
+| `sshpool` | asyncssh connection cache, exec, SFTP deadlines and channel cleanup, forward destination checks and lifetimes tied to the owning connection, PTY adapter. Connections to mapped SSH aliases stay separate even with verification off. |
 | `auth` | Package for the optional OAuth 2.1 surface (HTTP only); re-exports the provider and its builders. |
-| `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). <span class="rs-unreleased">Not in v0.7.0</span> Count and expire pending multi-client registrations when approval is required. Advertise the required scope, validate issuer and callback URLs and revoke a new grant in one replacement. Reserve HTTPS client IDs for separately approved imports. For legacy HTTP sessions derive an internal SDK subject per grant or, on older ledgers, per access token. |
-| `auth/resource` | Checks the token `resource` parameter against the exact RFC 8707 binding. Applies the [optional per-route request limits](adr/0023-oauth-request-limits.md) before reading bodies. <span class="rs-unreleased">Not in v0.7.0</span> Advertise the [issuer metadata flag](auth.md#authorization-response-issuer) and emit exactly one issuer on the SDK's success and error redirects. Bound opt-in protocol sessions, close standalone GET and filter session IDs in the SDK transport logs. |
-| `auth/admin` | Operator commands to list, approve and reject clients (`--auth-*`). <span class="rs-unreleased">Not in v0.7.0</span> Check [pending deadlines](auth.md#operator-approval) before approval. Validate and insert [reviewed web clients](auth.md#offline-client-import) offline under the same lock. |
+| `auth/oauth` | Optional file-backed OAuth 2.1 provider (HTTP only). Count and expire pending multi-client registrations when approval is required. Advertise the required scope, validate issuer and callback URLs and revoke a new grant in one replacement. Reserve HTTPS client IDs for separately approved imports. For legacy HTTP sessions derive an internal SDK subject per grant or, on older ledgers, per access token. |
+| `auth/resource` | Checks the token `resource` parameter against the exact RFC 8707 binding. Applies the [optional per-route request limits](adr/0023-oauth-request-limits.md) before reading bodies. Advertise the [issuer metadata flag](auth.md#authorization-response-issuer) and emit exactly one issuer on the SDK's success and error redirects. Bound opt-in protocol sessions, close standalone GET and filter session IDs in the SDK transport logs. |
+| `auth/admin` | Operator commands to list, approve and reject clients (`--auth-*`). Check [pending deadlines](auth.md#operator-approval) before approval. Validate and insert [reviewed web clients](auth.md#offline-client-import) offline under the same lock. |
 | `verifier` | Drift-detection comparator powering `relay-shell --verify-deploy`. |
-| `server` | `MCPServer` assembly with the package version, policy probes, audited runner, `call_tool` override for `isError`, health and metrics routes, tools, resources and prompts. <span class="rs-unreleased">Not in v0.7.0</span> Supplies the local write timeout. Check the input and the line before writing to a session. Set MCP Host and Origin checks explicitly for unauthenticated loopback HTTP. Wire legacy cancellation and report its setting and the SDK request revision in `server_info`. |
+| `server` | `MCPServer` assembly with the package version, policy probes, audited runner, `call_tool` override for `isError`, health and metrics routes, tools, resources and prompts. Supplies the local write timeout. Check the input and the line before writing to a session. Set MCP Host and Origin checks explicitly for unauthenticated loopback HTTP. Wire legacy cancellation and report its setting and the SDK request revision in `server_info`. |
 | `__init__` | Package marker; holds `__version__`. |
-| `__main__` | Entrypoint; stderr-only logging; transport selection; `--check-config`, `--verify-deploy` (`--templates-dir`, `--install-prefix`), `--verify-audit` (`--audit-path`, `--segment`, `--json`) and `--auth-list` / `--auth-approve` / `--auth-reject` CLI flags. <span class="rs-unreleased">Not in v0.7.0</span> The parser rejects conflicting modes before dispatch, including `--auth-import-client`. The HTTP entry point drops query strings from Uvicorn access records. |
+| `__main__` | Entrypoint; stderr-only logging; transport selection; `--check-config`, `--verify-deploy` (`--templates-dir`, `--install-prefix`), `--verify-audit` (`--audit-path`, `--segment`, `--json`) and `--auth-list` / `--auth-approve` / `--auth-reject` CLI flags. The parser rejects conflicting modes before dispatch, including `--auth-import-client`. The HTTP entry point drops query strings from Uvicorn access records. |
 
 Zensical builds the documentation separately from the relay. The
 Python 3.12 build uses `requirements-docs.in` and the reviewed wheel
@@ -373,7 +373,7 @@ produced.
   answer while it is full
   ([ADR 0017](adr/0017-bounded-execution-lane.md)).
 - One-shot command tools clamp timeouts and output to the configured limits.
-  SFTP transfers default to `timeout=0` (no per-call deadline). <span class="rs-unreleased">Not in v0.7.0</span>
+  SFTP transfers default to `timeout=0` (no per-call deadline).
   A positive timeout covers SFTP setup and copying together after login. A refused
   channel consumes part of that budget. A lost copy is never retried by the pool.
   Persistent PTY lifetime is governed by explicit closure
@@ -394,7 +394,7 @@ the resulting refusals. See [ADR 0017](adr/0017-bounded-execution-lane.md).
 
 - **stdio** (default): for local agents and desktop clients. Logging goes to
   stderr so stdout stays a clean JSON-RPC channel.
-  <span class="rs-unreleased">Not in v0.7.0</span> SIGTERM cancels the stdio transport and unblocks its
+  SIGTERM cancels the stdio transport and unblocks its
   input even when the client keeps the pipe open. The relay closes sessions
   and SSH connections before leaving the serving event loop (ADR 0012).
 - **streamable-HTTP**: binds loopback by design; terminate TLS and restrict by

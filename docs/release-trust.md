@@ -247,11 +247,42 @@ A verified tag identifies a source revision. Its dependencies still need
 
 | Dependency | Release and current profiles | What to check |
 |---|---|---|
-| [python-dotenv](https://github.com/theskumar/python-dotenv/security/advisories/GHSA-3f4c-pq79-c39p) | v0.7.0 pins 1.2.4. <span class="rs-unreleased">Not in v0.7.0</span> The updated locks pin 1.2.5. | CVE-2026-142609 covers shell and export output from the CLI. The relay reads settings through Python. Review separate scripts using the CLI and check settings precedence on upgrade. |
+| [python-dotenv](https://github.com/theskumar/python-dotenv/security/advisories/GHSA-3f4c-pq79-c39p) | v0.7.0 pins 1.2.4. The updated locks pin 1.2.5. | CVE-2026-142609 covers shell and export output from the CLI. The relay reads settings through Python. Review separate scripts using the CLI and check settings precedence on upgrade. |
 | [AnyIO](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) | Both pin 4.16.0. The maintainer lists 4.5.0 through 4.16.0 and no fixed version as of this review. | The affected process launch takes a single path-like argument. The relay and the SDK server paths reviewed do not use that form. Recheck indirect callers and new releases before tagging. |
 
 The two notices above are a point-in-time comparison. Repeat the full
 review for the exact release candidate, even if the package feed is clean.
+
+## Dependency review · 2026-12-29 { #dependency-review-2026-12-29 }
+
+The release preparation carries the source qualified in PR #344. The
+private applicability review covers both Python profiles, all 31 runtime
+pins, the signed v0.7.0 release and the candidate. The 28 maintainer sources
+contained 170 notices and had no changes since the preceding review.
+Repeat the inventory check for the exact release commit before signing.
+
+- The candidate includes python-dotenv 1.2.5. Settings and parsing checks,
+  package builds and the normal CLI passed on both interpreters. The
+  older release contains the affected 1.2.4 CLI. Its relay settings path
+  uses the Python API. Separate operator use of the dotenv CLI still
+  needs review and an update.
+- AnyIO 4.16.0 remains affected for a single PathLike command, with no
+  published fixed version in the maintainer notice. Source inspection
+  covered 877 RECORD-verified Python files in the runtime distributions
+  on each interpreter. The only external AnyIO process launchers were
+  the two MCP stdio helpers, both passing argument lists. The relay
+  source does not import MCP client APIs or call AnyIO process launch.
+- The normal candidate stdio entry point, tool discovery, server_info
+  and local shell execution passed with server AnyIO process launch
+  disabled by test guards. The source-qualified relay entry points do
+  not use the affected form. This does not establish that AnyIO itself
+  is fixed, that arbitrary downstream callers are safe or that a live
+  installation was checked.
+
+Keep the direct-call Ruff rules and recheck when dependencies, entry points
+or launch code change. The review clears the previously unfinished
+applicability assessment. It does not grant release or deployment authority.
+The publishing workflow retains its required approval.
 
 ## Policy
 

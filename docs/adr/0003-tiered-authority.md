@@ -285,7 +285,7 @@ failed call unrecorded again and cannot reconstruct earlier records.
 
 ### 2026-12-28 · Options before a verb (A24-C2)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The server must decide before a command runs. A
+The server must decide before a command runs. A
 client can omit context and a model can mistake the value of an option
 for an action. If an install or a high-impact Git, service or infrastructure
 operation reads too low (L-1, H-1, UCA-1, CS-1), the operator can lose a
@@ -309,7 +309,7 @@ Review outstanding challenges and allow rules when changing versions.
 
 ### 2026-12-28 · Optional logical deny probes (A24-C5)
 
-<span class="rs-unreleased">Not in v0.7.0</span> In CS-C5.1 the operator's deny expression matches the
+In CS-C5.1 the operator's deny expression matches the
 command they see, but the client submits a continuation or a nested command
 (H-3, L-1). With `RELAY_SHELL_POLICY_DENY_LOGICAL=true` use the logical lines
 and bounded command strings the classifier already sees. Keep the tool name
@@ -325,7 +325,7 @@ restore the original behavior.
 
 ### 2026-12-28 · Deletion of backups, volumes and guests (A24-C4)
 
-<span class="rs-unreleased">Not in v0.7.0</span> In CS-C4.1 a model proposes a routine cleanup. The
+In CS-C4.1 a model proposes a routine cleanup. The
 operator may lose data or a guest if the relay rates the action Tier 1
 and skips configured checks (L-1, H-1, UCA-1). Some tools distinguish
 removing a reference from reclaiming space. Rate both steps Tier 3 for

@@ -105,7 +105,7 @@ Check each **tool-call** record for `ts`, `tool`, `tier`, `denied`, `args`,
 depend on the request context. Additional syscall observations and overflow
 markers have a separate schema and carry no output digest (ADR 0006).
 
-<span class="rs-unreleased">Not in v0.7.0</span> The relay can replace `request_id` with `[REDACTED]`.
+The relay can replace `request_id` with `[REDACTED]`.
 Use short, non-sensitive correlation IDs. A masked ID cannot distinguish
 two calls. Correlate with tool, time, verified client and sequence where
 available. Redaction is heuristic. Continue to restrict access to all logs,
@@ -114,7 +114,7 @@ including earlier records.
 | When | Expected marker |
 |---|---|
 | A confirmation is planned, consumed or refused | `action` can be `confirm_plan`, `confirm_execute`, `confirm_stale`, `confirm_full` or, for signature approval, `confirm_too_large`. `content` describes any local file binding. |
-| <span class="rs-unreleased">Not in v0.7.0</span> A caller cancels during the session input or signature lookup | `cancelled` with empty `args`, base tier and the digest of `[CANCELLED - not started]`. No input was sent or token armed. |
+| A caller cancels during the session input or signature lookup | `cancelled` with empty `args`, base tier and the digest of `[CANCELLED - not started]`. No input was sent or token armed. |
 | A caller cancels or the queue is full | `cancelled`, `cancelled_queued` or `queue_full`. For either queue outcome, a previously consumed token stays spent and the record includes `confirm_consumed: true`. |
 | Write-ahead logging is enabled | `action=intent` precedes execution. Look for a separate completion record. |
 | A record contains an undecodable filename or another lone surrogate | `escaped: true` marks the reversible escapes described in [ADR 0007](adr/0007-audit-hash-chain.md). |
@@ -204,7 +204,7 @@ and connection limits, and running and queued calls. `execution` shows current
 occupancy. A locally constructed server cannot establish those values for a
 deployment. Record the reason for an override in the private configuration.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Check [HTTP cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+Check [HTTP cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
 with the same client and proxy. Read `server_info.protocol_version`.
 For `2026-07-28`, cancel a bounded, harmless test call in a disposable
 environment and check its audit outcome. For older revisions, set a
@@ -338,16 +338,16 @@ Use for every PR, your own or external.
 | `shellsyntax.py`     | Follows the lexical rules of `bash` and of a plain `sh`, which is `dash` on Debian and Ubuntu. Where the two read a text differently, or the text does not hold the program, it reports that instead of a guess. One pass with its own stack, so no text makes it recurse, and linear time. Try a new rule in both shells before you write its test in `tests/test_binding_syntax.py`. The tier patterns match its logical lines, so a change to them needs a new `PATTERNS_VERSION` (ADR 0020, ADR 0022). |
 | `util.py`            | `truncate` and `truncate_keep_tail` stay byte safe and keep at most `limit` bytes of the body (plus the marker); `CaptureBudget` holds at most 1.25 times its cap while a command runs, so a failed call can keep its tail (ADR 0018). |
 | `patterns.py`        | The single home for `TIER2_PATTERN` / `TIER3_PATTERN` / `PRIV_ESC_PATTERN` and the redaction tables. Any change bumps `PATTERNS_VERSION`. Paired tests in `tests/test_patterns.py`. |
-| `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. <span class="rs-unreleased">Not in v0.7.0</span> Check all session probes before a send. For `confirm_ambiguous` inspect the session, close it when safe and start fresh. Never send a key to clear it. |
+| `policy.py`          | Consumes `patterns`; deny list is still the first gate; `_READ_ONLY_TOOLS` / `_MUTATING_TOOLS` membership intact. Check all session probes before a send. For `confirm_ambiguous` inspect the session, close it when safe and start fresh. Never send a key to clear it. |
 | `audit.py`           | Output body never written, only `sha256` + `len`. `degraded` path still degrades, not crashes, and a runtime write failure (not just a bad path at start-up) sets `degraded`, and so does a seccomp-notify monitor that fails open (`mark_degraded`, first reason kept; ADR 0006). With `audit_chain` on, `seq`/`prev`/`chain` are appended under `_chain_lock` and the `flock` of `.<log name>.lock`, after `_sync_chain` picks up other processes' records, and `verify_chain` round-trips (ADR 0007, ADR 0019); the lock file's name never matches `audit.jsonl*`; the default-off path is byte-identical. |
 | `redaction.py` | Apply positional rules to shell text before the generic rules. Keep live operators, typed control characters, the line after a keyword and the command after an assignment or a redirect visible, and verify both masked and visible examples. After a typed key nothing counts as quoted, except after Ctrl-C, Ctrl-U or a paste mark on an empty line. The same holds behind every place where shells do not agree on which quotes are a pair (ADR 0015, SC-16 and SC-17), so try a new rule in `bash`, `dash`, `zsh`, `ksh` and `mksh` before you write its test. An incomplete effect scan must never reach signature planning. Check counts, field limits and timing in `tests/test_redaction*.py`, `tests/test_confirm_signature.py` and `tests/test_fuzz.py`. |
-| `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. <span class="rs-unreleased">Not in v0.7.0</span> The local PTY launcher claims the controlling terminal in either audit mode (ADR 0014, §3.3 below). PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. `_termios_reads_secret` and the prompt patterns decide whether `session_send` withholds its input: a change needs both kinds of tests in `tests/test_session_secret_audit.py`, a secret that stays out of the log and a command that is recorded (ADR 0015). `_advance_keys` decides where the signed `line` begins: an Enter that a program can take for something else must not count. If a policy or the confirmation is set, the pending line is kept whole up to `RELAY_SHELL_MAX_INPUT`, and `send` compares the line with the one that was checked, under the lock that also keeps two texts apart. After a failed or cancelled write the line holds only what the transport took. `LocalPtyTransport.write` stops when the program or the session has ended, and a closed terminal number is not used again (ADR 0015, SC-14 and SC-15). |
+| `sessions.py`        | Lost-wakeup invariant: `recv` clears the event under the buffer lock before awaiting. The local PTY launcher claims the controlling terminal in either audit mode (ADR 0014, §3.3 below). PTY spawn adopts the active seccomp monitor; the transport stops it in `aclose()`, on the failure path too (B-026). A session that has left the registry (`close`, `_sweep`, `shutdown`) is torn down by its own shielded task, so a cancelled caller cannot strand it (ADR 0012, with the STPA trace); `LocalPtyTransport.aclose` sends SIGKILL if cancelled during the SIGTERM grace wait. `_termios_reads_secret` and the prompt patterns decide whether `session_send` withholds its input: a change needs both kinds of tests in `tests/test_session_secret_audit.py`, a secret that stays out of the log and a command that is recorded (ADR 0015). `_advance_keys` decides where the signed `line` begins: an Enter that a program can take for something else must not count. If a policy or the confirmation is set, the pending line is kept whole up to `RELAY_SHELL_MAX_INPUT`, and `send` compares the line with the one that was checked, under the lock that also keeps two texts apart. After a failed or cancelled write the line holds only what the transport took. `LocalPtyTransport.write` stops when the program or the session has ended, and a closed terminal number is not used again (ADR 0015, SC-14 and SC-15). |
 | `sshpool.py`         | `known_hosts` arg is validated and, when `RELAY_SHELL_SSH_ALLOW_WEAKER_KNOWN_HOSTS=false`, may not weaken the server default. `accept-new` judges first contact by the name and port that asyncssh passes to `_FirstContactClient`, from the snapshot of `known_hosts` that asyncssh verified against (ADR 0024). An entry under the name the relay dials counts while the verified name has none. An entry for the address counts only in `strict` mode, and only while neither name has one. The connection cache key includes the host, user, port (an unset port stays unset), verification mode, identity key, jump host and the `ssh_config` alias; a failed or cancelled connect always releases its single-flight slot. `L:`/`D:` forwards listen on loopback only. Forwards leak-free: a listener that opens after its caller has left is closed, and a closed `L:`/`D:` forward releases its connection when nothing runs through it any more, an `R:` one when the server has answered, also if the call that closes it is cancelled. The same holds for a cancel between opening an `ssh_spawn` channel and its transport owning it. Never wait for a listener to close while holding the lock of the pool, because a login needs that lock to finish. Every way out of a call or session closes its channel, and a channel confirmed after its caller left is closed before the command is requested. Only a refused channel, never a refused or lost request, is tried once more on a new connection. The old connection stays in the cache until the new one is there, and open until its last user is gone (ADR 0012). A caller-supplied host, user and jump hop must be a plain token (`_check_ssh_tokens`): they are substituted into the operator's `ProxyCommand`, so whitespace or a leading `-` would add local argv. In `run`, only `ChannelOpenError` is a definite failure: any other connection error once the exec request could have been sent raises `OutcomeUnknownError`, and output is captured through `util.CaptureBudget` (shared head within the cap, bounded tail per stream) with a timeout's `[TIMEOUT after Ns]` text first (ADR 0018). |
 | `auth/oauth.py`      | File modes (0o700 dir / 0o600 files), atomic save (unique temp, fsync, rename; ownership of the state dir kept when run as root), approval written before the client, lazy expiry, single-client lockdown intact, refusals raised as `RegistrationError`/`TokenError` (never a bare exception), every grant bound to the configured resource. |
-| `auth/resource.py` | Preserve the token resource check and SDK request limits. <span class="rs-unreleased">Not in v0.7.0</span> [Qualify each installed client](auth.md#qualify-an-oauth-client) and run `tests/test_oauth_client.py`. On success and error redirects replace any SDK issuer fields with one exact copy of the metadata issuer. Reject duplicate fields at the client before exchange. Invalid callbacks get a direct error. Exercise mounted routes, existing query fields, approval, PKCE and CORS in `tests/test_oauth_resource.py` and `tests/test_oauth_approval.py`. |
-| `auth/admin.py` | Check the named client's registration and approval. <span class="rs-unreleased">Not in v0.7.0</span> Run `tests/test_oauth_import.py` for [offline client import](auth.md#offline-client-import). Check ID and callback provenance before approval and contain access before rejection. Rejection reads all four stores strictly and removes grants first. Verify removal separately. |
+| `auth/resource.py` | Preserve the token resource check and SDK request limits. [Qualify each installed client](auth.md#qualify-an-oauth-client) and run `tests/test_oauth_client.py`. On success and error redirects replace any SDK issuer fields with one exact copy of the metadata issuer. Reject duplicate fields at the client before exchange. Invalid callbacks get a direct error. Exercise mounted routes, existing query fields, approval, PKCE and CORS in `tests/test_oauth_resource.py` and `tests/test_oauth_approval.py`. |
+| `auth/admin.py` | Check the named client's registration and approval. Run `tests/test_oauth_import.py` for [offline client import](auth.md#offline-client-import). Check ID and callback provenance before approval and contain access before rejection. Rejection reads all four stores strictly and removes grants first. Verify removal separately. |
 | `shelltools.py`      | `start_new_session=True` preserved (so `killpg` works). Env overlay does not propagate JSON errors. Output is captured through `util.CaptureBudget`; a successful command returns its head only, and a timeout keeps the `[TIMEOUT after Ns]` prefix first (ADR 0018). |
-| `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. The selected options of a mapped alias, including `HostKeyAlias`, come from asyncssh's own reader (`_AliasReader`), limited to those options and their selectors. <span class="rs-unreleased">Not in v0.7.0</span> Check the effective verification mode for both `name` and `user@name`. Do not replace it with a reader of our own: its value overrides the one asyncssh finds, so any difference can accept a changed key (ADR 0024). |
+| `inventory.py`       | Wildcard `Host *` patterns are skipped in the flat listing. `resolve()` passthrough behavior holds. The raw ssh_config parse is retained so `ssh_config_aliases()` reports aliases that an inventory entry overrides. The selected options of a mapped alias, including `HostKeyAlias`, come from asyncssh's own reader (`_AliasReader`), limited to those options and their selectors. Check the effective verification mode for both `name` and `user@name`. Do not replace it with a reader of our own: its value overrides the one asyncssh finds, so any difference can accept a changed key (ADR 0024). |
 | `metrics.py`         | Counter / gauge label cardinality stays bounded. The `tool` label on resource reads is the STABLE name, never a user-controlled string. Hand-rolled exposition stays compliant (HELP + TYPE per metric, label escaping). The `syscall` label on the seccomp counters comes from the fixed `NOTIFIED_SYSCALLS` set. The duration histogram carries only `tool` and `outcome`, the wait histogram no labels, and both use fixed buckets (ADR 0021). |
 | `seccomp.py`         | Opt-in, default-off, `CAP_SYS_ADMIN`-gated; **never** latches `no_new_privs` (preserves set-uid/`sudo`). The supervisor answers CONTINUE. The kernel waits for that answer. Check handoff to the detached server when the sink stalls and a job survives `stop()`. Test listener loss and the handoff limit separately (ADR 0006). `SECCOMP_FILTER_VERSION` bumps on any filter / notified-set change. `syscall_notify` events carry raw scalar register args only (no buffer dereference). Paired tests in `tests/test_seccomp.py`; the privileged paths are `seccomp`-marked. |
 | `verifier.py`        | Template lookup tries packaged `_deploy` first, then source-tree `deploy/`. Each pair in `DEFAULT_PAIRS` has a stable `name`; new pairs must be reflected in `docs/deployment.md` §10. |
@@ -386,7 +386,7 @@ in one pass. Otherwise walk the diff against this checklist:
   CONTINUE. No `syscall_notify` event carries a dereferenced buffer. With the
   channel off, keep the per-call record byte-identical and the direct one-shot
   launch unchanged. Install no filter or listener.
-- <span class="rs-unreleased">Not in v0.7.0</span> Check local PTYs with syscall auditing both off and on
+- Check local PTYs with syscall auditing both off and on
   ([ADR 0014](adr/0014-seccomp-launch-and-install-recovery.md), SC-16 to SC-18).
   The isolated launcher runs as the new session leader and claims only its
   inherited slave as the controlling terminal before exec. A failed claim
@@ -394,7 +394,7 @@ in one pass. Otherwise walk the diff against this checklist:
   Check foreground Ctrl-C, failed setup and cleanup in `tests/test_seccomp.py`,
   and a direct `/dev/tty` reader with echo off in `tests/test_session_secret_audit.py`.
   Its input must stay out of both terminal output and the audit log.
-- <span class="rs-unreleased">Not in v0.7.0</span> Check [client qualification](auth.md#qualify-an-oauth-client)
+- Check [client qualification](auth.md#qualify-an-oauth-client)
   with synthetic state. Require one published issuer on each redirect, separate
   approval for a local import and isolation of distinct grants. Test cancellation
   with the intended protocol revision and confirm the execution slot is released.
@@ -443,7 +443,7 @@ Check these explicitly:
     `python -m pytest -rs tests/test_edge_routing.py` from the repository
     root and check for skips. The loopback fixture tests both sides of the
     allowlist, bodies of 64,000 and 64,001 bytes and redirect log filtering.
-    <span class="rs-unreleased">Not in v0.7.0</span> Two more cases use HTTPS with Caddy's local CA
+    Two more cases use HTTPS with Caddy's local CA
     and a synthetic upstream. One client must fail without that CA.
     With the test CA, check HSTS and discovery from both sources.
     Only the allowed source may reach `/mcp`. Keep the test CA private
@@ -493,7 +493,7 @@ thresholds and do not dismiss them solely because a rerun passes.
 
 ### 4.1a Hosted development and dependency ownership
 
-<span class="rs-unreleased">Not in v0.7.0</span> The Copilot setup workflow installs `pip` from
+The Copilot setup workflow installs `pip` from
 `requirements-bootstrap.txt` with wheel hashes before installing dependencies.
 Changes to the bootstrap lock also trigger the setup check.
 
@@ -518,7 +518,7 @@ tracks the embedded Caddy release pin used by the real edge-routing tests; the
 Go module checksum verification remains in force. Renovate also tracks the
 Gitleaks binary in the secret-scan workflow. Its updates require review of the
 upstream release, checksum manifest and a successful scan before merge.
-<span class="rs-unreleased">Not in v0.7.0</span> Renovate groups updates for artifact download,
+Renovate groups updates for artifact download,
 provenance and PyPI publication separately, with automatic merge off.
 Check the proposed digest, upstream changes and the action's use of
 credentials before approving. Inspect the actual group and merge state,
@@ -528,7 +528,7 @@ request check does not exercise those privileged jobs.
 Generated hashes must be reviewed
 with their inputs using section 6.6. A version edit alone does not refresh hashes.
 
-<span class="rs-unreleased">Not in v0.7.0</span> The dependency audit also checks the Python 3.12
+The dependency audit also checks the Python 3.12
 development lock, including all runtime pins, with strict collection.
 It reads the hashed requirements directly. The Python 3.14 audit still
 checks the installed profile. Only scheduled and manual runs on `main`
@@ -615,13 +615,13 @@ data directory so a previous run cannot mask missing coverage.
 The locked coverage package installs a startup hook. `COVERAGE_PROCESS_START`
 enables it for subprocesses such as the real stdio server. Check that the
 combine step found those files and that the CLI lines in `__main__.py`
-were measured. <span class="rs-unreleased">Not in v0.7.0</span> The configuration selects the installed
+were measured. The configuration selects the installed
 package by name. The stdio test resolves the data file in the parent
 directory before starting the server in a temporary directory. Inspect skips separately, especially for
 the privileged seccomp tests and host-specific rotation checks. Keep
 coverage files private. They can contain source paths.
 
-<span class="rs-unreleased">Not in v0.7.0</span> The disposable Python 3.14 CI runner also runs
+The disposable Python 3.14 CI runner also runs
 the two append-only logrotate tests under `sudo` in an isolated Python
 process. They use a temporary log, a forced rotation and a failed
 compression. A missing `logrotate`, `chattr` or filesystem capability
@@ -732,7 +732,7 @@ Before tagging a release:
 - [ ] `git tag -s vX.Y.Z` (annotated, SSH-signed with the key in
       `deploy/release-signing.pub`; see §6.6) and `git push origin vX.Y.Z`.
 
-<span class="rs-unreleased">Not in v0.7.0</span> The daily and manual `pip-audit` runs on `main`
+The daily and manual `pip-audit` runs on `main`
 independently check the latest public release. The job verifies the tag
 with the signers on `main`, requires the tagged commit to be an
 ancestor of the run revision, checks nine profile files against that
@@ -757,7 +757,7 @@ tooling from the hash-locked `requirements-build.txt` / `requirements-sbom.txt`
 
 #### Independent advisory review
 
-<span class="rs-unreleased">Not in v0.7.0</span> Run `scripts/check_advisory_review.py` from a trusted checkout.
+Run `scripts/check_advisory_review.py` from a trusted checkout.
 Refresh `origin/main` first. Independently confirm the latest public release on
 [GitHub](https://github.com/rmednitzer/relay-shell/releases/latest), its tag object
 and the exact candidate commit. The offline tool cannot discover a newer release.
@@ -997,7 +997,7 @@ For control-plane CLIs, `_CP_READ` lists the read subcommands that end the verb 
 
 #### Global options before a verb
 
-<span class="rs-unreleased">Not in v0.7.0</span> For the package, Git, container and infrastructure
+For the package, Git, container and infrastructure
 rules in `patterns._before_verb`, use the program's option names that
 consume a value. Include a read with the verb as that value and a write
 behind the same option. Check that the bounded prefix stops at command
@@ -1006,7 +1006,7 @@ full tables equivalent. See [ADR 0003](adr/0003-tiered-authority.md).
 
 #### Storage, backup and guest deletion
 
-<span class="rs-unreleased">Not in v0.7.0</span> The rules introduced in patterns version 29 assign Tier 3 to these commands
+The rules introduced in patterns version 29 assign Tier 3 to these commands
 in command position (A24-C4).
 
 - `btrfs subvolume delete` and `btrfs subvol delete`
@@ -1025,14 +1025,14 @@ rules and outstanding confirmations before switching versions.
 
 #### Nested command strings
 
-<span class="rs-unreleased">Not in v0.7.0</span> When changing the command reader, also run
+When changing the command reader, also run
 `tests/test_policy.py` with the checks for `RELAY_SHELL_POLICY_DENY_LOGICAL`.
 Check raw matches in every mode, an opt-in nested match, quoted data,
 the original allow probes, and a pending session line. Keep expressions
 simple. Check the deployment's patterns on synthetic input before enabling
 the switch. Reverting to `false` keeps the original probes.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Test the same text as a command string and as
+Test the same text as a command string and as
 literal data. Check the original tier and each nested tier separately.
 For PowerShell include both newline spellings and an escaped backtick.
 Review allow rules for commands now rated higher. See
@@ -1040,14 +1040,14 @@ Review allow rules for commands now rated higher. See
 
 #### Programs read from another source
 
-<span class="rs-unreleased">Not in v0.7.0</span> Pair each indirect program input with the same
+Pair each indirect program input with the same
 redirection to a reader of data. Check `scan_code` and `read_scripts`
 with the actual input argument. The reason is part of the configured
 opaque floor. See [ADR 0022](adr/0022-classifier-modern-surface.md).
 
 ### 6.5 Add a new redaction rule
 
-<span class="rs-unreleased">Not in v0.7.0</span> For a new name or provider shape, check the substring
+For a new name or provider shape, check the substring
 hints in `redaction.py`, including the case-insensitive path. For a direct
 reader such as `sudo -S`, test the audit copy and signed line, the next
 input record, a similar command that does not read a credential and a
@@ -1078,11 +1078,11 @@ literal nested command with escaped quotes. Use synthetic values.
    `_VALUE_RUN` in `patterns.py` (v15), so a command glued to a secret is not swallowed;
    tests in `tests/test_redaction_operators.py` pin both directions. Copy that behaviour
    into any new rule with a bare value.
-7. <span class="rs-unreleased">Not in v0.7.0</span> Verify that a direct shell reader keeps following
+7. Verify that a direct shell reader keeps following
    commands visible. Test the same input as data and as a quoted
    here-document. Check that `mask_warning` is part of the signed line
    only for broad replacements in the effect fields.
-8. <span class="rs-unreleased">Not in v0.7.0</span> For terminal input, exercise editing keys inside
+8. For terminal input, exercise editing keys inside
    arithmetic and parameter expansion strings. Check visible commands and
    masked values on both sides of the key. Test the same text in literal
    script fields, where the character stays data. Keep the nightly property
@@ -1206,7 +1206,7 @@ for an existing tag) yields the attested SBOM as a workflow artifact only.
 and [XML](https://github.com/CycloneDX/specification/blob/master/schema/bom-1.5.xsd)
 inventories. Pip records
 [local installation sources](https://packaging.python.org/en/latest/specifications/direct-url/).
-<span class="rs-unreleased">Not in v0.7.0</span> The installed Relay Shell component moves to
+The installed Relay Shell component moves to
 `metadata.component` as the application root. Keep its original
 `bom-ref` and verified distribution hash. The root must
 occur once in each document. Check the root as well as `components`
@@ -1558,12 +1558,12 @@ same pass: H1 (`A24-R1`: over HTTP no client could cancel a call), H2 (`A24-S2`,
 of naming a host and some `known_hosts` entries) and H5 (`A24-S1`: input typed at an interactive
 `bash` was withheld as well). HTTP clients of a protocol revision before 2026-07-28 still cannot
 cancel a call in v0.7.0. `BACKLOG.md` tracks that as `A24-R9`.
-<span class="rs-unreleased">Not in v0.7.0</span> [Protocol sessions](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+[Protocol sessions](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
 are available for older clients that send cancellation notifications.
 
 Classification and redaction remain heuristic (ADR 0003). An unrecognised
 prompt can leave sensitive input in the log unless `hash` mode is on.
-The OAuth CLI and server share no lock in v0.7.0. <span class="rs-unreleased">Not in v0.7.0</span>
+The OAuth CLI and server share no lock in v0.7.0.
 The local directory lock serializes changes. A busy store can refuse a
 request and a rejection still replaces multiple files. [Check registration
 changes](auth.md#operator-approval) and verify revocation before restoring access.

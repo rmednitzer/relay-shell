@@ -61,7 +61,7 @@ The client registers once and reuses the `client_id` stored in `clients.json`.
 By default the registration stays pending until [operator approval](#operator-approval).
 If the operator removes it, the client must register again.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Register an HTTPS URL for a remote web client. HTTP
+Register an HTTPS URL for a remote web client. HTTP
 callbacks must use loopback, with no user information or fragment. Native
 clients using an HTTP loopback **IP address** can choose a local port at
 authorization. The address, path and query must match the registration.
@@ -80,7 +80,7 @@ RFC 6749.
 
 #### Authorization response issuer
 
-<span class="rs-unreleased">Not in v0.7.0</span> The authorization server advertises
+The authorization server advertises
 `authorization_response_iss_parameter_supported: true` in its metadata.
 On both success and error redirects, `/authorize` includes one `iss` query
 parameter ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)).
@@ -145,7 +145,7 @@ that parses or rewrites callbacks.
 
 ### 4. Each request carries the access token
 
-<span class="rs-unreleased">Not in v0.7.0</span> The HTTP 401 challenge advertises `scope="mcp:tools"`
+The HTTP 401 challenge advertises `scope="mcp:tools"`
 alongside the protected resource metadata URL. It is the same scope
 listed in the metadata and required on the token. This adds no scope
 or permission.
@@ -202,7 +202,7 @@ In v0.7.0 the provider keeps up to 64 markers per client. After a
 10-second grace period, replay by the same client revokes all its tokens
 if the marker remains.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Each new authorization creates a grant family. Its
+Each new authorization creates a grant family. Its
 access tokens, refresh tokens and spent markers carry the same random
 identifier. The client continues to receive opaque tokens. Rotation
 updates the spent markers and replaces the pair in one write.
@@ -232,7 +232,7 @@ UCA-3 provided unsafely, a replay by client B revokes client A
 refreshes first and the real client's next refresh is the replay, so the thief's family is
 revoked together with the client's (the client re-authorizes, which is the intended outcome).
 Limits: reuse detection needs a retained marker and a replay outside the grace window.
-<span class="rs-unreleased">Not in v0.7.0</span> `tests/test_oauth_reuse.py` checks replay across restart after more
+`tests/test_oauth_reuse.py` checks replay across restart after more
 than 64 rotations, refusal at the family limit and isolation of a second grant. A rollback
 to older readers restores client-wide revocation and can discard evidence. Contain access,
 revoke affected grants and authorize again before reopening access.
@@ -245,7 +245,7 @@ Token state is file-backed, so a server restart does **not** log the client
 out: the access and refresh tokens are still valid on disk. (The state dir is
 `0o700`, fail-closed.)
 
-<span class="rs-unreleased">Not in v0.7.0</span> Use a dedicated directory, without parent references
+Use a dedicated directory, without parent references
 (`..`) or links. Startup checks the four JSON stores before migration.
 A damaged store requires operator repair. A failed refresh replacement
 leaves the old grant on disk. A successful rotation followed by a lost
@@ -267,7 +267,7 @@ operator rejection removes that registration too, requiring onboarding again.
 In v0.7.0 revocation removes only the presented token. The other token
 can still work. In particular a refresh token can issue another pair.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Revoking a current access or refresh token for a new
+Revoking a current access or refresh token for a new
 authorization removes that grant's access tokens, refresh token and spent
 markers together. This includes earlier access tokens after rotation.
 Other authorizations keep working, even for the same client. A refresh
@@ -347,7 +347,7 @@ Run `--auth-list` again to verify the registration status. The list alone
 cannot verify token removal. In v0.7.0 the CLI and server can race, and
 a rejection can appear to succeed if a grant file is unreadable.
 
-<span class="rs-unreleased">Not in v0.7.0</span> The server and CLI coordinate changes through a
+The server and CLI coordinate changes through a
 nonblocking lock on the local state directory. A busy or damaged store
 can prevent an operation. A rejection reads all four files before writing,
 removes tokens and codes first, then the approval and finally the client.
@@ -359,7 +359,7 @@ no grants remain before restoring access. Use one server for the directory.
 - **Upgrading and restoring.** If `approvals.json` is absent on provider
   startup, older unmarked registrations are carried over as approved. Restore
   the state files together. Review entries marked "carried over".
-  <span class="rs-unreleased">Not in v0.7.0</span> A pending timestamp or imported HTTPS ID anywhere in
+  A pending timestamp or imported HTTPS ID anywhere in
   the client store prevents automatic carry-over for the entire store.
   Restore the matching approval file and check each registration.
 - **Unreadable state.** `--auth-list` reports an error for malformed
@@ -368,14 +368,14 @@ no grants remain before restoring access. Use one server for the directory.
 - **Opting out.** `RELAY_SHELL_AUTH_REQUIRE_APPROVAL=false` removes the approval
   step for dynamic registrations. Do that only where the edge authenticates the caller (a client
   certificate or an identity-aware proxy in front of `/register` and `/authorize`).
-  <span class="rs-unreleased">Not in v0.7.0</span> HTTP with OAuth now warns at startup and in
+  HTTP with OAuth now warns at startup and in
   `server_info.warnings` for each disabled gate, including
   `RELAY_SHELL_AUTH_SINGLE_CLIENT=false`. Imported clients still need approval.
   Check the effective settings before exposing the listener.
 
 ### Offline client import
 
-<span class="rs-unreleased">Not in v0.7.0</span> Use this option only for a public web client that can
+Use this option only for a public web client that can
 take a pre-registered ID. An operator can import a reviewed local subset
 of a Client ID Metadata Document. The relay neither fetches documents
 nor advertises automatic discovery. A client requiring automatic lookup
@@ -450,7 +450,7 @@ accepted `redirect_uri` receives a code, and `/token` redeems it. A confidential
 listener on that port and obtain a token. A `client_id` is not a secret; it appears in
 authorize URLs and in the edge access log (the access log does not record the redirect's
 `Location` header, which carries the authorization code). In v0.7.0 the provider also accepts HTTP callbacks outside
-loopback. Reject such clients. <span class="rs-unreleased">Not in v0.7.0</span> With an HTTP loopback IP
+loopback. Reject such clients. With an HTTP loopback IP
 registration the requester can choose a different listening port. Never
 rely on ownership of a specific port as proof of client identity.
 
@@ -469,7 +469,7 @@ the allowlist, and any deployment whose allowlist is broad (a whole VPN range, o
 
 ### Legacy HTTP sessions
 
-<span class="rs-unreleased">Not in v0.7.0</span> With [optional legacy cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record),
+With [optional legacy cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record),
 the relay checks OAuth on each request. The SDK binds the protocol
 session to the client and an internal identifier for the grant. A
 different grant for the same client receives 404. Rotation within a new
@@ -511,7 +511,7 @@ Set it to `false` for a multi-client deployment, where ordinary DCR (including
 metadata updates) applies. Restrict `/register` at the edge to the sources
 you trust. A caller can fill the available slots repeatedly.
 
-<span class="rs-unreleased">Not in v0.7.0</span> With approval required in multi-client mode, the relay
+With approval required in multi-client mode, the relay
 accepts up to 128 pending registrations. At capacity, a new ID gets HTTP
 400 `invalid_client_metadata`. Check the registration list before retrying.
 Approval frees a slot. The relay checks the original registration time on
@@ -569,7 +569,7 @@ See [deployment checks](deployment.md#public-oauth-request-limits) and
 | Issuer | `RELAY_SHELL_AUTH_ISSUER` | `https://localhost:8080` | Advertised issuer URL. |
 | Resource URL | `RELAY_SHELL_AUTH_RESOURCE_URL` | empty (= the issuer URL) | The exact public MCP endpoint that tokens are bound to (RFC 8707). |
 
-<span class="rs-unreleased">Not in v0.7.0</span> The maximum lifetimes in seconds are 86,400
+The maximum lifetimes in seconds are 86,400
 for access tokens, 7,776,000 for refresh tokens (90 days per rotation)
 and 600 for single-use authorization codes. Defaults are unchanged.
 Run `relay-shell --check-config` before upgrading. A setting over the

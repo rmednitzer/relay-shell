@@ -98,7 +98,7 @@ for the default settings and verification steps.
 
 ## Child out-of-memory events (2026-12-27, A24-D4)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The supervisor sees a kernel out-of-memory kill in the
+The supervisor sees a kernel out-of-memory kill in the
 unit and may have no evidence that the relay itself failed. Ending unrelated
 operator sessions on this signal can interrupt repairs or leave remote
 operations running without feedback (loss of control L-OOM, hazard H-OOM).

@@ -192,7 +192,7 @@ retry, roll back or continue after a call. Feedback: the result text and the `is
 
 ## Transfers and late replies (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-S5 applies H-2 to an SFTP destination on either host. An
+A24-S5 applies H-2 to an SFTP destination on either host. An
 upload or download may already have changed it when the connection drops. A client
 acting on an ordinary connection error can repeat a write (CS-3, UCA-2, L-1 and L-2).
 The SSH server can also hold an execution slot by accepting the login but leaving
@@ -215,7 +215,7 @@ contents enter the audit log. See the stalled channel and lost transfer cases in
 
 ## Lost SSH command replies (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-S10 extends SC-2 and SC-3 to the loss of just one
+A24-S10 extends SC-2 and SC-3 to the loss of just one
 channel. The connection can still serve other calls. AsyncSSH 2.25.0 reports
 the same session request error for an explicit rejection and for a channel
 closed before the reply. A remote command can already have taken effect in

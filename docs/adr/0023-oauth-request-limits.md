@@ -67,7 +67,7 @@ across a boundary.
 
 ### 2026-12-28 · Pending registrations (A24-A1)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The request budget ends at the SDK. It cannot bound the
+The request budget ends at the SDK. It cannot bound the
 number of records on disk. A reachable caller could keep adding clients,
 crowding out the operator. With approval required and single-client
 lockdown off, admit up to 128 pending clients. The provider timestamps
@@ -99,7 +99,7 @@ an old grant store merely to recover a pending request.
 
 ## Implementation note, 2026-12-28 · State integrity
 
-<span class="rs-unreleased">Not in v0.7.0</span> Rate limits cannot serialize a request with an operator
+Rate limits cannot serialize a request with an operator
 removing a client. Losing a grant (L-2) or leaving one active (H-2) can
 follow an unreadable approval file, a stale client lookup, or an interrupted
 write. A failed lookup must never be treated as an empty file. The server
@@ -117,7 +117,7 @@ file from a backup. Keep access restricted until an operator verifies state.
 
 ## Implementation note, 2026-12-28 · Authorization response issuer (A24-A8)
 
-<span class="rs-unreleased">Not in v0.7.0</span> MCP 2.4 builds the two [authorization responses](../auth.md#authorization-response-issuer)
+MCP 2.4 builds the two [authorization responses](../auth.md#authorization-response-issuer)
 in different places. The provider constructs a successful redirect. The
 SDK can send an error before the provider runs. Apply RFC 9207 on the SDK
 authorization route after callback validation. Use its metadata builder
@@ -141,7 +141,7 @@ one-hour cache lifetime. Revert discovery and callbacks together.
 
 ## Implementation note, 2026-12-28 · Repeated response issuers (A24-A8)
 
-<span class="rs-unreleased">Not in v0.7.0</span> If the SDK starts adding its own issuer (CS-A8.4d),
+If the SDK starts adding its own issuer (CS-A8.4d),
 appending another can leave clients with different interpretations of
 the same response. Apply SC-A8.4 at the last relay step before sending
 the redirect. Remove every query field whose name decodes to `iss` and

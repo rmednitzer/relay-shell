@@ -92,7 +92,7 @@ execution test locally. GitHub Actions requires the test to run.
 The repository ships a `.pre-commit-config.yaml` that runs the ruff and mypy
 steps of the local loop above plus file hygiene checks. It does not run the
 tests, so run `pytest -q` yourself. Ruff's `banned-api` rule flags `requests` and `urllib3`
-to protect the event loop. **Not in v0.7.0.** It also flags direct uses of
+to protect the event loop. It also flags direct uses of
 `anyio.open_process` and `anyio.run_process`. Check indirect process launch
 separately during [advisory review](docs/runbook.md#independent-advisory-review).
 Install it once after the venv setup:
@@ -103,7 +103,7 @@ pre-commit run --all-files    # one-time sweep
 ```
 
 The hooks are advisory locally. CI runs the same ruff and mypy gates directly.
-**Not in v0.7.0.** Keep remote hook revisions at full commit IDs. Check
+Keep remote hook revisions at full commit IDs. Check
 the upstream tag and hook manifest before accepting a new ID from
 `pre-commit autoupdate --freeze`. Match the frozen ruff tag to both
 development profiles. The hook revision alone does not pin every tool
@@ -219,7 +219,7 @@ rationale, is runbook §3.3). The PR-template checklist (under
 checklist before requesting review.
 
 For launch changes, keep the per-call record byte-identical and one-shot
-launches direct with syscall auditing off. **Not in v0.7.0.** Local PTYs
+launches direct with syscall auditing off. Local PTYs
 use the isolated launcher in both modes. Check that the fresh session leader
 claims only the inherited slave before exec and that a failed claim stops
 the launch without retry. Verify bounded startup, cleanup, foreground Ctrl-C

@@ -26,7 +26,7 @@ protocol flow your client supports.
   Send `initialize`, check the negotiated version, then send `notifications/initialized`. Use
   the negotiated revision on subsequent requests. The older revisions `2025-06-18`,
   `2025-03-26` and `2024-11-05` work the same way.
-  <span class="rs-unreleased">Not in v0.7.0</span> With [legacy HTTP sessions](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+  With [legacy HTTP sessions](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
   retain the returned `Mcp-Session-Id` for that session only. Send it on
   every subsequent request, including the initialized notification and
   any `notifications/cancelled`. Use fresh request IDs within the session.
@@ -119,9 +119,9 @@ text differs per tool and often carries lines after the command:
 | `ssh_check` / `ssh_keyscan` | the host list, canonical IP spellings |
 | `ssh_upload` / `ssh_download` | `upload <local> <host>:<remote>` / `download <host>:<remote> <local>`, jump chain, canonical IPs |
 | `ssh_forward` | `forward <spec>`, jump chain, host, canonical IPs |
-| `session_send` | each line the input submits and the line left pending, as the relay models them (a program can act differently on a key): Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. With default settings only the last 4096 characters of a pending line are kept, behind a NUL marker. With a policy or the confirmation the line is whole (v0.6.0 always cuts it). <span class="rs-unreleased">Not in v0.7.0</span> Also check the input by itself and the text since the last recognised Enter before applying edits. |
+| `session_send` | each line the input submits and the line left pending, as the relay models them (a program can act differently on a key): Backspace/DEL erase a character, Ctrl-W a word, Ctrl-U and Ctrl-C the line. With default settings only the last 4096 characters of a pending line are kept, behind a NUL marker. With a policy or the confirmation the line is whole (v0.6.0 always cuts it). Also check the input by itself and the text since the last recognised Enter before applying edits. |
 
-<span class="rs-unreleased">Not in v0.7.0</span> With `RELAY_SHELL_POLICY_DENY_LOGICAL=true` the same
+With `RELAY_SHELL_POLICY_DENY_LOGICAL=true` the same
 `DENY` expression also checks shell continuations and recognized nested
 command strings on the seven command tools above. These are the three
 local shell tools, `ssh_exec`, `ssh_spawn`, `ssh_fanout` and `session_send`.
@@ -145,17 +145,17 @@ Conventions:
   before any connection with `[ERROR: RelayError: invalid ssh host|user|jump ...]`, because
   asyncssh substitutes these values into the operator's `ProxyCommand` and the `known_hosts`
   file.
-- <span class="rs-unreleased">Not in v0.7.0</span> Invalid host spellings that used to interrupt the policy check
+- Invalid host spellings that used to interrupt the policy check
   now reach the audited runner. `ssh_keyscan` hosts and the destination host in an
   `L:` or `R:` forward are limited to 255 characters. The original host text stays
   in the probe, including when another host in the list matches a deny rule.
-- <span class="rs-unreleased">Not in v0.7.0</span> `user@name` uses the inventory settings of `name`
+- `user@name` uses the inventory settings of `name`
   unless the full string is itself an entry. An explicit `user` parameter
   wins over the prefix. This does not make `user@name` a Tier 0 alias.
 - For an `ssh_config` alias mapped to a different `HostName`, the relay
   selects `HostName`, `User`, `Port`, the first `IdentityFile`, `ProxyJump`
   and `HostKeyAlias`. For other settings such as `Ciphers` the resolved
-  hostname must also match a block. <span class="rs-unreleased">Not in v0.7.0</span> Tabs, quotes,
+  hostname must also match a block. Tabs, quotes,
   overlapping blocks, `Include` and `Match` are resolved at connection
   time by asyncssh for those six options. `ssh_hosts` lists literal
   entries without evaluating conditions or executing commands.
@@ -310,7 +310,7 @@ Start a persistent local PTY (default `/bin/bash`); returns a session id.
 Params: `command`, `cols=120`, `rows=40`, `cwd`, `env_json`. Drive it with the `session_*`
 tools. Tier: heuristic from the command (Tier 1 when nothing matches, as for the default shell).
 
-<span class="rs-unreleased">Not in v0.7.0</span> The local program starts with the PTY as its controlling
+The local program starts with the PTY as its controlling
 terminal. It can open `/dev/tty` directly. Ctrl-C reaches the foreground group
 when terminal signals are enabled. If the relay cannot attach the terminal, it
 does not run the program. Wait for the intended prompt before typing. Programs
@@ -348,7 +348,7 @@ timeout=0, ...)`; `ssh_download(host, remote_path, local_path,
 recursive=false, timeout=0, ...)`. `timeout` caps the transfer in seconds
 (clamped to the server max). The default `0` leaves only the connection keepalive.
 
-<span class="rs-unreleased">Not in v0.7.0</span> One timeout covers SFTP startup and copying. SSH login has its
+One timeout covers SFTP startup and copying. SSH login has its
 own timeout, including a second login after a refused channel. Cleanup can add up
 to 10 seconds if the server stops answering. A timeout during setup reports
 `no copy requested`. After the copy starts, a timeout or a lost connection reports
@@ -389,7 +389,7 @@ that is connected to a closed SOCKS forward can still name its destination. Conn
 remote forward do not keep the SSH connection open. They end when the relay closes it, which can
 happen as soon as no session, call or other forward uses it.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Once the relay detects a closed SSH connection, its forwards
+Once the relay detects a closed SSH connection, its forwards
 no longer appear in this list, count toward the cap or contribute to
 `relay_shell_active_forwards`. The relay does not reopen them. Check the
 endpoint before requesting a new forward. A broken link can take time to detect.
@@ -477,7 +477,7 @@ What closing does depends on the session:
 
 - **Local PTY.** SIGTERM, then SIGHUP after 0.5 s, then SIGKILL at 5 s to whatever is left of
   its process group ([ADR 0012](adr/0012-cancel-safe-session-teardown.md)).
-  <span class="rs-unreleased">Not in v0.7.0</span> The requested signal targets the original group even after the
+  The requested signal targets the original group even after the
   shell exits, including with `close=false`. A job in another group can keep running.
 - **SSH PTY.** The relay asks the server to send the signal, waits up to 5 s for the program to
   end and closes the SSH channel. Only `HUP`, `INT`, `QUIT`, `KILL` and `TERM` are passed on; any
@@ -496,7 +496,7 @@ as Tab completion or the arrow keys, or a history expansion such as `!!`, `!-2` 
 `^old^new`) puts the call at the opaque floor (ADR 0022). Under the Tier-3 broker the plan
 lists the files the input names as not bound (`session: cwd unknown`).
 
-<span class="rs-unreleased">Not in v0.7.0</span> The relay checks the text of this call and the line
+The relay checks the text of this call and the line
 it continues separately, both before and after the modelled edits. The
 highest tier applies. A deny on any one probe wins. Guarded mode needs
 an allow match on every probe at Tier 2 or 3. A program can still take
@@ -511,7 +511,7 @@ checked behind, `session_send` returns an error that says `nothing was sent`. Is
 (v0.6.0 checks only the last 4,096 characters and
 can mix two texts that are sent at the same time).
 
-<span class="rs-unreleased">Not in v0.7.0</span> Local `session_send` waits up to `RELAY_SHELL_DEFAULT_TIMEOUT`
+Local `session_send` waits up to `RELAY_SHELL_DEFAULT_TIMEOUT`
 (capped by `RELAY_SHELL_MAX_TIMEOUT`) for the earlier writer and the terminal
 to accept the text together. The wait can end earlier if the session closes.
 A timeout is an error. Some bytes may already have reached the terminal.
@@ -519,7 +519,7 @@ Check the session before retrying. No input is replayed automatically.
 In v0.7.0 a program or descendant that keeps the terminal open without reading
 can hold this call indefinitely.
 
-<span class="rs-unreleased">Not in v0.7.0</span> For local and SSH sessions `session_recv` keeps an
+For local and SSH sessions `session_recv` keeps an
 unfinished UTF-8 character for the next read. It can return `""` if only
 that prefix is available. If the stream ends there, the final read reports
 the replacement character before the session's end message.
@@ -546,8 +546,8 @@ Report the version, the effective configuration and the health of the audit log 
 | Field | Contents |
 |---|---|
 | `name`, `version`, `transport` | `relay-shell`, the package version, `stdio` or `http` |
-| `http_legacy_sessions` | <span class="rs-unreleased">Not in v0.7.0</span> Whether the operator enabled legacy HTTP protocol sessions. Separate from interactive shell sessions. |
-| `protocol_version` | <span class="rs-unreleased">Not in v0.7.0</span> The MCP revision the SDK selected for this call, or `null` outside a request. See [HTTP cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record). |
+| `http_legacy_sessions` | Whether the operator enabled legacy HTTP protocol sessions. Separate from interactive shell sessions. |
+| `protocol_version` | The MCP revision the SDK selected for this call, or `null` outside a request. See [HTTP cancellation](deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record). |
 | `policy_mode`, `policy_opaque_tier`, `patterns_version` | The policy in effect and the classifier version |
 | `warnings` | The permissive settings in effect ([ADR 0013](adr/0013-open-by-default-with-unsafe-notices.md)) |
 | `runtime` | `uid`, `euid`, `user`, `is_root`, `sudo_binary` |
@@ -713,7 +713,7 @@ per value (`...(+N)`) and at the overall rendering limit
 masked. Session input already withheld at a secret prompt or by hash-only
 logging stays withheld. This count covers replacements by the redactor,
 so a zero or absent count cannot establish that all input is visible.
-<span class="rs-unreleased">Not in v0.7.0</span> A signed `mask_warning` means a replacement in what
+A signed `mask_warning` means a replacement in what
 runs or where covers whitespace or shell syntax. Its absence cannot
 establish that a masked word is harmless. Decline an unclear plan.
 
@@ -803,7 +803,7 @@ across hosts. AArch64 has no native `open` or `creat` syscall. The filter
 observes write and create flags on `openat` and all calls to `openat2`,
 including read-only opens. Compatibility ABIs are outside this coverage.
 
-<span class="rs-unreleased">Not in v0.7.0</span> [Filter 5](deployment.md#6b-syscall-level-audit-channel-optional)
+[Filter 5](deployment.md#6b-syscall-level-audit-channel-optional)
 adds the Linux mount API and truncating `open` and `openat` calls. A notification
 records an attempt. It says nothing about whether the kernel accepted it.
 
@@ -841,7 +841,7 @@ can instead produce a protocol or transport error.
 | `[CONFIRM REQUIRED tier 3 ...]` | yes | No. Use [`operation_confirm`](#operation_confirm), then repeat the call. |
 | `[REFUSED tier 3 ...]` | yes | No. The relay issued no confirmation token. The text gives the reason. |
 | `[REFUSED - not started: ...]` | yes | No. The queue is full. Retry later. |
-| `[TIMEOUT after Ns]` | yes | Effects can be partial. An SFTP setup timeout says `no copy requested` <span class="rs-unreleased">Not in v0.7.0</span>. |
+| `[TIMEOUT after Ns]` | yes | Effects can be partial. An SFTP setup timeout says `no copy requested`. |
 | `[ERROR: OutcomeUnknownError: ...]` | yes | Unknown. The reply to an SSH command or transfer was lost. |
 | `[ERROR: ...]` | yes | The call failed. It can have had partial effects. |
 
@@ -851,12 +851,12 @@ returned.
 - **Input too long.** `[DENIED tier N (NAME): input is X characters, over
   RELAY_SHELL_MAX_INPUT (Y)]` is a refusal before classification.
 - **Timeout.** The deadline is the clamped `timeout`. The output captured before it follows the
-  marker line. <span class="rs-unreleased">Not in v0.7.0</span> A local timeout sends SIGKILL to the original group
+  marker line. A local timeout sends SIGKILL to the original group
   even after the shell exits. A process that left the group can survive. For SSH commands
   and SFTP copies in progress the text continues `outcome unknown: ...`. Check the
   target for partial effects before retrying, including the local file on download.
 - **Lost reply.** After `OutcomeUnknownError` the command may not have started, may still
-  be running, or may have finished. <span class="rs-unreleased">Not in v0.7.0</span> This includes a channel closed
+  be running, or may have finished. This includes a channel closed
   before the command reply even if the SSH connection stays open. Check remote state
   before retrying. An explicit refusal on a live channel still returns
   `[ERROR: ChannelOpenError: ...]`. The relay retries only if the server refuses to
@@ -883,7 +883,7 @@ failing hosts inside it. `session_recv` returns a program's output verbatim: out
 happens to start with `[ERROR: ` is data, so only a failed `session_recv` call (an unknown
 session, say) is flagged. `isError` means the call did not do what was asked, **not** that
 it had no effect: a timeout or a contained error can follow partial changes, so verify
-state before retrying a mutation. <span class="rs-unreleased">Not in v0.7.0</span> `operation_confirm` sets the flag
+state before retrying a mutation. `operation_confirm` sets the flag
 when the broker is off, the token is invalid or expired, or a required signature
 is missing or invalid. Only re-issue the planned call after a successful arm.
 Arming the same live token again succeeds without extending its lifetime.
