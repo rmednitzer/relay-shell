@@ -1776,17 +1776,25 @@ cutover, verify the public name, certificate chain and renewal, then
 
 ### 11b. Cross-version migration and rollback limits
 
-The required release rehearsal also qualifies one signed v0.3.0 fixture with its
+The required release rehearsal qualifies the signed v0.3.0 fixture with its
 frozen SDK 1.x closure to current source on Ubuntu 26.04, with an explicit
-legacy Python 3.12 interpreter. This fixture is separate from the two native host profiles. Its receipt
-records tag/source, wheel and lock identities. This is a newly qualified fixture,
-not evidence of the dependencies on any historical operational installation.
+Python 3.12 interpreter. <span class="rs-unreleased">Not in v0.7.0</span>
+A second fixture starts at signed v0.7.0 with its frozen SDK 2.x closure.
+The required aggregate waits for both isolated runners. Their receipts record
+tag/source, wheel and lock identities and compare every installed runtime
+source module with the admitted target. These fixtures are separate from the
+two native host profiles. They do not establish the dependencies on a historical
+operational installation.
 
 Current code hashes legacy token storage, carries existing client approval forward,
 and rejects old grants without resource binding. The operator must reauthorize;
 do not add an audience to old grants merely to avoid that security transition.
 The fixture exercises authenticated MCP over loopback HTTP, PKCE, reauthorization,
 resource refusal, refresh rotation/replay refusal and token revocation.
+The recent fixture already stores hashes and resource-bound grants. It checks
+that an existing bound access token and refresh grant survive upgrade and that
+a wrong-resource refresh is refused. It does not claim another raw-token
+migration.
 
 A snapshot rollback is not automatically state-preserving. The fixture retains
 all accepted audit records, restores the old runtime/configuration together, clears

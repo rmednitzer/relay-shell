@@ -297,6 +297,13 @@ def test_runtime_source_check_rejects_a_runtime_with_the_right_version_only(tmp_
         upgrade.runtime_source_matches(tmp_path)
     assert "-I" in checked.call_args.args[0]
     with (
+        patch.object(
+            common, "checked", return_value=json.dumps(dict(expected, unexpected_module="extra"))
+        ),
+        pytest.raises(RuntimeError, match="installed target source"),
+    ):
+        upgrade.runtime_source_matches(tmp_path)
+    with (
         patch.object(common, "checked", return_value=json.dumps({"__init__.py": "wrong-content"})),
         pytest.raises(RuntimeError, match="installed target source"),
     ):

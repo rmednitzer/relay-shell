@@ -434,7 +434,7 @@ def runtime_source_matches(target: Path) -> None:
     actual = json.loads(
         fixture.checked(["sudo", "-u", "relay-shell", fixture.PYTHON, "-I", "-c", code], cwd="/")
     )
-    if not expected or any(actual.get(name) != value for name, value in expected.items()):
+    if not expected or actual != expected:
         raise RuntimeError("installed target source differs from the admitted checkout")
 
 
