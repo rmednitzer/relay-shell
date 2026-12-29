@@ -29,6 +29,7 @@ import rehearse_install as fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests/fixtures/upgrade-v0.3"
+BASELINES = {"v0.3.0": BASELINE, "v0.7.0": ROOT / "tests/fixtures/upgrade-v0.7"}
 ORIGIN = "http://127.0.0.1:8080"
 REDIRECT = "http://127.0.0.1:49152/callback"
 ADDITIONAL_ADVISORIES = {
@@ -172,6 +173,50 @@ def require_stateless(source: Path) -> None:
         raise ValueError("baseline must explicitly construct a stateless server")
 
 
+def require_recent_stateless(source: Path) -> None:
+    """Check the v2 transport option and its actual CLI use."""
+    tree = ast.parse((source / "server.py").read_text())
+    functions = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "http_transport_kwargs"
+    ]
+    if len(functions) != 1:
+        raise ValueError("recent baseline transport contract changed")
+    returns = [n.value for n in ast.walk(functions[0]) if isinstance(n, ast.Return)]
+    if len(returns) != 1 or not isinstance(returns[0], ast.Dict):
+        raise ValueError("recent baseline transport contract changed")
+    values = [
+        value
+        for key, value in zip(returns[0].keys, returns[0].values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "stateless_http"
+    ]
+    if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value is not True:
+        raise ValueError("recent baseline must explicitly use stateless HTTP")
+    entry = ast.parse((source / "__main__.py").read_text())
+    calls = [
+        n
+        for n in ast.walk(entry)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and isinstance(n.func.value, ast.Name)
+        and n.func.value.id == "server"
+        and n.func.attr == "run"
+        and any(
+            k.arg == "transport"
+            and isinstance(k.value, ast.Constant)
+            and k.value.value == "streamable-http"
+            for k in n.keywords
+        )
+    ]
+    if len(calls) != 1 or not any(
+        k.arg is None
+        and isinstance(k.value, ast.Call)
+        and isinstance(k.value.func, ast.Name)
+        and k.value.func.id == "http_transport_kwargs"
+        for k in calls[0].keywords
+    ):
+        raise ValueError("recent baseline entry point does not use the inspected transport")
+
+
 def require_mcp_server_only(source: Path) -> None:
     if not source.is_dir():
         raise ValueError("baseline source tree is missing")
@@ -279,6 +324,118 @@ def audit_dispositions(report: Path, directory: Path) -> list[dict[str, str]]:
     if seen_advisories != {"CVE-2026-59951", *ADDITIONAL_ADVISORIES}:
         raise ValueError("audit did not retain the exact reviewed fixture findings")
     return dispositions
+
+
+def baseline_contract(data: dict[str, object], selected: str) -> bool:
+    """Bind the admitted source to the expected state model."""
+    expected = {
+        "v0.3.0": ("0.3.0", "1.28.1", None),
+        "v0.7.0": ("0.7.0", "2.4.0", "resource-bound-hashed"),
+    }
+    if selected not in expected or data.get("tag") != selected:
+        raise ValueError("baseline selection differs from admitted identity")
+    version, sdk, contract = expected[selected]
+    if (data.get("version"), data.get("mcp_version"), data.get("fixture_contract")) != (
+        version,
+        sdk,
+        contract,
+    ):
+        raise ValueError("baseline state contract differs")
+    return selected == "v0.7.0"
+
+
+def verify_recent_profile(source: Path, data: dict[str, object]) -> None:
+    if digest(source / "requirements/runtime-py3.12.txt") != data["runtime_lock_sha256"]:
+        raise ValueError("recent fixture differs from the signed release profile")
+
+
+def recent_audit_dispositions(report: Path, directory: Path) -> list[dict[str, str]]:
+    """Fail closed on any newly reported finding in the recent frozen closure."""
+    if report.stat().st_size > 1_048_576:
+        raise ValueError("audit report exceeds byte budget")
+
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate audit field")
+            result[key] = value
+        return result
+
+    data = json.loads(report.read_text(), object_pairs_hook=unique_fields)
+    if not isinstance(data, dict):
+        raise ValueError("missing complete read-only dependency audit")
+    dependencies = data.get("dependencies")
+    if not isinstance(dependencies, list) or not dependencies or data.get("fixes") != []:
+        raise ValueError("missing complete read-only dependency audit")
+    expected = {
+        (re.sub(r"[-_.]+", "-", name).lower(), version)
+        for name, version in re.findall(
+            r"^([A-Za-z0-9_.-]+)==([^\s]+)",
+            (directory / "runtime.lock").read_text(),
+            re.MULTILINE,
+        )
+    }
+    observed = set()
+    for entry in dependencies:
+        if not isinstance(entry, dict):
+            raise ValueError("incomplete dependency audit entry")
+        name, version = entry.get("name"), entry.get("version")
+        if not isinstance(name, str) or not isinstance(version, str) or entry.get("skip_reason"):
+            raise ValueError("incomplete dependency audit entry")
+        key = (re.sub(r"[-_.]+", "-", name).lower(), version)
+        if key in observed or entry.get("vulns") != []:
+            raise ValueError("recent baseline finding needs a new reviewed disposition")
+        observed.add(key)
+    if observed != expected:
+        raise ValueError("audit did not cover the exact frozen dependency closure")
+    return []
+
+
+def verify_baseline_storage(raw: str, tokens: dict[str, str], *, recent: bool) -> None:
+    present = [tokens[key] in raw for key in ("access_token", "refresh_token")]
+    if recent and any(present):
+        raise RuntimeError("recent baseline stored a plaintext token")
+    if not recent and not all(present):
+        raise RuntimeError("baseline did not exercise raw-token storage")
+
+
+def renew_bound_baseline(client: str, tokens: dict[str, str]) -> dict[str, str]:
+    renewal = {
+        "grant_type": "refresh_token",
+        "client_id": client,
+        "refresh_token": tokens["refresh_token"],
+        "resource": ORIGIN,
+    }
+    status, _, _ = request("POST", "/token", dict(renewal, resource=ORIGIN + "/other"), form=True)
+    if status != 400:
+        raise RuntimeError("baseline wrong-resource renewal was not refused")
+    status, _, raw = request("POST", "/token", renewal, form=True)
+    if status != 200:
+        raise RuntimeError("bound baseline refresh grant was not preserved")
+    refreshed = json.loads(raw)
+    if not refreshed.get("access_token") or not refreshed.get("refresh_token"):
+        raise RuntimeError("baseline refresh response incomplete")
+    fixture.mcp_proof(token=refreshed["access_token"])
+    return refreshed
+
+
+def runtime_source_matches(target: Path) -> None:
+    expected = {
+        str(path.relative_to(target / "src/relay_shell")): digest(path)
+        for path in (target / "src/relay_shell").rglob("*.py")
+    }
+    code = (
+        "import hashlib,json; from pathlib import Path; import relay_shell; "
+        "root=Path(relay_shell.__file__).resolve().parent; "
+        "print(json.dumps({str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() "
+        "for p in root.rglob('*.py')}))"
+    )
+    actual = json.loads(
+        fixture.checked(["sudo", "-u", "relay-shell", fixture.PYTHON, "-I", "-c", code], cwd="/")
+    )
+    if not expected or any(actual.get(name) != value for name, value in expected.items()):
+        raise RuntimeError("installed target source differs from the admitted checkout")
 
 
 def local_token_isolation_proof() -> None:
@@ -461,11 +618,21 @@ def identity() -> dict[str, str]:
     return json.loads(fixture.checked(["sudo", "-u", "relay-shell", fixture.PYTHON, "-c", code]))
 
 
-def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: Path) -> None:
+def rehearse(
+    output: Path,
+    build_python: str,
+    legacy_python: str,
+    audit_report: Path,
+    baseline_tag: str = "v0.3.0",
+) -> None:
     fixture.guard()
     if output.exists():
         raise ValueError("receipt output must be new")
-    data = manifest(BASELINE)
+    if baseline_tag not in BASELINES:
+        raise ValueError("unsupported upgrade baseline")
+    baseline = BASELINES[baseline_tag]
+    data = manifest(baseline)
+    recent = baseline_contract(data, baseline_tag)
     current = git("rev-parse", "HEAD")
     git("diff", "--exit-code", "HEAD")
     with tempfile.TemporaryDirectory(prefix="relay-upgrade-rehearsal-") as temporary:
@@ -475,13 +642,22 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
         legacy, target = work / "legacy", work / "target"
         archive(str(data["source_commit"]), legacy)
         archive(current, target)
-        require_stateless(legacy / "src/relay_shell/server.py")
+        if recent:
+            verify_recent_profile(legacy, data)
+        if recent:
+            require_recent_stateless(legacy / "src/relay_shell")
+        else:
+            require_stateless(legacy / "src/relay_shell/server.py")
         require_mcp_server_only(legacy / "src")
-        dispositions = audit_dispositions(audit_report, BASELINE)
+        dispositions = (
+            recent_audit_dispositions(audit_report, baseline)
+            if recent
+            else audit_dispositions(audit_report, baseline)
+        )
         # The service UID cannot traverse the runner checkout. Keep the verified
         # public fixture in the disposable work directory instead.
         legacy_lock = work / "legacy-runtime.lock"
-        shutil.copyfile(BASELINE / "runtime.lock", legacy_lock)
+        shutil.copyfile(baseline / "runtime.lock", legacy_lock)
         legacy_lock.chmod(0o644)
         if digest(legacy_lock) != data["runtime_lock_sha256"]:
             raise RuntimeError("copied baseline dependency profile changed")
@@ -628,18 +804,29 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
             if status not in (200, 201):
                 raise RuntimeError("baseline public-client registration failed")
             client = json.loads(raw)["client_id"]
-            old_tokens = issue(client, bound=False)
+            if recent:
+                fixture.checked(
+                    [
+                        "sudo",
+                        "-u",
+                        "relay-shell",
+                        fixture.PYTHON,
+                        "-I",
+                        "-m",
+                        "relay_shell",
+                        "--auth-approve",
+                        client,
+                    ]
+                )
+            old_tokens = issue(client, bound=recent)
+            carried_tokens: list[dict[str, str]] = []
             refused(None)
             stateless_proof(old_tokens["access_token"])
             fixture.mcp_proof(token=old_tokens["access_token"])
             fixture.service(False)
             state = fixture.PREFIX / "oauth"
             raw_store = (state / "tokens.json").read_text()
-            if any(
-                secret not in raw_store
-                for secret in (old_tokens["access_token"], old_tokens["refresh_token"])
-            ):
-                raise RuntimeError("baseline did not exercise raw-token storage")
+            verify_baseline_storage(raw_store, old_tokens, recent=recent)
             old_records = records()
             if not old_records:
                 raise RuntimeError("baseline audit proof missing")
@@ -668,26 +855,35 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
             sdk = re.search(r"^mcp==([^\s]+)", target_lock, re.MULTILINE)
             if sdk is None or target_identity != {"relay-shell": expected_version, "mcp": sdk[1]}:
                 raise RuntimeError("target identity differs from source and locked SDK")
-            if expected_version == data["version"] or sdk[1] == data["mcp_version"]:
+            if current == data["source_commit"]:
+                raise RuntimeError("upgrade did not cross source revisions")
+            if not recent and (
+                expected_version == data["version"] or sdk[1] == data["mcp_version"]
+            ):
                 raise RuntimeError("upgrade did not cross application and SDK versions")
+            runtime_source_matches(target)
             if fixture.inventory(fixture.CONFIG) != before[str(fixture.CONFIG)]:
                 raise RuntimeError("upgrade changed operator configuration")
             fixture.service(True)
             ready()
-            refused(old_tokens["access_token"])
-            status, _, _ = request(
-                "POST",
-                "/token",
-                {
-                    "grant_type": "refresh_token",
-                    "client_id": client,
-                    "refresh_token": old_tokens["refresh_token"],
-                    "resource": ORIGIN,
-                },
-                form=True,
-            )
-            if status != 400:
-                raise RuntimeError("unbound legacy refresh grant was not refused")
+            if recent:
+                fixture.mcp_proof(token=old_tokens["access_token"])
+                carried_tokens.append(renew_bound_baseline(client, old_tokens))
+            else:
+                refused(old_tokens["access_token"])
+                status, _, _ = request(
+                    "POST",
+                    "/token",
+                    {
+                        "grant_type": "refresh_token",
+                        "client_id": client,
+                        "refresh_token": old_tokens["refresh_token"],
+                        "resource": ORIGIN,
+                    },
+                    form=True,
+                )
+                if status != 400:
+                    raise RuntimeError("unbound legacy refresh grant was not refused")
             migrated = json.loads((state / "tokens.json").read_text())
             if any(not key.startswith(("sha256:", "refresh:sha256:")) for key in migrated):
                 raise RuntimeError("legacy token keys were not hashed")
@@ -783,7 +979,7 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
                 rotated["access_token"],
             ):
                 refused(token)
-            for old in (old_tokens, current_tokens):
+            for old in (old_tokens, current_tokens, *carried_tokens):
                 status, _, _ = request(
                     "POST",
                     "/token",
@@ -796,7 +992,7 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
                 )
                 if status != 400:
                     raise RuntimeError("rollback revived a retained refresh grant")
-            restored = issue(client, bound=False)
+            restored = issue(client, bound=recent)
             stateless_proof(restored["access_token"])
             fixture.mcp_proof(token=restored["access_token"])
             fixture.service(False)
@@ -834,8 +1030,14 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
                 "target_identity": target_identity,
                 "python_minor": minor,
                 "target_complete_distribution_inventory": "passed",
-                "upgrade_raw_token_hash_migration": "passed",
-                "legacy_unbound_grants_refused": "passed",
+                "upgrade_raw_token_hash_migration": (
+                    "not applicable; baseline already hashed" if recent else "passed"
+                ),
+                "legacy_unbound_grants_refused": (
+                    "not applicable; baseline resource-bound" if recent else "passed"
+                ),
+                "bound_baseline_grants_preserved": "passed" if recent else "not applicable",
+                "target_runtime_source_identity": "passed",
                 "existing_client_approval_preserved": "passed",
                 "pkce_bad_verifier_refused": "passed",
                 "target_reauthorization_rotation_revocation": "passed",
@@ -845,7 +1047,8 @@ def rehearse(output: Path, build_python: str, legacy_python: str, audit_report: 
                 "audit_history_continued_across_both_versions": "passed",
                 "retained_upgrade_audit_sha256": tail_hash,
                 "scope": (
-                    "one admitted v0.3.0 fixture to current source on Ubuntu 26.04/Python 3.12; "
+                    f"one admitted {data['tag']} fixture to current source "
+                    "on Ubuntu 26.04/Python 3.12; "
                     "loopback HTTP; snapshot rollback with grant reset and retained audit; "
                     "no live host, TLS, arbitrary versions, binary-only downgrade "
                     "or automatic rollback"
@@ -867,10 +1070,12 @@ if __name__ == "__main__":
     parser.add_argument("--build-python", required=True)
     parser.add_argument("--legacy-python", required=True)
     parser.add_argument("--audit-report", type=Path, required=True)
+    parser.add_argument("--baseline", choices=tuple(BASELINES), default="v0.3.0")
     arguments = parser.parse_args()
     rehearse(
         arguments.output.resolve(),
         arguments.build_python,
         arguments.legacy_python,
         arguments.audit_report.resolve(),
+        arguments.baseline,
     )

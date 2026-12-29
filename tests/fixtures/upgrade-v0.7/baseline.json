@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "tag": "v0.7.0",
+  "tag_object": "67afbffe57e6f5109561837b2d02aaedc71932c6",
+  "source_commit": "746e8a4fc57134e301b7499ec812fe5bfc1198e0",
+  "version": "0.7.0",
+  "mcp_version": "2.4.0",
+  "python_minor": "3.12",
+  "runtime_lock_sha256": "1b7680c3b60917c27d5c796d4bb69189bf53c8b0d25c1aca42468054ecf7405f",
+  "runtime_input_sha256": "59340e0ad6eb6c28cb69e967fa3c46f435b5370c5f9bd678cb3e37e80c4a1c54",
+  "advisory_description_sha256": "72ea6ffc6f55bc916c8a6454cc9cee96d9fbd73e5c985178888a8bcd66c51bcc",
+  "additional_advisory_descriptions_sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+  "fixture_contract": "resource-bound-hashed"
+}
