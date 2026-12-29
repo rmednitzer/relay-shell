@@ -121,7 +121,7 @@ continue or stop after a call. Feedback: the result text and the `isError` flag.
 
 ## Confirmation results (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-R8 extends SC-2. A client can receive a success flag
+A24-R8 extends SC-2. A client can receive a success flag
 after a token expires, a signature fails or the broker is disabled. It may
 then proceed on the assumption that a change was approved (CS-2, H-2,
 UCA-2 → L-1). The broker still checks the token, client, expiry and any

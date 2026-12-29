@@ -86,7 +86,7 @@ type safety, and how much transport/auth code we own versus delegate.
 
 ## 2026-12-28 · Unauthenticated loopback HTTP (A24-A2)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The relay recognizes the full IPv4 loopback range,
+The relay recognizes the full IPv4 loopback range,
 local IPv6 and case variants of `localhost`. The pinned SDK 2.4.0
 activates automatic header checks for three literal bind strings. A
 browser can send requests to local services. L-HTTP is unintended
@@ -109,7 +109,7 @@ rollback use a standard loopback bind and restrict reachability.
 
 ## Implementation note, 2026-12-28 · OAuth callbacks
 
-<span class="rs-unreleased">Not in v0.7.0</span> The SDK asks the registered client to select a redirect
+The SDK asks the registered client to select a redirect
 URI on authorization, including when it constructs an error response.
 An HTTP callback outside loopback can expose the code to a network observer.
 A native client using a loopback IP may need a port chosen by the OS

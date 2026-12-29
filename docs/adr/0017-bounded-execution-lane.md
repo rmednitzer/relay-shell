@@ -247,7 +247,7 @@ To roll back, revert the change. No stored state changes.
 
 ### Read-only preparation (2026-12-27, A24-R10)
 
-<span class="rs-unreleased">Not in v0.7.0</span> Extend SC-11 (H-3, UCA-11) to the session prompt and line
+Extend SC-11 (H-3, UCA-11) to the session prompt and line
 lookups and the signature check. A disconnect at any of these awaits previously
 left no feedback. No input has been sent and no token armed. A read-only
 worker can finish after cancellation, but only the later runner can authorize
@@ -260,7 +260,7 @@ or a broken sink can still lose the record.
 
 ### 2026-12-28 · Argument splitting and control calls (A24-R7)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A control call can miss its chance to stop work (L-3, H-2,
+A control call can miss its chance to stop work (L-3, H-2,
 UCA-2) even with an empty queue. In CS-R7 the event loop spends seconds
 splitting an admitted local command. SC-R7 puts that work in a thread for
 `shell_exec` without a shell and for `shell_spawn`. The worker gets only
@@ -278,7 +278,7 @@ Reverting the scheduling change restores the delay without migrating state.
 
 ### 2026-12-28 · Cancellation during local launch (RUN-1)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A process can already be running while asyncio connects
+A process can already be running while asyncio connects
 its pipes. In CS-launch the runner returned its slot and recorded cancellation
 before a callback could kill that process. The next caller started work in
 the same slot (H-1, UCA-1). A second cancellation could also interrupt
@@ -300,7 +300,7 @@ before reverting. There is no state migration.
 
 ## Implementation note, 2026-12-28 · Optional legacy HTTP cancellation (A24-R9)
 
-<span class="rs-unreleased">Not in v0.7.0</span> Keep stateless HTTP as the default. Older clients
+Keep stateless HTTP as the default. Older clients
 can reuse request IDs across sessions. Matching a cancellation by ID
 alone could stop another client's work. With OAuth and explicit opt-in,
 use the SDK dispatcher for one protocol session and check its owner

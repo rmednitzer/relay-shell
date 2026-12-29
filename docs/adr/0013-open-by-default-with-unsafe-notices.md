@@ -176,7 +176,7 @@ widened; repudiation is not affected because the record is unchanged; no new ele
 
 ## 2026-12-28 · OAuth posture and lifetimes (A24-A4)
 
-<span class="rs-unreleased">Not in v0.7.0</span> L-2 and H-2 include an operator relying on a
+L-2 and H-2 include an operator relying on a
 registration gate that is disabled. UCA-A4 is omitting a warning at
 startup and in `server_info`, or issuing a credential with an excessive
 lifetime. CS-A4 is an old environment override retained during a

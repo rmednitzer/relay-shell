@@ -134,7 +134,7 @@ the host health collector, the operator. Feedback: `/healthz`, `/readyz`, `/metr
 
 ## A record can fail before the handler sees it (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-R3 extends SC-1 to record preparation. If the formatter
+A24-R3 extends SC-1 to record preparation. If the formatter
 raises before handing the line to the file handler, a handler error callback
 cannot tell the operator that the observation is missing (CS-3, H-1 → UCA-1
 → L-1). The emitting logger must mark itself degraded before returning. Keep
@@ -150,7 +150,7 @@ failure and checks the call, health signals and subsequent append.
 
 ## Malformed HTTP replies (2026-12-27, A24-D7)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A malformed status line or a truncated chunked reply can
+A malformed status line or a truncated chunked reply can
 abort a collection and leave the last good sample on disk. A faulty or
 untrusted endpoint can hide other failures (L-1/L-2, H-1/H-2) or inject text
 into the journal (H-4). The unsafe action is omitting fresh feedback or
@@ -162,7 +162,7 @@ collector or filesystem failures can still leave an old sample.
 
 ## Exporter network counters (2026-12-27, A24-D3)
 
-<span class="rs-unreleased">Not in v0.7.0</span> L-3, H-3. A successful scrape can hide absent network
+L-3, H-3. A successful scrape can hide absent network
 traffic and neighbour counts. Blocking local netlink sockets caused the ARP
 and network device collectors to fail while other collectors succeeded. The
 unsafe action is relying on that partial result to assess capacity or

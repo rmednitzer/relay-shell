@@ -182,7 +182,7 @@ snapshot cannot become an unresolved transaction that the reader can never admit
 
 ### 2026-12-27 · Local controlling terminals (A24-S9)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The relay owns the PTY master. A fresh session leader starts
+The relay owns the PTY master. A fresh session leader starts
 on its slave and claims that slave as its controlling terminal before target
 execution, with or without syscall auditing. The kernel delivers terminal
 signals to the foreground process group. A program may change the foreground
@@ -217,7 +217,7 @@ cannot recall output or stop processes which left the original group.
 
 ### Failure while preparing a transaction (2026-12-27, A24-D5)
 
-<span class="rs-unreleased">Not in v0.7.0</span> SC-14/SC-15 still cover an interrupted begin that has
+SC-14/SC-15 still cover an interrupted begin that has
 already published its pending record. UCA-17 would recur if the installer
 assumed that a failed begin never published the record (for example after
 rename but before directory sync). Conversely, reporting a failed restore

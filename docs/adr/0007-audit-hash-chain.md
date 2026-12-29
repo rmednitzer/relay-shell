@@ -364,7 +364,7 @@ Verification: `tests/test_audit_integrity.py` and the AU-2 / AU-5 tests in
 
 ## Retained segments at the publication gate (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A24-E2 extends the audit evidence controls in
+A24-E2 extends the audit evidence controls in
 [ADR 0019](0019-shared-audit-chain.md). The verifier tells the sync wrapper whether
 the retained history is fit to copy. Its exit status gates publication. A stale
 or incomplete result can hide a gap (H-3, L-1) or leave the operator without
@@ -390,7 +390,7 @@ the paths again, so verification and publication do not form one snapshot.
 
 ## Publishing a different chain epoch (2026-12-27)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The evidence sync decides whether to replace files on the backup host.
+The evidence sync decides whether to replace files on the backup host.
 The verifier sees retained local segments. A first genesis there does not
 tell it whether the destination already holds another history. The operator
 needs the last independent snapshot to investigate a break. Losses and
@@ -484,7 +484,7 @@ unit, the SSH arguments on each pass and the failed-transfer sequence.
 
 ## Client request IDs (2026-12-27, A24-R5)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A caller can supply a large or sensitive identifier which
+A caller can supply a large or sensitive identifier which
 may be repeated in every syscall observation of the call. Unbounded work or
 disclosure (L-ID) can occur before an otherwise valid record is chained
 (H-ID). UCA-ID is persisting raw, unreviewed metadata as a trusted identity.

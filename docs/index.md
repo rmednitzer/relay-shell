@@ -8,7 +8,7 @@ description: "relay-shell is an MCP server that gives an authorized client a she
 relay-shell is a [Model Context Protocol](https://modelcontextprotocol.io) server for
 **complete shell and SSH operation**: local commands and scripts, interactive terminals,
 one command across a fleet, SFTP transfers and port forwards.
-Current release: **[v0.7.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.7.0)** (2026-12-25).
+Current release: **[v0.8.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.8.0)** (2026-12-29).
 
 <div class="rs-access" markdown>
 
@@ -86,11 +86,11 @@ needs independently retained [off-host evidence](audit-shipper.md).
 ## Released and unreleased
 
 This site follows `main`. For a released installation, read the
-[guides at the v0.7.0 tag](https://github.com/rmednitzer/relay-shell/tree/v0.7.0/docs)
-and the [dependency review](release-trust.md#dependency-review-2026-12-28).
+[guides at the v0.8.0 tag](https://github.com/rmednitzer/relay-shell/tree/v0.8.0/docs)
+and the [dependency review](release-trust.md#dependency-review-2026-12-29).
 The version string alone cannot distinguish a checkout of `main` from that release.
 
-<span class="rs-unreleased">Not in v0.7.0</span> Before moving to `main`, review these changes.
+Before upgrading from an earlier release, review these changes.
 
 | If you use | Check before upgrading |
 |---|---|
@@ -99,7 +99,7 @@ The version string alone cannot distinguish a checkout of `main` from that relea
 | Interactive commands or SSH | Test [terminal input](deployment.md#6a-ii-input-typed-into-sessions), [SSH aliases](deployment.md#7-ssh-credential-scoping) and [policy rules](deployment.md#8-policy-posture) on a disposable target. |
 | Off-host evidence | Verify [archive continuity and epoch approvals](deployment.md#6c-audit-evidence-verifier-and-off-host-sync-optional) before the next sync. |
 
-See the [full list of changes](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md#unreleased)
+See the [full list of changes](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md#080---2026-12-29)
 and [recovery limits](deployment.md#11b-cross-version-migration-and-rollback-limits).
 
 ## Guides

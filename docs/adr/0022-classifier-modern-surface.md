@@ -471,7 +471,7 @@ shell reads, and text for PowerShell follow other rules, as before (A24-C7).
 
 ### 2026-12-28 · Command strings (A24-C7)
 
-<span class="rs-unreleased">Not in v0.7.0</span> If the outer shell passes a quoted string to
+If the outer shell passes a quoted string to
 a second shell, joining lines only for the outer one can give too low a
 tier. The reference scan already reads these programs under its depth
 and character limits. Keep them for the patterns, including those in a
@@ -489,7 +489,7 @@ The existing opaque floor covers a parse stopped at its bound. See
 
 ### 2026-12-28 · Shell program input (A24-C9)
 
-<span class="rs-unreleased">Not in v0.7.0</span> When the shell reader identifies a program supplied
+When the shell reader identifies a program supplied
 by another command, omitting a reason can let it run below the requested
 opaque tier. Report `a program read from standard input` for input from
 another descriptor, an expansion in a here-string, a substitution in an

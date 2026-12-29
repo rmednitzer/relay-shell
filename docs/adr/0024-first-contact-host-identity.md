@@ -148,7 +148,7 @@ is a first contact. Use `strict` for every host whose identity matters.
 
 ### 2026-12-27 · Preserve the route of an alias (A24-S4)
 
-<span class="rs-unreleased">Not in v0.7.0</span> An exact inventory name still wins. Otherwise `user@name`
+An exact inventory name still wins. Otherwise `user@name`
 selects the same entry as `name`, with the supplied user. Explicit call options
 still take precedence. Checking the inline user and retaining the existing
 admission tier for an explicit user are independent of inventory resolution.

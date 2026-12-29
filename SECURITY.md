@@ -116,18 +116,18 @@ server instructions and `operating_guide`, and the MCP tool annotations
   `deploy/evidence/` verifier checks every retained segment and the seams between
   them and gates the off-host copy on the result (it tolerates logrotate pruning the
   oldest segments, see its README for what that does and does not detect).
-  **Not in v0.7.0.** The verifier rejects unchained archives, later unchained records
+  The verifier rejects unchained archives, later unchained records
   and final symbolic links. Protect parent directories and the interval between
   verification and copying. Its mirror is not an
   independent copy against an attacker who can rewrite the log. It accepts a longer chain
   without proof that it extends the remote one and replaces off-host files of the same name.
-  **Not in v0.7.0.** In pull mode, replacing a different epoch requires a ledger entry
+  In pull mode, replacing a different epoch requires a ledger entry
   for the remote tip and local epoch. A missing remote anchor or write-only mode skips
   this comparison. Keep snapshots on the backup host, or also stream the log
   with a shipper. A runtime
   write failure marks the audit sink degraded (`server_info.audit.degraded`,
   `relay_shell_audit_degraded`, a 503 from `/readyz`) rather than failing silently; calls
-  keep running, so alert on it. **Not in v0.7.0.** A record that fails to format
+  keep running, so alert on it. A record that fails to format
   also marks the sink degraded. It can leave no gap in the sequence. With chaining
   enabled, two other events degrade the sink. One is truncating a running relay's
   log (its next record keeps its `seq`, leaving a visible gap instead of reusing the lost
@@ -144,13 +144,13 @@ server instructions and `operating_guide`, and the MCP tool annotations
   and privilege-relevant `prctl` syscalls are recorded as extra audit lines
   ([ADR 0006](docs/adr/0006-seccomp-notify-audit-channel.md)). The supervisor
   answers CONTINUE. The kernel waits for that answer and can return `ENOSYS`
-  if all listeners close. **Not in v0.7.0.** [Filter 5 and listener handoff](docs/deployment.md#6b-syscall-level-audit-channel-optional)
+  if all listeners close. [Filter 5 and listener handoff](docs/deployment.md#6b-syscall-level-audit-channel-optional)
   cover more mount operations, truncating opens and surviving jobs. Check for
   missing events after handoff.
 - **Secret redaction.** The audit and signed approval views mask recognized
   credentials before shortening the display. They can still contain sensitive
   data. See [What redaction covers](#what-redaction-covers).
-- **Loopback HTTP.** **Not in v0.7.0.** With OAuth off, every loopback
+- **Loopback HTTP.** With OAuth off, every loopback
   bind applies SDK Host and Origin checks to the MCP route. These checks
   reduce DNS rebinding risk. A process that can reach the listener can
   supply its own headers. Restrict connectivity to trusted clients.
@@ -158,7 +158,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   endpoint has no login step, so without a gate any client that can register could obtain
   tokens. New clients are *pending* until the operator approves them on the host
   (`relay-shell --auth-approve`; `RELAY_SHELL_AUTH_REQUIRE_APPROVAL`, default on), and an
-  unreadable client store blocks registration. **Not in v0.7.0.** With approval
+  unreadable client store blocks registration. With approval
   required and single-client lockdown off, the relay caps pending registrations at
   128 and checks a 24-hour deadline. Keep access to registration restricted.
   See [operator approval](docs/auth.md#operator-approval).
@@ -166,13 +166,13 @@ server instructions and `operating_guide`, and the MCP tool annotations
   approval and single-client lockdown when HTTP with OAuth is active.
   Access, refresh and code lifetime settings have upper bounds. Review
   existing grants separately after tightening them.
-- **OAuth issuer.** **Not in v0.7.0.** The relay advertises its
+- **OAuth issuer.** The relay advertises its
   [authorization response issuer](docs/auth.md#authorization-response-issuer)
   and supplies it once on success and error redirects. [Check each
   client](docs/auth.md#qualify-an-oauth-client) rejects missing, repeated
   and mismatched issuers before accepting a callback. The relay cannot
   enforce that check on the client's behalf.
-- **OAuth recovery.** **Not in v0.7.0.** [Revoking an active token](docs/auth.md#8-revocation)
+- **OAuth recovery.** [Revoking an active token](docs/auth.md#8-revocation)
   from a new grant invalidates that family. Legacy revocation covers the
   presented token only. Client logout may leave grants active. Check that
   a protected request fails after revocation and that an unrelated grant
@@ -194,7 +194,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   into an `ssh_config` `ProxyCommand` (`%h`, `%n`, `%r`) and splits the result into argv, so
   a host such as `x -oProxyCommand=...` would otherwise run a local command; operator-written
   inventory and `ssh_config` aliases are trusted as written.
-  **Not in v0.7.0.** A user prefix preserves an inventory alias's settings.
+  A user prefix preserves an inventory alias's settings.
   Mapped aliases have a separate cache entry even in `ignore` mode, and
   resolving their route can run a configured `Match exec` in that mode too.
 - **Resource bounds.** Per-call timeout and output caps, a bounded number of
@@ -203,7 +203,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   refused without running; session, listing and diagnostic tools never wait,
   ADR 0017), bounded per-session buffers, and reaping of idle
   sessions and of exited sessions once drained (there is no maximum
-  session lifetime). **Not in v0.7.0.** A local timeout or cancellation sends SIGKILL
+  session lifetime). A local timeout or cancellation sends SIGKILL
   to the original process group even after the shell exits. A process that changed groups
   or that the relay lacks permission to signal can keep running. Under systemd it stays
   inside the service's cgroup limits. When an SSH session, command or transfer ends, the
@@ -216,12 +216,12 @@ server instructions and `operating_guide`, and the MCP tool annotations
   and cancellations. For HTTP revision `2026-07-28`, cancellation depends on
   the server observing a disconnect. A proxy or a pipelined request can
   prevent that observation. Older clients run to completion
-  or timeout by default. **Not in v0.7.0.** [Legacy HTTP sessions](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
+  or timeout by default. [Legacy HTTP sessions](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record)
   let a client cancel within its own session. Protect the session header on
   every hop. This grant check does not partition terminals or forwards.
   The relay stops waiting for a command at its timeout, but a remote
   command can keep running after it. An
-  SFTP transfer has no deadline unless the call passes `timeout`. **Not in v0.7.0.**
+  SFTP transfer has no deadline unless the call passes `timeout`.
   The deadline covers opening the SFTP channel and copying after SSH login. Check the
   destination for partial files after a timeout or connection loss during a copy.
   The runner prepares a bounded audit view and refuses
@@ -230,7 +230,7 @@ server instructions and `operating_guide`, and the MCP tool annotations
   `isError` flag (ADR 0016). A failed call can have partial effects. An SSH timeout,
   or a connection lost after the command was sent, is reported as `outcome unknown`
   (`OutcomeUnknownError`, ADR 0018): the remote command may have run, partly or fully, so
-  reconcile the remote state before retrying a mutation. **Not in v0.7.0.** This also
+  reconcile the remote state before retrying a mutation. This also
   applies when just the SSH channel closes before the command reply.
 - **Optional OAuth 2.1 edge** (HTTP transport): dynamic
   client registration with single-client lockdown, PKCE, file-backed
@@ -258,7 +258,7 @@ specifically **v5.0.0-16.2.5** on handling sensitive data in logs.
 | Password input (version 20) | Simple `echo` and `printf` pipes to `sudo -S` or `chpasswd`, simple `chpasswd` here-strings and consecutive `user:password` records in a simple here-document or direct `shell_exec` stdin. A pipe needs its receiving command within the scan window. This row and the two around it also apply behind `do`, `then`, `{`, `!` and similar shell words. |
 | Curl cookies (versions 20 and 21) | Inline `-b` and `--cookie` arguments containing `=`. A [cookie file argument](https://curl.se/docs/manpage.html#-b) without `=` stays visible. |
 
-**Not in v0.7.0.** The rules also cover passphrases, pre-shared keys,
+The rules also cover passphrases, pre-shared keys,
 session IDs, client assertions, more access and signing key options,
 AWS temporary key IDs, Slack app tokens, and GitLab runner, deploy and
 OAuth tokens. For a direct `sudo -S` or `sudo --stdin` invocation, they
@@ -298,7 +298,7 @@ Three more rules keep a command visible (v0.6.0 can hide it):
 
 - In session input and `stdin`, a match ends at a control character other than
   tab, newline and carriage return, in any quotes. Typed into a session it is a
-  key such as Ctrl-U, and a command can follow it. <span class="rs-unreleased">Not in v0.7.0</span>
+  key such as Ctrl-U, and a command can follow it.
   This also applies inside simple strings in arithmetic and parameter
   expansions. Literal script fields continue to treat these characters as data.
 - A value has to start on the line of its keyword. The next line can be a
@@ -336,7 +336,7 @@ The cost is that these secrets stay visible:
 - in session input whose lines end with a carriage return, a quoted secret with
   a shell operator in a here-document, from the operator on.
 
-**Not in v0.7.0.** When a direct shell reads `stdin` or a single
+When a direct shell reads `stdin` or a single
 quoted here-document, the redactor applies script rules to that input.
 For other readers it keeps the data rules. The signed `mask_warning`
 flags a replacement over whitespace or shell syntax in what runs or
@@ -355,7 +355,7 @@ The redactor also checks nested dictionary keys and decodes byte strings. See
 the [rules](src/relay_shell/patterns.py) and
 [redactor](src/relay_shell/redaction.py) for exact matching and limits.
 
-**Interactive input.** **Not in v0.7.0.** A program started by `shell_spawn`
+**Interactive input.** A program started by `shell_spawn`
 receives a controlling terminal. This lets a reader disable echo on `/dev/tty`.
 The program controls that setting and can print or save its input. Wait for
 the expected prompt and avoid sending credentials through a session.
@@ -369,7 +369,7 @@ reads it like a line editor (`read -s` in `fish`). Input typed into a local
 `sudo` started is withheld, commands included: the relay cannot see what reads
 it.
 
-**Not in v0.7.0.** The relay recognizes more terminal formatting around a
+The relay recognizes more terminal formatting around a
 prompt and a masked answer. Prompt matching still depends on receiving the
 prompt before the input arrives. Never rely on it to protect a credential.
 
@@ -380,7 +380,7 @@ typed at the prompt of an interactive `bash`, so use `shell_exec` or
 of other input. The default redacted mode may record an unrecognized secret.
 See [session input](docs/deployment.md#6a-ii-input-typed-into-sessions).
 
-**Not in v0.7.0.** A session send is checked by itself and together
+A session send is checked by itself and together
 with earlier input, before and after modelled edits. The highest tier
 and any deny apply. A signed plan cannot combine an editing key and
 a masked or withheld value. A terminal can still interpret the input
@@ -420,7 +420,7 @@ These are **required**, not optional, for any non-local deployment:
    `docs/tools.md` lists the per-tool probe text), review the regex for catastrophic
    backtracking. The relay uses stdlib `re` without a timeout. A pathological pattern can
    delay service even when classification runs in a worker. By default the patterns see
-   the original probes. **Not in v0.7.0.** `RELAY_SHELL_POLICY_DENY_LOGICAL=true` also
+   the original probes. `RELAY_SHELL_POLICY_DENY_LOGICAL=true` also
    checks deny matches on logical lines and recognized nested shell commands. It leaves
    allow checks unchanged. Other spellings and runtime expansion can still evade a rule.
    Enforce mandatory restrictions at the OS or network boundary.
@@ -452,7 +452,7 @@ client's `client_id` can obtain a token. The edge CIDR gate keeps that token unu
 the allowlist, so a broad allowlist removes the protection. See the residual-risk subsection in
 `docs/auth.md` ("Operator approval").
 
-**Not in v0.7.0.** [Offline import](docs/auth.md#offline-client-import)
+[Offline import](docs/auth.md#offline-client-import)
 reserves HTTPS identifiers for operator-reviewed public web clients.
 It does not establish control of the ID or callbacks. Verify each
 independently, check the exact pending registration before approval and

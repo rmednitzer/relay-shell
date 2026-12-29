@@ -6,7 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
 ### Added
+
+- Release rehearsals now require upgrades and explicit rollback from both
+  signed v0.3.0 and v0.7.0 fixtures. The recent case checks retained bound
+  grants and exact installed source identity (A24-T3).
 
 - `server_info.protocol_version` reports the MCP revision of that call.
   Check it before relying on HTTP cancellation (A24-R9).
@@ -27,6 +33,10 @@ All notable changes to this project are documented here. The format follows
   release. It verifies the release tag and compares both Python profiles on each commit.
 
 ### Fixed
+
+- The repository now requires the CodeQL results check. The PyPI environment
+  accepts only main and release tags and retains its approval and bypass
+  protections. The single-owner review policy remains unchanged (A24-D12).
 
 - Editing keys inside nested quoted values now keep following commands
   visible in audit records and signed descriptions (A24-S14). Literal

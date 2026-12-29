@@ -129,7 +129,7 @@ Two commands cover day-to-day operation. They live here rather than in
 
 ## Access log correlation data (2026-12-27, A24-D6)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The edge forwards OAuth state and MCP session IDs. A log
+The edge forwards OAuth state and MCP session IDs. A log
 reader should not learn those values from the request query or session
 headers (L-LOG, unwanted disclosure or correlation). H-LOG is persisting
 them through a successful or rejected request. UCA-LOG includes dropping

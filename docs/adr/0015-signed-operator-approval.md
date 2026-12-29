@@ -560,7 +560,7 @@ If disclosure is suspected, restrict access to the copies and rotate the credent
 
 ## 2026-12-28 · Independent views of interactive input (A24-C6)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The client supplies text. The relay decides whether
+The client supplies text. The relay decides whether
 to send it to a local or SSH session, and the operator can refuse a
 signature. Neither the client nor the relay can verify what a terminal
 or a program consumed. These additional checks extend SC-14 and SC-15.
@@ -603,7 +603,7 @@ undo a write or erase a disclosure.
 
 ## 2026-12-28 · Credential recognition (A24-C3)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The client supplies untrusted arguments. The runner
+The client supplies untrusted arguments. The runner
 prepares a bounded audit view and the operator's signed view before a
 tool can run. The server can recognize syntax, not the contents of a
 credential store or the state of a cached sudo authorization.
@@ -631,7 +631,7 @@ credential. A revert restores the earlier omissions.
 
 ## 2026-12-28 · Editing keys inside nested quotes (A24-S14)
 
-<span class="rs-unreleased">Not in v0.7.0</span> A nightly property check found that the
+A nightly property check found that the
 SC-11 rule also needs to cover simple strings inside arithmetic and parameter
 expansions. **UCA-15 / CS-16** still applies when a terminal editing key interrupts
 one of those strings. Mark the quoted span only up to the first key and stop the
@@ -648,7 +648,7 @@ A revert restores the earlier omission.
 
 ## 2026-12-28 · What an input mask can hide (A24-C8)
 
-<span class="rs-unreleased">Not in v0.7.0</span> The operator sees a bounded description. A client
+The operator sees a bounded description. A client
 can describe code as data, and the program reading it can differ from
 what the relay inferred. The broker binds the original operation and
 requires a signature over the server's own description.
