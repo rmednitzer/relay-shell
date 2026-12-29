@@ -84,7 +84,7 @@ were updated.
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|
-| A24-D12 | Repository settings | The `pypi` environment accepted other refs, the CodeQL results check did not block merges, and code-owner review needed an owner decision `[R]`. | The owner approved and applied `main` branches and `v*` tags only and required `CodeQL` from app 57789. API readback confirmed strict freshness, all earlier required checks, reviewers and no administrator bypass remain intact. The owner retained the existing code-owner policy because the sole owner cannot approve their own PRs. Revisit when another qualified owner is available. See the [runbook](docs/runbook.md#release-codeql-disposition-and-merge-enforcement). |
+| A24-D12 | Repository settings | The `pypi` environment accepted other refs, the CodeQL results check did not block merges, and code-owner review needed an owner decision `[R]`. | The owner approved and applied `main` branches and `v*` tags only and required `CodeQL` from app 57789. API readback confirmed strict freshness, all earlier required checks, reviewers and no administrator bypass remain intact. The owner retained the existing code-owner policy because the sole owner cannot approve their own PRs. Revisit when another qualified owner is available. [#346](https://github.com/rmednitzer/relay-shell/pull/346). See the [runbook](docs/runbook.md#release-codeql-disposition-and-merge-enforcement). |
 
 ### 2026-12-28 local execution review
 
