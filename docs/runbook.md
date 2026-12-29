@@ -1410,23 +1410,36 @@ source admission, signer custody, tag rules, dispatch guards and checkout
 identity when any of them changes. Reviewed code and hashed dependencies
 can still be harmful. Workflow tests cannot enforce external repository rules.
 
-The main ruleset directly requires the two qualified Python checks, gitleaks, pip-audit,
-dependency review, both CodeQL jobs and release-rehearsal alongside ci-success. Checks are bound to
-the GitHub Actions app with strict freshness; no bypass actor is configured.
-The CodeQL jobs pass when analysis completes. No code scanning rule is configured
-and the separate `CodeQL` results check is not required, so a new alert does not
-by itself block a merge. Read the alerts before merging.
+Verified through the GitHub API on 2026-12-29, the main ruleset directly requires
+the two qualified Python checks, gitleaks, pip-audit, dependency review, both CodeQL
+jobs, the `CodeQL` results check and release-rehearsal alongside ci-success.
+The workflow checks are bound to the GitHub Actions app (15368), and the results
+check to the CodeQL app (57789). Strict freshness is enabled; no bypass actor is
+configured. The analysis jobs report completion separately from the required
+results check. A failing CodeQL result now blocks a merge. Read new alerts and
+their disposition before merging; no separate code scanning rule is configured.
 The aggregate remains a convenience, not the authority for which dependencies are
 required. Its `REQUIRED_CHECKS` list in `.github/workflows/ci-gate.yml` differs from
-the ruleset's direct list in two deliberate ways (pinned by `tests/test_ci_gate.py`):
+the ruleset's direct list (pinned by `tests/test_ci_gate.py`):
 it also names `Build documentation`, which the ruleset requires only through
-ci-success, and it omits `release-rehearsal`, which the ruleset requires directly,
-so the aggregate's 25-minute polling deadline does not depend on the slowest
-installer rehearsal. Change either list only together with this paragraph. This prevents
+ci-success, and it omits `release-rehearsal` and `CodeQL`, which the ruleset
+requires directly. The aggregate's 25-minute polling deadline does not depend on
+the slowest installer rehearsal or on a separate app's result. Change either list only together with this paragraph. This prevents
 an aggregate-only edit from removing required coverage; it does not make PR-edited
 workflows immutable or establish independent human review. Zero required approvals and CODEOWNERS enforcement remain separate policy
-choices. Restore settings only from a reviewed prior ruleset, preserving required
-check identity; removing an aggregate is not an equivalent rollback.
+choices. The owner explicitly retained the current code-owner policy on
+2026-12-29 because the sole current owner cannot approve their own pull request.
+Revisit independent review when another qualified owner is available.
+
+The same API verification confirmed that the `pypi` environment permits only
+the `main` branch and `v*` tags, retains the owner as required reviewer and
+refuses administrator bypass. Self-review remains allowed under the existing
+single-owner policy. These are repository settings, not controls enforced by an
+in-tree test. Recheck the live environment and effective main rules before each
+release. Restore settings only from a reviewed prior ruleset and environment
+snapshot, preserving check identity, reviewer requirements and administrator
+bypass policy. Reverting documentation does not revert those external settings;
+removing an aggregate is not an equivalent rollback.
 
 ### Locked installation and recovery (2026-10-20)
 

@@ -41,7 +41,8 @@ def test_aggregate_and_ruleset_differences_are_the_documented_ones() -> None:
     # The ruleset's direct list as recorded in the runbook.
     assert (
         "directly requires the two qualified Python checks, gitleaks, pip-audit, "
-        "dependency review, both CodeQL jobs and release-rehearsal alongside ci-success"
+        "dependency review, both CodeQL jobs, the `CodeQL` results check and "
+        "release-rehearsal alongside ci-success"
     ) in section
     ruleset = {
         "check (py3.12)",
@@ -52,11 +53,17 @@ def test_aggregate_and_ruleset_differences_are_the_documented_ones() -> None:
         "Analyze (python) (python)",
         "Analyze (actions)",
         "release-rehearsal",
+        "CodeQL",
     }
     assert required - ruleset == {"Build documentation"}
-    assert ruleset - required == {"release-rehearsal"}
+    assert ruleset - required == {"release-rehearsal", "CodeQL"}
     assert "`Build documentation`, which the ruleset requires only through ci-success" in section
-    assert "it omits `release-rehearsal`, which the ruleset requires directly" in section
+    assert (
+        "it omits `release-rehearsal` and `CodeQL`, which the ruleset requires directly" in section
+    )
+    assert "GitHub Actions app (15368)" in section
+    assert "CodeQL app (57789)" in section
+    assert "A failing CodeQL result now blocks a merge" in section
 
 
 def test_historical_branch_protection_row_points_at_the_current_observation() -> None:
