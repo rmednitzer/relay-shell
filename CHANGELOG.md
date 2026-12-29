@@ -12,6 +12,14 @@ All notable changes to this project are documented here. The format follows
   key and command visibility checks for ambiguous input. Add regressions for
   literal carriage returns in scripts. Production redaction is unchanged.
 
+### Security
+
+- Require HTTPX2 2.18.4 and update its matching HTTPCore2 in both locked
+  profiles. This fixes [GHSA-7px4-cqxm-cg2p](https://github.com/pydantic/httpx2/security/advisories/GHSA-7px4-cqxm-cg2p),
+  which affects response text decoding in the dependency. The source-qualified
+  relay server does not use that decoding path. Separate HTTP client users
+  need their own applicability review. This is not included in v0.8.0.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added
