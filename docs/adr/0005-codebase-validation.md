@@ -417,3 +417,33 @@ records the separate dependency findings.
 - **Auto-generated findings file.** A standalone `docs/audit/2026-05-24.md`
   would split the audit trail across files. Recording each pass inline in the
   closing ADR keeps the consequences and the resolution co-located.
+
+## Recent release upgrade fixture · 2026-12-29
+
+The v0.3.0 rehearsal exercises raw-token migration and rejection of an
+unbound grant. A newer release already stores hashes and resource-bound
+grants. Applying the older expectations would report a valid recent
+upgrade as a failure.
+
+The second fixture fixes v0.7.0's tag object, commit and complete Python
+3.12 profile. Admission verifies its SSH signature against protected-main
+trust and compares the profile with the signed source before execution.
+The original fixture and its audit dispositions remain in place.
+
+A wrong baseline or stale version string can hide a runtime that was never
+replaced. The recent case checks the installed source bytes as well as
+package versions. It approves only its synthetic client, verifies an
+existing bound grant and wrong-resource refusal, and checks refresh after
+upgrade. Rollback resets grants and retains audit history. The older case
+continues to require raw-token migration and refusal of its unbound grant.
+
+Negative checks reject changed profile bytes, a mismatched state contract,
+incomplete or duplicated audit rows, a duplicate field hiding a finding,
+plaintext in the hashed baseline and an installed body with the right
+version but wrong content. Any new audit finding needs review before the
+recent baseline runs.
+
+Execution belongs in a disposable non-publishing runner with the existing
+guard, read-only token and disabled caches. The release rehearsal must
+require both fixture results. This does not qualify public TLS, real
+operator clients, power loss or automatic rollback.

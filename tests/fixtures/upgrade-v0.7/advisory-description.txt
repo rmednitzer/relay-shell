@@ -1,0 +1,13 @@
+This fixture uses signed v0.7.0 source and its frozen Python 3.12 profile.
+The server does not import MCP client APIs or use AnyIO process launch.
+GHSA-g36m-r6gw-cj73 remains unfixed in AnyIO 4.16.0, but its single
+PathLike launch form is not used by this server fixture.
+GHSA-3f4c-pq79-c39p affects python-dotenv 1.2.4 CLI shell/export output.
+The fixture uses the Python settings API and does not invoke that CLI.
+These are fixture-scoped assessments, not live deployment claims.
+The current candidate uses the listed python-dotenv 1.2.5 fix.
+A pip-audit finding requires a new reviewed disposition before this
+fixture executes. No vulnerability from the feed is exempted here.
+Sources
+https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73
+https://github.com/theskumar/python-dotenv/security/advisories/GHSA-3f4c-pq79-c39p

@@ -61,7 +61,15 @@ jobs:
           retention-days: 30
 
   cross-version:
-    name: cross-version-recovery
+    name: cross-version-recovery (${{ matrix.baseline }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - baseline: v0.3.0
+            fixture: upgrade-v0.3
+          - baseline: v0.7.0
+            fixture: upgrade-v0.7
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -86,7 +94,7 @@ jobs:
       - name: Audit the complete frozen baseline without executing it
         run: |
           set +e
-          .legacy-audit-tool/bin/pip-audit --requirement tests/fixtures/upgrade-v0.3/runtime.lock --require-hashes --disable-pip --strict --progress-spinner off --format json --output "$RUNNER_TEMP/legacy-audit.json"
+          .legacy-audit-tool/bin/pip-audit --requirement tests/fixtures/${{ matrix.fixture }}/runtime.lock --require-hashes --disable-pip --strict --progress-spinner off --format json --output "$RUNNER_TEMP/legacy-audit.json"
           audit_result=$?
           set -e
           test "$audit_result" -eq 0 || test "$audit_result" -eq 1
@@ -96,11 +104,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Qualify admitted release upgrade and explicit rollback
-        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 scripts/rehearse_upgrade.py --build-python "${{ steps.build-python.outputs.python-path }}" --legacy-python "${{ steps.legacy-python.outputs.python-path }}" --audit-report "$RUNNER_TEMP/legacy-audit.json" --output "$RUNNER_TEMP/upgrade-rehearsal"
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 scripts/rehearse_upgrade.py --build-python "${{ steps.build-python.outputs.python-path }}" --legacy-python "${{ steps.legacy-python.outputs.python-path }}" --audit-report "$RUNNER_TEMP/legacy-audit.json" --baseline "${{ matrix.baseline }}" --output "$RUNNER_TEMP/upgrade-rehearsal"
       - name: Retain cross-version source-bound receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: upgrade-rehearsal-${{ github.sha }}
+          name: upgrade-rehearsal-${{ matrix.baseline }}-${{ github.sha }}
           path: ${{ runner.temp }}/upgrade-rehearsal/receipt.json
           if-no-files-found: error
           retention-days: 30
