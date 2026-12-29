@@ -168,7 +168,7 @@ def _write_sboms(
     (directory / "sbom.json").write_text(
         json.dumps(
             {
-                "specVersion": "1.5",
+                "specVersion": "1.7",
                 "metadata": {"properties": []},
                 "dependencies": [{"ref": "app", "dependsOn": ["sdk"]}],
                 "components": [
@@ -186,7 +186,7 @@ def _write_sboms(
         )
     )
     (directory / "sbom.xml").write_text(
-        '<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><metadata><properties/></metadata>'
+        '<bom xmlns="http://cyclonedx.org/schema/bom/1.7"><metadata><properties/></metadata>'
         '<components><component bom-ref="sdk"><name>mcp</name><version>2.3.0</version></component>'
         '<component type="library" bom-ref="app"><name>relay-shell</name>'
         f"<version>{version}</version>"
@@ -258,6 +258,28 @@ def _wheel(
             f"Provides-Extra: dev\n{requires}\n\n",
         )
     return wheel
+
+
+@pytest.mark.parametrize(
+    ("json_version", "xml_version"),
+    [("1.5", "1.5"), ("1.7", "1.5"), ("1.5", "1.7"), ("1.8", "1.8")],
+)
+def test_sbom_refuses_legacy_mixed_or_unreviewed_specifications(
+    tmp_path: Path, json_version: str, xml_version: str
+) -> None:
+    _write_sboms(tmp_path, "0.6.0", _wheel(tmp_path))
+    path = tmp_path / "sbom.json"
+    data = json.loads(path.read_text())
+    data["specVersion"] = json_version
+    path.write_text(json.dumps(data))
+    path = tmp_path / "sbom.xml"
+    path.write_text(path.read_text().replace("schema/bom/1.7", "schema/bom/" + xml_version))
+    saved = {p: p.read_bytes() for p in tmp_path.glob("sbom.*")}
+
+    result = _check_sboms(tmp_path, "v0.6.0")
+
+    assert result.returncode != 0 and "SBOM_SPEC_REFUSED" in result.stderr
+    assert all(p.read_bytes() == value for p, value in saved.items())
 
 
 @pytest.mark.parametrize("legacy", [False, True])
