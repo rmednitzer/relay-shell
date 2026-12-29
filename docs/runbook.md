@@ -176,6 +176,12 @@ through the intended client. Keep policy text and allowlists private.
 
 ### 2.5 Secret redaction
 
+Check CR/LF Enter equivalence with the explicit terminal fields `data` and `line`.
+In `command` and `script`, CR is an ordinary character. Input without a declared
+context may be read both ways, so retain key and command-visibility checks there
+without assuming the two line endings mean the same thing. Use paired examples
+that keep a literal-CR program visible and mask the terminal interpretation.
+
 ```bash
 pytest -v tests/test_patterns.py tests/test_redaction*.py tests/test_session_secret_audit.py
 pytest -v tests/test_confirm_signature.py
