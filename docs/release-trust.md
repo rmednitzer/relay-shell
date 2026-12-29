@@ -7,8 +7,9 @@ description: "How release tags are verified, the signing evidence per release, a
 The production release verifier loads authorized SSH signing keys from the
 protected main branch. Release commits must be ancestors of protected main.
 GitHub enforces tag creation and integrity rules outside the checkout.
-See the [latest checks](#dependency-review-2026-12-28) and the
-[2026-12-24 settings review](#verification-update-2026-12-24).
+See the [v0.8.0 verification](#verification-update-2026-12-29-v080), the
+[dependency review](#dependency-review-2026-12-29) and the
+[current repository controls](runbook.md#release-codeql-disposition-and-merge-enforcement).
 
 ## Verify a release yourself
 
@@ -32,7 +33,8 @@ v0.1.0 has no build attestation. Step 2 refuses the source distribution of v0.5.
     gh attestation verify relay_shell-X.Y.Z-py3-none-any.whl \
       --repo rmednitzer/relay-shell \
       --signer-workflow rmednitzer/relay-shell/.github/workflows/release.yml \
-      --source-ref refs/tags/vX.Y.Z
+      --source-ref refs/tags/vX.Y.Z \
+      --source-digest "$(git rev-parse 'vX.Y.Z^{}')"
     ```
 
 3. For an SBOM file (`.cdx.json` or `.cdx.xml`) use the same command with `sbom.yml` as the
@@ -283,6 +285,48 @@ Keep the direct-call Ruff rules and recheck when dependencies, entry points
 or launch code change. The review clears the previously unfinished
 applicability assessment. It does not grant release or deployment authority.
 The publishing workflow retains its required approval.
+
+## Verification update · 2026-12-29 — v0.8.0 { #verification-update-2026-12-29-v080 }
+
+The annotated tag `v0.8.0` has object ID
+`bfb7398f06740f393dcf9c37cb99f68628ad1634` and targets main commit
+`8d9ce37ab9fe5b4b23d9dab2b7294066e53ccf0c`. Its SSH signature passed
+against the independently fetched protected-main allowlist and current
+release-key fingerprint recorded above. The tag target has tree
+`81706e4a8ec9986eeec738679a369f6b7ae9348d`.
+
+[Release workflow 52428725340](https://github.com/rmednitzer/relay-shell/actions/runs/52428725340)
+passed tag admission, the full build test suite, package validation and both
+attestation jobs. Before approving the existing PyPI gate, the two packages
+and both SBOMs matched the independently qualified prepublication builds
+byte for byte. GitHub CLI 2.108.0 verified each attestation with this repository,
+`refs/tags/v0.8.0`, the exact source commit above and the OIDC issuer
+`https://token.actions.githubusercontent.com`. Package verification required
+`release.yml` as signer; SBOM verification required `sbom.yml`.
+
+The GitHub API reported the published release as immutable. Both package
+files downloaded from PyPI and both assets downloaded from the immutable
+GitHub release matched these qualified and attested digests:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `relay_shell-0.8.0-py3-none-any.whl` | `7b695b1138c5ddc1565c4b7b15d8ea9ee8efda4f303045505c4a907cbe563a9e` |
+| `relay_shell-0.8.0.tar.gz` | `f6d6d135af238676b57e1c29d04e8a095845ce8199e1e5777e56768966306be9` |
+| `relay-shell-v0.8.0.cdx.json` | `e9e050c2040ccd6e7cf6c7ba29b41e9c51c4e5584c5c0fe642533819d16abb56` |
+| `relay-shell-v0.8.0.cdx.xml` | `1e760c441724d1765d6d833fc08938383126e45594c26d14b007e98dd8a9494e` |
+
+Both packages rebuilt identically from separate source snapshots, and all four
+files matched the GitHub workflow outputs using the same locked tooling.
+This is a scoped cross-environment comparison. Release SBOMs retain
+CycloneDX 1.5 pending downstream-consumer qualification.
+
+Fresh, isolated installations of the downloaded PyPI wheel passed dependency
+checks, `relay-shell --version`, stdio initialization, discovery of all 22 tools,
+`server_info` and a bounded local shell command on CPython 3.12.14 and 3.14.10.
+Each used its matching runtime hash lock, MCP SDK 2.4.0 and python-dotenv 1.2.5.
+Live-host behavior, operator clients, proxies and unlocked dependency
+resolutions remain outside this verification. The source-qualified AnyIO
+assessment and its unfixed upstream advisory remain recorded above.
 
 ## Policy
 
