@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Tests
+
+- Check CR/LF Enter equivalence in declared terminal fields, while retaining
+  key and command visibility checks for ambiguous input. Add regressions for
+  literal carriage returns in scripts. Production redaction is unchanged.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

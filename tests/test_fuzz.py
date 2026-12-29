@@ -268,13 +268,24 @@ _KEYS = ["\x03", "\x08", "\x0c", "\x15", "\x17", "\x1b", "\x1c", "\x7f"]
 
 @given(st.lists(_SHELL_BLOCKS | st.sampled_from([*_KEYS, "'", '"']), max_size=24).map("".join))
 def test_redact_never_hides_a_key_or_the_command_after_it(typed: str) -> None:
-    out = redact(typed)
-    assert [c for c in out if c in _KEYS] == [c for c in typed if c in _KEYS], (
-        f"{typed!r} -> {out!r}"
-    )
-    assert sum(out.count(key + "rm") for key in _KEYS) == sum(typed.count(k + "rm") for k in _KEYS)
-    # Enter arrives as LF or as CR.
-    assert redact(typed.replace("\n", "\r")) == out.replace("\n", "\r"), typed
+    carriage = typed.replace("\n", "\r")
+    for field in ("", "stdin", "data", "line"):
+        shown = []
+        for value in (typed, carriage):
+            out = redact(value, field=field)
+            assert [c for c in out if c in _KEYS] == [c for c in value if c in _KEYS], (
+                field,
+                value,
+                out,
+            )
+            assert sum(out.count(key + "rm") for key in _KEYS) == sum(
+                value.count(key + "rm") for key in _KEYS
+            )
+            shown.append(out)
+        # Enter is interchangeable only when the field declares terminal input.
+        # Unknown input may also be a script, where CR is an ordinary character.
+        if field in ("data", "line"):
+            assert shown[1] == shown[0].replace("\n", "\r"), (field, typed)
 
 
 _OPENS = [
