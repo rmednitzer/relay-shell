@@ -25,6 +25,13 @@ All notable changes to this project are documented here. The format follows
 - Clarify client/proxy acceptance checks and the separate deployment and
   command rollback decisions. Update the docs UI source-request status.
 
+### Changed
+
+- Generate future release SBOMs as CycloneDX 1.7 JSON and XML (ECMA-424,
+  second edition) using the existing locked tooling. Preserve published
+  v0.8.0 assets. Document the remaining consumer and content qualification
+  under A24-D15; schema validation does not establish BSI conformance.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

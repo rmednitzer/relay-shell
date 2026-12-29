@@ -753,10 +753,13 @@ When the tag lands, `.github/workflows/release.yml` builds and publishes to
 PyPI via OIDC trusted publishing (verify → build → attest/sbom → publish →
 github-release; procedure and one-time PyPI / `pypi`-environment setup in §6.6).
 Its sbom job calls `.github/workflows/sbom.yml`, which generates a CycloneDX SBOM
-(JSON + XML, CDX spec 1.5, pinned) for the package's runtime environment and
+(JSON + XML) for the package's runtime environment and
 attests its build provenance; the final github-release job attaches both files
 when it creates the GitHub release, only after the PyPI publication succeeded.
-Both workflows install their
+<span class="rs-unreleased">Not in v0.8.0</span> Future preparation pins
+CycloneDX 1.7 in both encodings; published v0.8.0 assets retain 1.5. Review
+the [format decision and qualification gaps](release-trust.md#sbom-format-review-2026-12-29)
+before adopting a future release SBOM. Both workflows install their
 tooling from the hash-locked `requirements-build.txt` / `requirements-sbom.txt`
 (regeneration in §6.6). B-005 (PyPI publish automation) closed in 0.1.0 with
 `release.yml`.
@@ -1194,8 +1197,9 @@ commit the workflow runs at, not from the release checkout, so re-running a fail
 from `main` still works for a tag that predates the lock files (a dispatch is only trusted
 from `main`). A tag signed with a retired key fails verify by design; do not replay
 historical tags through the publisher ([`release-trust.md`](release-trust.md)). The SBOM
-spec version is pinned with `--sv 1.5` for consumer compatibility. The
-locked `cyclonedx-bom` 9.0.2 defaults to 1.6.
+spec version is pinned with `--sv 1.7` for future preparation, following
+ECMA-424 second edition. The locked `cyclonedx-bom` 9.0.2 defaults to 1.6;
+neither invocation relies on that default.
 
 `sbom.yml` is split the same way: a read-only `sbom` job builds the wheel in
 `.sbom-builder` using the workflow-revision build lock, then installs only the
@@ -1208,8 +1212,8 @@ calling job's permissions are the ceiling and the installing job still drops to
 `contents: read`. A manual `workflow_dispatch` of `sbom.yml` from `main` (backfill
 for an existing tag) yields the attested SBOM as a workflow artifact only.
 
-**Before upload**, check both the [CycloneDX 1.5 JSON](https://cyclonedx.org/docs/1.5/json/)
-and [XML](https://github.com/CycloneDX/specification/blob/master/schema/bom-1.5.xsd)
+**Before upload**, check both the [CycloneDX 1.7 JSON](https://github.com/CycloneDX/specification/blob/1.7.2/schema/bom-1.7.schema.json)
+and [XML](https://github.com/CycloneDX/specification/blob/1.7.2/schema/bom-1.7.xsd)
 inventories. Pip records
 [local installation sources](https://packaging.python.org/en/latest/specifications/direct-url/).
 The installed Relay Shell component moves to
@@ -1226,8 +1230,10 @@ be installed through a runtime dependency. Keep its component and its
 other links. Drop only the inactive link from the application. A missing,
 incompatible or unexplained direct dependency stops the job. Historical
 directory installs retain the generator's links. The check covers the
-application root only. Keep the release schema at 1.5 until consumers
-have been qualified with newer JSON and XML documents.
+application root only. The [format review](release-trust.md#sbom-format-review-2026-12-29)
+records the remaining A24-D15 consumer and content work. Qualify actual
+JSON and XML importers separately: schema validation and a paired
+inventory do not establish compatibility or complete BSI coverage.
 
 The generator can copy the build directory into a distribution URL even
 with `--output-reproducible`. The workflow keeps the raw files in runner

@@ -341,6 +341,44 @@ Live-host behavior, operator clients, proxies and unlocked dependency
 resolutions remain outside this verification. The source-qualified AnyIO
 assessment and its unfixed upstream advisory remain recorded above.
 
+## SBOM format review — 2026-12-29
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+Future release preparation uses **CycloneDX 1.7 JSON and XML**, the format
+defined by [ECMA-424, second edition (December 2025)](https://ecma-international.org/publications-and-standards/standards/ecma-424/).
+The existing hash-locked generator supports both encodings. The format change
+preserves the installed-component inventory, dependency graph, wheel hashes and
+root component. Version 1.7 also labels the reported license terms as declared;
+this is not an independent license conclusion.
+
+[BSI TR-03183-2 v2.1.0 (2025-08-20)](https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Standards-und-Zertifizierung/Technische-Richtlinien/TR-nach-Thema-sortiert/tr03183/TR-03183_node.html)
+is an engineering reference for this review, not a claim of legal applicability
+or conformance. Section 4 accepts released CycloneDX versions from 1.6 onward
+or SPDX from 3.0.1, in JSON or XML. CycloneDX 1.7 meets that format criterion;
+schema validation alone does not establish the remaining content requirements.
+
+Local checks exercised the production generation step and independently
+validated both encodings against the official CycloneDX 1.7 schemas from
+[schema release 1.7.2](https://github.com/CycloneDX/specification/releases/tag/1.7.2),
+with network resolution disabled. Paired files retained the same 33-component
+inventory and dependency graph as a 1.5 control generated from the same
+candidate wheel and environment. These checks cover one candidate, not every
+future build or a downstream importer.
+
+**A24-D15 remains open.** No downstream consumer build has been qualified.
+The reproducible output also lacks an explicit SBOM creator and compilation
+timestamp required by BSI section 5.2.1. Component attribution, delivered-file
+coverage and hashes, and dependency completeness need their own assessment
+under sections 5.1 and 5.2.2. Do not invent missing metadata or treat tool
+metadata and external attestations as those fields. Choose a consumer and
+delivery boundary before claiming compatibility or complete BSI coverage.
+
+Published v0.8.0 assets retain their attested CycloneDX 1.5 bytes. This source
+change neither replaces those files nor publishes a package release. A consumer
+that only accepts 1.5 needs qualification or a separately reviewed compatibility
+path before adopting future release SBOMs.
+
 ## Policy
 
 - Do not add historical signing keys to the production release allowlist.

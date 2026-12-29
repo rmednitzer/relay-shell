@@ -167,18 +167,18 @@ jobs:
           OUT_JSON="$staging/relay-shell-${TAG_NAME}.cdx.json"
           OUT_XML="$staging/relay-shell-${TAG_NAME}.cdx.xml"
           # `--of JSON` / `--of XML` select the format and `-o` the output file.
-          # The spec version is pinned explicitly (`--sv 1.5`): the generator's
-          # own default moved to 1.6 in 7.x, and 1.5 is held for SIEM
-          # compatibility.
+          # ECMA-424, second edition (December 2025), specifies CycloneDX 1.7.
+          # Pin both encodings and validate the final documents with the same
+          # version. Historical published SBOM assets remain immutable.
           .sbom-tool/bin/cyclonedx-py environment \
             --of JSON \
-            --sv 1.5 \
+            --sv 1.7 \
             --output-reproducible \
             -o "$OUT_JSON" \
             .sbom-venv/bin/python
           .sbom-tool/bin/cyclonedx-py environment \
             --of XML \
-            --sv 1.5 \
+            --sv 1.7 \
             --output-reproducible \
             -o "$OUT_XML" \
             .sbom-venv/bin/python
@@ -193,8 +193,8 @@ jobs:
           json_path, xml_path, tag, bootstrap = sys.argv[1:]
           data = json.loads(Path(json_path).read_bytes())
           xml = ET.parse(xml_path).getroot()
-          namespace = "http://cyclonedx.org/schema/bom/1.5"
-          if data.get("specVersion") != "1.5" or xml.tag != f"{{{namespace}}}bom":
+          namespace = "http://cyclonedx.org/schema/bom/1.7"
+          if data.get("specVersion") != "1.7" or xml.tag != f"{{{namespace}}}bom":
               raise SystemExit("SBOM_SPEC_REFUSED")
           components = data.get("components", [])
           comps = {c["name"]: c["version"] for c in components}
@@ -367,7 +367,7 @@ jobs:
           from cyclonedx.validation import make_schemabased_validator
 
           for fmt, path in zip((OutputFormat.JSON, OutputFormat.XML), sys.argv[1:], strict=True):
-              validator = make_schemabased_validator(fmt, SchemaVersion.V1_5)
+              validator = make_schemabased_validator(fmt, SchemaVersion.V1_7)
               if validator.validate_str(Path(path).read_text(encoding="utf-8")) is not None:
                   raise SystemExit("SBOM_SCHEMA_REFUSED")
           VALIDATE
