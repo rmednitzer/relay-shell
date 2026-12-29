@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Tests
+
+- Check CR/LF Enter equivalence in declared terminal fields, while retaining
+  key and command visibility checks for ambiguous input. Add regressions for
+  literal carriage returns in scripts. Production redaction is unchanged.
+
 ### Security
 
 - Require HTTPX2 2.18.4 and update its matching HTTPCore2 in both locked
