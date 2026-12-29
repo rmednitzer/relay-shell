@@ -286,6 +286,19 @@ or launch code change. The review clears the previously unfinished
 applicability assessment. It does not grant release or deployment authority.
 The publishing workflow retains its required approval.
 
+### Post-release advisory update · 2026-12-29
+
+The updated [HTTPX2 maintainer notice](https://github.com/pydantic/httpx2/security/advisories/GHSA-7px4-cqxm-cg2p)
+covers response text decoding before 2.18.4. The v0.8.0 locks contain 2.18.2;
+the unreleased update requires 2.18.4 and its matching HTTPCore2. **Not in v0.8.0.**
+The reviewed relay source does not import the HTTP client or MCP client APIs.
+The SDK has an optional HTTP resource implementation that decodes response text;
+the relay registers function resources instead. This source assessment does not
+qualify other SDK users or establish the state of a live installation.
+Review the notice for both the next candidate and the latest signed release.
+The earlier release verification and artifacts remain a record of that release;
+the dependency update does not replace them or clear the separate AnyIO notice.
+
 ## Verification update · 2026-12-29 — v0.8.0 { #verification-update-2026-12-29-v080 }
 
 The annotated tag `v0.8.0` has object ID
