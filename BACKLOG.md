@@ -27,10 +27,10 @@ CI and dependencies, T tests, X documentation.
 
 ## Open findings
 
-Updated on 2026-12-28. The [2026-12-24 audit](audit/2026-12-24-engagement.md)
+Updated on 2026-12-29. The [2026-12-24 audit](audit/2026-12-24-engagement.md)
 covered `36bc25e`. [v0.7.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.7.0)
 contains the fixes for the high findings. The [unreleased changes](CHANGELOG.md#unreleased)
-address 49 more findings from that pass. Eight A24 items remain open, plus OPS-2.
+address 50 more findings from that pass. Seven A24 items remain open, plus OPS-2.
 
 **Before release**, review maintainer notices for the candidate and latest
 signed release (A24-D16). Check the [AnyIO advisory](docs/release-trust.md#dependency-review-2026-12-28)
@@ -53,7 +53,6 @@ None since v0.7.0 was published on 2026-12-25.
 |----|------|---------|-----------|--------|-------|
 | A24-R9 | Runner | Older HTTP clients cannot cancel calls over stateless HTTP (rest of A24-R1) `[V]`. Opt-in OAuth protocol sessions support cancellation notifications. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | [Check the request revision and session setting](docs/deployment.md#6a-i-cancelled-calls-and-the-write-ahead-record). Qualify cancellation and header handling on the client and proxy. Keep bounded tool timeouts. | M | maintainer |
 | A24-A8 | OAuth | Automatic lookup of Client ID Metadata Documents remains unsupported. The relay supports [offline import](docs/auth.md#offline-client-import), revocation for new grants, the `scope` challenge and [one issuer per redirect](docs/auth.md#authorization-response-issuer). [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Follow the SDK for client metadata. [Qualify each client](docs/auth.md#qualify-an-oauth-client) on upgrade, including repeated issuer rejection, refresh after restart and [revocation](docs/auth.md#8-revocation). | M | maintainer |
-| A24-D12 | Repository settings | Three settings need a decision: limit the `pypi` environment to `main` and `v*`, let code scanning alerts block a merge, and require code owner review (rest of A14-D12) `[R]`. | Owner decision. | S | repo owner |
 | A24-D15 | Supply chain | SBOMs still use CycloneDX 1.5 for compatibility `[R]`. The installed component is now the root. Wheel installs check direct dependencies against the wheel. Hook revisions are frozen. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Qualify downstream JSON and XML consumers before changing the release schema. | S | maintainer |
 | A24-D17 | Dependencies | The locks pin `anyio` 4.16.0, the newest version checked on 2026-12-28. An [advisory of 2026-11-19](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) covers it and names no fixed version: a command given as a `PathLike` object runs through the shell. The relay and the server part of the MCP SDK do not start programs through `anyio`. Only the SDK's stdio client does, which the relay does not use `[R]`. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Update when a fixed version exists. Two Ruff rules flag direct use of `anyio.open_process` and `anyio.run_process`. Review indirect use and dependencies separately. | XS | maintainer |
 | A24-T3 | Tests | The upgrade test starts at v0.3.0. [Edge tests](docs/runbook.md#33-security-sensitive-diffs) now include local TLS. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Qualify live recovery, power loss, a full rebuild, automatic rollback, public TLS and operator clients separately. Add a recent upgrade baseline alongside the legacy fixture. | L | maintainer |
@@ -80,6 +79,12 @@ heuristic classification. They are in [`SECURITY.md`](SECURITY.md) and ADRs
 
 Newest first. On 2026-12-24 pull request numbers were added, and statements that no longer held
 were updated.
+
+### 2026-12-29 repository controls
+
+| ID | Area | Finding | Resolution |
+|----|------|---------|------------|
+| A24-D12 | Repository settings | The `pypi` environment accepted other refs, the CodeQL results check did not block merges, and code-owner review needed an owner decision `[R]`. | The owner approved and applied `main` branches and `v*` tags only and required `CodeQL` from app 57789. API readback confirmed strict freshness, all earlier required checks, reviewers and no administrator bypass remain intact. The owner retained the existing code-owner policy because the sole owner cannot approve their own PRs. Revisit when another qualified owner is available. [#346](https://github.com/rmednitzer/relay-shell/pull/346). See the [runbook](docs/runbook.md#release-codeql-disposition-and-merge-enforcement). |
 
 ### 2026-12-28 local execution review
 
