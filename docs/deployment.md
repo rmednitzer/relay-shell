@@ -773,6 +773,11 @@ original request ID. A disconnect alone still leaves the call running.
   Check the audit and target state. DELETE closes the whole protocol
   session and can interrupt its other calls. After 404 or a restart,
   initialize a new session. Never replay a mutation on that basis alone.
+- Qualify cancellation with a command that has actually started and a separate
+  call that must continue. Complete any client approval step first. Check the
+  target process, both outcomes and audit records through the intended proxy.
+  Tool discovery or successful DELETE cleanup alone does not qualify cancellation
+  of a running command.
 - To disable, reconcile outstanding work, drain the clients, set the flag
   to `false` and restart. In-memory protocol sessions disappear. Verify
   the new setting and keep timeouts on older clients.

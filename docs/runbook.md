@@ -1507,6 +1507,13 @@ lives where the ledger points: [`BACKLOG.md`](https://github.com/rmednitzer/rela
 (audit-pass register), the ADR, [`CHANGELOG.md`](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md),
 or the dated `audit/` pack.
 
+Record relay implementation, client compatibility and deployment acceptance
+separately. Use the official SDK for protocol behavior
+([ADR 0001](adr/0001-runtime-and-sdk.md)) and qualify each supported client/proxy
+profile. Proposed ADRs and conditional backlog items retain their adoption
+triggers. The automatic rollback gap in A24-T3 concerns deployment recovery;
+command rollback remains deferred under BRK-2.
+
 ### 7.1 Capability
 
 Open:
@@ -1637,9 +1644,13 @@ Review the UI release's `package-lock.json` for dependencies bundled into
 the site and for upstream build tools. The Python audit covers neither set.
 The [Disco client and worker](https://github.com/zensical/ui/tree/v0.0.46/src/assets/javascripts/components/search/client)
 in UI 0.0.46 are already minified. Rebuilding the outer bundles cannot
-identify their internal dependencies. Follow [zensical/ui#359](https://github.com/zensical/ui/issues/359)
-for source and build records. Verify both inputs against the shipped files
-before treating their dependency inventory as complete.
+identify their internal dependencies. Review note (2026-12-29):
+[zensical/ui#359](https://github.com/zensical/ui/issues/359) is closed. The maintainer
+states that Disco has no external runtime dependencies, but declined source
+publication at this time. That statement is not a source or build record bound
+to the two shipped files. The provenance gap remains. Reassess it when matching
+source and build records become available. Verify both inputs against the shipped
+files before treating their dependency inventory as complete.
 
 The site check compares the generated JavaScript files with the SHA-256
 digests in the installed UI wheel's `RECORD`. It checks the bundle and

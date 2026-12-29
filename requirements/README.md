@@ -30,7 +30,7 @@ requirements-audit.txt is a separate complete audit-tool environment, generated
 from requirements-audit.in. Do not install it into the subject environment and
 mistake the resulting mixed environment for either locked profile.
 
-**Not in v0.7.0.** The [audit workflow](../.github/workflows/pip-audit.yml)
+The [audit workflow](../.github/workflows/pip-audit.yml)
 installs the Python 3.14 subject separately from the audit tool and checks
 the Python 3.12 development pins directly. The development locks include
 the runtime pins. Scheduled and manual runs also read the latest public

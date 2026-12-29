@@ -135,6 +135,9 @@ state and client identifiers out of the report.
 memory. Check each operator client separately, including any front end
 that parses or rewrites callbacks.
 
+Qualify a loopback listener and a pasted-URL path separately when the client
+supports both. Record the outcome for each path against the exact client build.
+
 ### 3. Exchange the code → access + refresh tokens
 
 `_issue` mints two bearer tokens:
