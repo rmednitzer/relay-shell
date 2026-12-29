@@ -27,10 +27,10 @@ CI and dependencies, T tests, X documentation.
 
 ## Open findings
 
-Updated on 2026-12-28. The [2026-12-24 audit](audit/2026-12-24-engagement.md)
+Updated on 2026-12-29. The [2026-12-24 audit](audit/2026-12-24-engagement.md)
 covered `36bc25e`. [v0.7.0](https://github.com/rmednitzer/relay-shell/releases/tag/v0.7.0)
 contains the fixes for the high findings. The [unreleased changes](CHANGELOG.md#unreleased)
-address 49 more findings from that pass. Eight A24 items remain open, plus OPS-2.
+address 50 more findings from that pass. Seven A24 items remain open, plus OPS-2.
 
 **Before release**, review maintainer notices for the candidate and latest
 signed release (A24-D16). Check the [AnyIO advisory](docs/release-trust.md#dependency-review-2026-12-28)
