@@ -30,6 +30,7 @@ dependencies = [
   "starlette>=1.11.2,<2",
   "anyio>=4.14.2,<5",
   # Security floors for MCP dependencies when installing the wheel without a lock.
+  "httpx2>=2.18.4,<3",
   "PyJWT>=2.15.0,<3",
   "python-multipart>=0.0.36,<1",
 ]
