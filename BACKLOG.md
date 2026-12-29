@@ -37,6 +37,12 @@ signed release (A24-D16). Check the [AnyIO advisory](docs/release-trust.md#depen
 even if the package scans are clean. The remaining items require client or
 deployment qualification, a dependency fix or an owner decision.
 
+Qualification evidence applies to a named client, proxy or deployment profile and
+version. Trace failures to the component that owns them and record acceptance for
+each profile separately. The [accepted ADRs](docs/adr/README.md) govern relay
+implementation. Deferred capabilities in [runbook §7](docs/runbook.md#7-backlog)
+retain their adoption triggers.
+
 ### High
 
 None since v0.7.0 was published on 2026-12-25.
@@ -55,7 +61,7 @@ None since v0.7.0 was published on 2026-12-25.
 | A24-A8 | OAuth | Automatic lookup of Client ID Metadata Documents remains unsupported. The relay supports [offline import](docs/auth.md#offline-client-import), revocation for new grants, the `scope` challenge and [one issuer per redirect](docs/auth.md#authorization-response-issuer). [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Follow the SDK for client metadata. [Qualify each client](docs/auth.md#qualify-an-oauth-client) on upgrade, including repeated issuer rejection, refresh after restart and [revocation](docs/auth.md#8-revocation). | M | maintainer |
 | A24-D15 | Supply chain | SBOMs still use CycloneDX 1.5 for compatibility `[R]`. The installed component is now the root. Wheel installs check direct dependencies against the wheel. Hook revisions are frozen. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Qualify downstream JSON and XML consumers before changing the release schema. | S | maintainer |
 | A24-D17 | Dependencies | The locks pin `anyio` 4.16.0, the newest version checked on 2026-12-28. An [advisory of 2026-11-19](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) covers it and names no fixed version: a command given as a `PathLike` object runs through the shell. The relay and the server part of the MCP SDK do not start programs through `anyio`. Only the SDK's stdio client does, which the relay does not use `[R]`. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Update when a fixed version exists. Two Ruff rules flag direct use of `anyio.open_process` and `anyio.run_process`. Review indirect use and dependencies separately. | XS | maintainer |
-| A24-T3 | Tests | The upgrade rehearsals retain v0.3.0 and add signed v0.7.0 with hashed, resource-bound grants. [#345](https://github.com/rmednitzer/relay-shell/pull/345) [Edge tests](docs/runbook.md#33-security-sensitive-diffs) now include local TLS. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Qualify live recovery, power loss, a full rebuild, automatic rollback, public TLS and operator clients separately. | L | maintainer |
+| A24-T3 | Tests | The upgrade rehearsals retain v0.3.0 and add signed v0.7.0 with hashed, resource-bound grants. [#345](https://github.com/rmednitzer/relay-shell/pull/345) [Edge tests](docs/runbook.md#33-security-sensitive-diffs) now include local TLS. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Qualify live recovery, power loss, a full rebuild, automatic deployment rollback, public TLS and operator clients separately. [Installer recovery](docs/deployment.md#11c-installer-failure-recovery) does not qualify rollback of a running deployment. Command rollback remains deferred under [ADR 0010](docs/adr/0010-rollback-verify-broker.md). | L | maintainer |
 | A24-X1 | Documentation | The [overview](docs/index.md#released-and-unreleased) links to the tagged guides and marks unreleased changes. Pages still builds only `main`. [#344](https://github.com/rmednitzer/relay-shell/pull/344) | Publish one version per release if readers need it. | M | maintainer |
 | OPS-2 | CI | `pip-audit` has no signal for known or likely exploitation (KEV, EPSS). It already fails on every advisory that its feed lists (A24-D16). | Revisit if the dependency set grows. | S | maintainer |
 
