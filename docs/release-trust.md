@@ -290,7 +290,7 @@ The publishing workflow retains its required approval.
 
 The updated [HTTPX2 maintainer notice](https://github.com/pydantic/httpx2/security/advisories/GHSA-7px4-cqxm-cg2p)
 covers response text decoding before 2.18.4. The v0.8.0 locks contain 2.18.2;
-the unreleased update requires 2.18.4 and its matching HTTPCore2. **Not in v0.8.0.**
+the unreleased update requires 2.18.4 and its matching HTTPCore2. **Included in v0.8.1.**
 The reviewed relay source does not import the HTTP client or MCP client APIs.
 The SDK has an optional HTTP resource implementation that decodes response text;
 the relay registers function resources instead. This source assessment does not
@@ -343,7 +343,7 @@ assessment and its unfixed upstream advisory remain recorded above.
 
 ## SBOM format review — 2026-12-29
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 Future release preparation uses **CycloneDX 1.7 JSON and XML**, the format
 defined by [ECMA-424, second edition (December 2025)](https://ecma-international.org/publications-and-standards/standards/ecma-424/).
@@ -381,7 +381,7 @@ path before adopting future release SBOMs.
 
 ## Local importer and content follow-up — 2026-12-29
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 This private follow-up implements a bounded remediation prototype after the
 format-only change. It follows ADRs 0001, 0002 and 0005: qualify the shipped
@@ -515,7 +515,7 @@ PyPI/GitHub artifacts have been reproduced.
 
 ## Dependency qualification draft · 2026-12-30
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 The private candidate updates AnyIO 4.16.0 to 4.17.0 and MCP 2.4.0 to 2.4.1,
 including its required mcp-types 2.4.1. All other selected versions in the
@@ -571,7 +571,7 @@ execution profile or full BSI conformance claim is added.
 
 ## Local edge follow-up · 2026-12-30
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 Private raw-protocol checks exercise the normal Relay Shell CLI behind cached
 Caddy 2.11.9 on both CPython 3.12.14 and 3.14.10, with AnyIO 4.17.0 and
@@ -627,7 +627,7 @@ checks and authority.
 
 ## Review readiness · 2026-12-30
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 [#353](https://github.com/rmednitzer/relay-shell/pull/353) tracks the dependency
 and artifact-delivery updates, their exact-revision checks and adoption status.
@@ -670,3 +670,82 @@ test step, where the Actions `runner` context is available. The archive regressi
 checks cache exclusion for local builds. Required checks and the nested-archive
 rejection remain intact. The PR records results on the corrected revision;
 all required checks must pass before adoption.
+
+## Merged dependencies and release hold · 2026-12-30
+
+**Included in v0.8.1.**
+
+This records the review before the owner's subsequent
+[release disposition](#owner-release-disposition-2026-12-30), which supersedes
+the metadata-only hold for the qualified upgrade.
+
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) merged as
+`ec721a852d8e890af3996f044d9cd0b5f3742cf7`, with the same tree as the reviewed
+head. Main now pins AnyIO 4.17.0 and MCP/mcp-types 2.4.1 and contains the
+artifact-bound SBOM delivery checks described above. All ten required checks
+passed before merge, and all applicable post-merge push workflows passed.
+The native Python 3.12 and 3.14 coverage jobs each report 97%. Pages deployed
+the merged revision; representative live pages and static assets matched its
+deployment artifact. Earlier local/draft notes remain dated qualification
+history. Published v0.8.0, its tag, packages, SBOMs and attestations are unchanged.
+No live relay deployment is qualified by this merge.
+
+The subsequent public maintainer recheck on 2026-12-30 found:
+
+| Evidence | Observed state | Release implication |
+|---|---|---|
+| [AnyIO 4.17.0 release](https://github.com/agronholm/anyio/releases/tag/4.17.0) | Still the latest release; names the PathLike and socket-mode fixes. Matching-source and bounded behavior evidence is recorded above. | Supports the selected upgrade, not a blanket absence-of-vulnerabilities claim. |
+| [PathLike advisory](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73) | Still lists `>=4.5.0, <=4.16.0`, no patched-version entry and update time 2026-11-19T18:48:35Z. | Retain the discrepancy with the release/source evidence in the applicability review. |
+| [Linked socket advisory](https://github.com/agronholm/anyio/security/advisories/GHSA-rj4j-hmqp-rh3q) | Repository API, public HTML and global advisory API return 404; the complete returned repository advisory list has no entry for it. | Unverified: its complete affected-version range and advisory-specific conditions. A 404 does not establish safety. |
+
+The private offline record binds this main commit and the latest signed
+v0.8.0 release to their exact runtime locks. It validates structurally and
+exits 1 with two holds: one AnyIO assessment for each subject. These are not
+two newly discovered Relay Shell vulnerabilities. A clean package scan or a
+successful PR cannot replace maintainer judgement or clear those holds.
+
+Before a future package release, resolve the conflicting or unavailable
+maintainer evidence, review applicability on the actual candidate and latest
+release, and record the maintainer's dated judgement and next-review date under
+the [independent advisory procedure](runbook.md#independent-advisory-review).
+If evidence remains unresolved, keep `hold`; do not suppress a notice or fill
+in a patched version from inference. A new candidate needs a fresh inventory.
+Package publication and deployment still need their own authority and gates.
+
+A24-D15's CI adoption is complete; other production consumers/profiles remain
+separate qualification work. Keep both direct AnyIO process-launch guards and
+review indirect callers on upgrades. SDK/Codex patches, operator-client
+acceptance and real deployment/recovery targets remain outside these results.
+
+## Owner release disposition · 2026-12-30
+
+The repository owner directed that the release need not wait for the remaining
+AnyIO metadata gap and should be as clean and complete as possible. This
+disposition applies to the qualified AnyIO 4.17.0 candidate, with MCP/mcp-types
+2.4.1 and the reviewed locked server closure. The owner accepts the stated
+metadata uncertainty for this upgrade; it is not an exception for future pins
+or unknown application changes.
+
+The official 4.17.0 release names both fixes. Exact tag/wheel source and bounded
+old/new behavior checks support the selected package, and the reviewed Relay
+and SDK server paths do not call AnyIO's process-launch or mode-setting UNIX
+socket APIs. The earlier latest-release review of AnyIO 4.16.0 remains a
+source-scoped applicability assessment, not a claim that the dependency itself
+is fixed. The new release replaces that selection with 4.17.0.
+
+Unverified: the linked socket advisory's full affected-version range and
+conditions; its public endpoints remain unavailable at this review. The
+PathLike advisory still has a null patched-version field. Neither fact is
+rewritten as a published upstream fix or a clean feed. The dated private
+candidate/latest-release record retains both notices, their actual pins,
+source evidence, the owner's direction and a next-review date. An outcome of
+`reviewed` records this disposition; it does not mean no vulnerability exists.
+Revisit when either notice changes, the candidate/lock inventory changes or
+the review expires. New contradictory evidence requires a fresh disposition.
+
+Both direct AnyIO process-launch guards, package-audit failures and all
+required merge, signed-tag, build, SBOM, attestation and publication gates stay
+intact. No workflow or scanner suppression is introduced. Broader SBOM consumers,
+operator clients and real deployment/recovery profiles remain open qualification
+work under the existing ADRs. SDK/Codex patches are separate. A package release
+does not deploy a running relay, and it cannot replace immutable v0.8.0 assets.

@@ -1,6 +1,6 @@
 # Relay Shell
 
-v0.8.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
+v0.8.1 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
 `mcp>=2.4.1,<3` · Apache-2.0
 
 [Documentation](https://rmednitzer.github.io/relay-shell/) ·
@@ -8,12 +8,11 @@ v0.8.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP 
 [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 This README describes `main`. For a released installation use the
-[v0.8.0 guides](https://github.com/rmednitzer/relay-shell/tree/v0.8.0/docs).
-Before upgrading, compare the [v0.8.0 changes](CHANGELOG.md#080---2026-12-29)
-and the [dependency review](docs/release-trust.md#dependency-review-2026-12-29).
-The unreleased dependency update uses AnyIO 4.17.0 and MCP 2.4.1; see its
-[local qualification](docs/release-trust.md#dependency-qualification-draft-2026-12-30).
-These updates are not in v0.8.0.
+[v0.8.1 guides](https://github.com/rmednitzer/relay-shell/tree/v0.8.1/docs).
+Before upgrading, compare the [v0.8.1 changes](CHANGELOG.md#081---2026-12-30)
+with your installed release. This patch selects AnyIO 4.17.0 and MCP 2.4.1;
+read the [qualification and owner’s advisory disposition](docs/release-trust.md#owner-release-disposition-2026-12-30).
+Historical v0.8.0 packages and release evidence remain unchanged.
 
 `relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
 client a shell on hosts you administer. It runs local commands and scripts, keeps
@@ -311,4 +310,4 @@ the [Code of Conduct](CODE_OF_CONDUCT.md).
 Project code is Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 The source-only Zensical template override additionally retains its upstream
 MIT notice at `docs/.overrides/LICENSE`. The wheel does not ship that override.
-The notice-delivery correction is not in v0.8.0.
+Both package forms include the applicable LICENSE and NOTICE.

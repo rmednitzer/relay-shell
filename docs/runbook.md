@@ -756,10 +756,10 @@ Its sbom job calls `.github/workflows/sbom.yml`, which generates a CycloneDX SBO
 (JSON + XML) for the package's runtime environment and
 attests its build provenance; the final github-release job attaches both files
 when it creates the GitHub release, only after the PyPI publication succeeded.
-<span class="rs-unreleased">Not in v0.8.0</span> Future preparation pins
+**Included in v0.8.1.** Release preparation pins
 CycloneDX 1.7 in both encodings; published v0.8.0 assets retain 1.5. Review
 the [format decision and qualification gaps](release-trust.md#sbom-format-review-2026-12-29)
-before adopting a future release SBOM. Both workflows install their
+before adopting a release SBOM. Both workflows install their
 tooling from the hash-locked `requirements-build.txt` / `requirements-sbom.txt`
 (regeneration in §6.6). B-005 (PyPI publish automation) closed in 0.1.0 with
 `release.yml`.
@@ -1247,7 +1247,7 @@ file in place. Check the published distribution's own provenance separately.
 
 #### Offline importer and content qualification
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
 The [local follow-up](release-trust.md#local-importer-and-content-follow-up-2026-12-29)
 records the maintained private reference build, bounded delivery profiles and
@@ -1294,15 +1294,15 @@ file, changed hash/license/creator, omitted external dependency and unjustified
 completeness as failure cases. Keep the 33-distribution inventory's original
 artifact binding separate from newly generated delivery SBOMs.
 
-#### Delivery profiles in the CI draft
+#### Delivery profiles in CI { #delivery-profiles-in-the-ci-draft }
 
-This section describes the unreleased CI path.
-[#353](https://github.com/rmednitzer/relay-shell/pull/353) records adoption
+This section describes the artifact-bound release path.
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) records its adoption
 and hosted checks; published v0.8.0 remains unchanged.
 
-<span class="rs-unreleased">Not in v0.8.0</span>
+**Included in v0.8.1.**
 
-The [local CI draft](release-trust.md#local-ci-adoption-draft) uses the release
+The [qualified CI path](release-trust.md#local-ci-adoption-draft) uses the release
 build artifact directly. Do not rebuild its wheel and describe the second build
 as the published one. Run `tests/test_sbom_profiles.py` with the locked SBOM tool,
 a clean no-extra runtime and the exact distribution directory. The dedicated
@@ -1315,7 +1315,7 @@ Expect the runtime pair, two delivery pairs, two file censuses and one receipt
 for an opted-in source tree. Verify all eight output digests in the receipt and
 both artifact digests. Check that the signed source, release build artifact,
 runtime wheel reference and receipt agree before approving publication. The
-separate attestation job covers the nine new bytes; conversion cannot inherit
+separate attestation job covers the nine files; conversion cannot inherit
 an older file's attestation. Keep the existing two-file historical path for
 source trees that predate the helper, and never replace published v0.8.0 assets.
 
@@ -1407,7 +1407,7 @@ immediately after checkout. `scripts/rehearse_release.py` archives the
 committed source into a disposable directory and executes the named release
 install/build/distribution-check and SBOM preparation/generation shell steps
 verbatim. It uses Python 3.14 and the same workflow-revision tooling locks.
-For the new delivery profiles (not in v0.8.0), it stages the trusted helper
+For the new delivery profiles (included in v0.8.1), it stages the trusted helper
 and supplies the exact wheel and source archive already built, verifies their
 hashes are unchanged and refuses an unexpected SBOM rebuild. It retains all
 nine SBOM outputs alongside both distributions; missing or extra outputs fail
