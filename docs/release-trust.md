@@ -665,7 +665,8 @@ The first hosted run found two integration gaps: the rehearsal controller did
 not model the release artifact/helper handoff, and a post-test source build
 included a compressed Hypothesis cache. The follow-up supplies the exact
 built distributions and trusted helper, checks and retains the complete nine-file
-set, and keeps generated caches outside CI builds. The archive regression also
+set, and keeps generated caches outside CI builds. Cache storage is set on the
+test step, where the Actions `runner` context is available. The archive regression also
 checks cache exclusion for local builds. Required checks and the nested-archive
 rejection remain intact. The PR records results on the corrected revision;
 all required checks must pass before adoption.
