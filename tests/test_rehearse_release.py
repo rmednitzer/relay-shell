@@ -19,9 +19,9 @@ driver = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(driver)
 
 
-@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize(("profiles", "locked"), [(False, False), (False, True), (True, True)])
 def test_actual_runtime_install_uses_supplied_build_and_staged_helper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles: bool, locked: bool
 ) -> None:
     checkout, tooling = tmp_path / "source", tmp_path / "tooling"
     (checkout / "dist").mkdir(parents=True)
@@ -29,7 +29,8 @@ def test_actual_runtime_install_uses_supplied_build_and_staged_helper(
     for name in ("fixture.whl", "fixture.tar.gz"):
         (checkout / "dist" / name).write_bytes(b"synthetic distribution")
     (checkout / "requirements").mkdir()
-    (checkout / "requirements/runtime-py3.14.txt").write_text("# fixture\n")
+    if locked:
+        (checkout / "requirements/runtime-py3.14.txt").write_text("# fixture\n")
     if profiles:
         (checkout / "scripts").mkdir()
         (checkout / "scripts/sbom_profiles.py").write_text("# reviewed helper fixture\n")
@@ -68,11 +69,13 @@ def test_actual_runtime_install_uses_supplied_build_and_staged_helper(
         actual_step(workflow, job, name, cwd, supplied)
 
     monkeypatch.setattr(driver, "workflow_step", step)
-    driver.prepare_sbom(checkout, tooling, env)
+    assert driver.prepare_sbom(checkout, tooling, env) is locked
     calls = [json.loads(line) for line in commands.read_text().splitlines()]
     assert not (checkout / ".sbom-builder").exists()
     assert not any("build" in call for call in calls)
-    assert any(".sbom-dist/fixture.whl" in call for call in calls)
+    assert any(".sbom-dist/fixture.whl" in call for call in calls) is locked
+    if not locked:
+        assert ["-m", "pip", "install", "-c", "requirements.txt", "."] in calls
     assert (checkout / ".sbom-dist/fixture.whl").read_bytes() == b"synthetic distribution"
 
 

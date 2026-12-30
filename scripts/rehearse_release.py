@@ -52,7 +52,7 @@ def inventory(root: Path) -> dict[str, str]:
     }
 
 
-def prepare_sbom(checkout: Path, tooling: Path, env: dict[str, str]) -> None:
+def prepare_sbom(checkout: Path, tooling: Path, env: dict[str, str]) -> bool:
     """Model the release caller's artifact handoff without a GitHub download."""
     shutil.copytree(checkout / "dist", checkout / ".sbom-dist")
     helper = checkout / "scripts/sbom_profiles.py"
@@ -72,6 +72,7 @@ def prepare_sbom(checkout: Path, tooling: Path, env: dict[str, str]) -> None:
     for path in (checkout / "dist").iterdir():
         if digest(path) != digest(checkout / ".sbom-dist" / path.name):
             raise ValueError("rehearsal SBOM inputs differ from release build")
+    return (checkout / "requirements/runtime-py3.14.txt").is_file()
 
 
 def sbom_files(checkout: Path, version: str) -> list[Path]:
@@ -141,7 +142,7 @@ def rehearse(python: str, output: Path) -> None:
             "Check distributions",
         ):
             workflow_step("release.yml", "build", name, checkout, env)
-        prepare_sbom(checkout, tooling, env)
+        build_artifacts_reused = prepare_sbom(checkout, tooling, env)
 
         runtime = checkout / ".sbom-venv"
         sbom_path = checkout / f"relay-shell-v{version}.cdx.json"
@@ -223,7 +224,7 @@ def rehearse(python: str, output: Path) -> None:
             "complete_restore_identical": True,
             "restored_dependency_check": "passed",
             "restored_application_import": "passed",
-            "release_build_artifacts_reused": True,
+            "release_build_artifacts_reused": build_artifacts_reused,
             "scope": (
                 "disposable package environments; no tag admission, signing, "
                 "publication or service deployment"

@@ -1410,7 +1410,9 @@ nine SBOM outputs alongside both distributions; missing or extra outputs fail
 the rehearsal. Historical checkouts without delivery profiles retain the
 explicit runtime JSON/XML pair.
 The receipt's `bootstrap_pip` records the pip version checked in the build
-and SBOM environments against the generated inventory.
+and SBOM environments against the generated inventory. The receipt reports
+`release_build_artifacts_reused` only for the locked wheel-install path;
+historical source installs report `false`. Neither path qualifies a live deployment.
 The release and CI workflows keep Hypothesis storage under the runner temporary
 directory so pre-build test runs cannot add generated caches to the source
 distribution. The source build also excludes the local `.hypothesis/` cache.
