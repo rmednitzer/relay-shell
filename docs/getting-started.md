@@ -29,11 +29,11 @@ The commands use Ubuntu 24.04 and CPython 3.12. On Ubuntu 26.04, use `python3.14
 `requirements/development-py3.14.txt` instead.
 
 `git clone` gives you the `main` branch, which can have changes that no release
-contains yet. To run the release, add `git checkout v0.8.0` after the first line. Read the
+contains yet. To run the release, add `git checkout v0.8.1` after the first line. Read the
 [changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md) before you choose.
 
-The release locks use `python-dotenv` 1.2.5. Review the
-[dependency assessment](release-trust.md#dependency-review-2026-12-29) before upgrading.
+The release locks use AnyIO 4.17.0 and MCP/mcp-types 2.4.1. Review the
+[dependency assessment and advisory disposition](release-trust.md#owner-release-disposition-2026-12-30) before upgrading.
 Record `git rev-parse HEAD` in the checkout used to install the package.
 The package version alone cannot identify an unreleased checkout.
 

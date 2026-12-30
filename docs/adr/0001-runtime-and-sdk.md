@@ -144,3 +144,23 @@ records bounds, cancellation, advisories and limits. Relay still launches local
 programs through its asyncio helpers, and Ruff still flags direct AnyIO process
 launch. The SDK and Codex client work remains separate. These private changes
 do not alter v0.8.0, a live deployment or a published compatibility claim.
+
+## Dependency adoption note · 2026-12-30
+
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) merged the qualified
+MCP/mcp-types 2.4.1 and AnyIO 4.17.0 update as
+`ec721a852d8e890af3996f044d9cd0b5f3742cf7`. The earlier draft note remains
+historical. The runtime, SDK ownership and asyncio execution decisions stand;
+SDK and Codex client patches are separate. Main adoption and successful CI
+do not clear the [AnyIO package-release hold](../release-trust.md#merged-dependencies-and-release-hold-2026-12-30)
+or change published v0.8.0 or a running deployment.
+
+## Release disposition note · 2026-12-30
+
+The owner accepted the remaining advisory metadata uncertainty for the
+qualified AnyIO 4.17.0 upgrade and directed release preparation to proceed.
+The [dated disposition](../release-trust.md#owner-release-disposition-2026-12-30)
+supersedes the preceding metadata hold for this candidate. Accepted runtime
+and execution decisions, reviewed caller scope and future upgrade checks
+remain unchanged. The package patch version is 0.8.1; no SDK/Codex source
+patch or live relay deployment is included.

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-30
+
 ### Security
 
 - Qualify AnyIO 4.17.0 and MCP 2.4.1 with the required matching
@@ -13,13 +15,13 @@ All notable changes to this project are documented here. The format follows
   and development locks without other version changes. AnyIO fixes PathLike
   process launch and worker cancellation; MCP bounds modern JSON decoding,
   elicitation lists and formatted SDK logs. Keep the AnyIO launch guard and
-  independent maintainer-advisory review (A24-D17/D16). Not in v0.8.0.
+  independent maintainer-advisory review (A24-D17/D16).
 
 - Require HTTPX2 2.18.4 and update its matching HTTPCore2 in both locked
   profiles. This fixes [GHSA-7px4-cqxm-cg2p](https://github.com/pydantic/httpx2/security/advisories/GHSA-7px4-cqxm-cg2p),
   which affects response text decoding in the dependency. The source-qualified
   relay server does not use that decoding path. Separate HTTP client users
-  need their own applicability review. This is not included in v0.8.0.
+  need their own applicability review.
 
 ### Tests
 
@@ -46,6 +48,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Documentation
 
+- Reconcile the merged dependency/SBOM adoption with the remaining AnyIO
+  review. Record the owner’s decision to proceed with qualified 4.17.0,
+  retaining unresolved advisory metadata and the separate deployment boundary.
+
 - Record private A24-D15 remediation: reviewed creator declarations, actual
   compilation time, separate wheel/source delivery profiles and maintained
   reference-reader tests. Distinguish declared dependency coverage from unknown
@@ -69,6 +75,10 @@ All notable changes to this project are documented here. The format follows
   second edition) using the existing locked tooling. Preserve published
   v0.8.0 assets. Document the remaining consumer and content qualification
   under A24-D15; schema validation does not establish BSI conformance.
+
+The release follows ADRs [0001](docs/adr/0001-runtime-and-sdk.md) and
+[0005](docs/adr/0005-codebase-validation.md). The [dated AnyIO disposition](docs/release-trust.md#owner-release-disposition-2026-12-30)
+retains the upstream metadata limitations and the owner’s bounded decision.
 
 ## [0.8.0] - 2026-12-29
 
@@ -2806,7 +2816,9 @@ Decisions in this release:
   bundled logrotate config drops and restores the append-only attribute
   across rotation. See `docs/deployment.md` §6.
 
-[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/rmednitzer/relay-shell/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/rmednitzer/relay-shell/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/rmednitzer/relay-shell/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rmednitzer/relay-shell/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rmednitzer/relay-shell/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/rmednitzer/relay-shell/compare/v0.5.2...v0.5.3

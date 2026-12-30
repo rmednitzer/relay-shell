@@ -61,9 +61,9 @@ Use a trusted, reviewed checkout on a qualified host. Do not
 install v0.6.0 or older: their locks pin versions with published security advisories
 ([changelog](https://github.com/rmednitzer/relay-shell/blob/main/CHANGELOG.md)).
 
-The dependency locks of v0.8.0 use `python-dotenv` 1.2.5. Read the
-[dependency review](release-trust.md#dependency-review-2026-12-29), including
-the source-qualified assessment of the open AnyIO advisory. Record the approved commit and the matching profile
+The dependency locks of v0.8.1 use AnyIO 4.17.0 and MCP/mcp-types 2.4.1. Read the
+[dependency qualification and advisory disposition](release-trust.md#owner-release-disposition-2026-12-30), including
+the source-qualified scope and remaining upstream metadata limitations. Record the approved commit and the matching profile
 before stopping the service. Check the effective settings in a protected
 environment if the service reads a `.env` file.
 

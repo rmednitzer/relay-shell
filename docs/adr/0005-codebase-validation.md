@@ -480,3 +480,29 @@ publication. SC-SBOM requires fresh hashes and a changed installed-wheel
 reference to fail before outputs are staged. Local qualification does not
 replace Ubuntu runner/recovery checks, hosted artifact transfer, attestation
 or deployment gates. See the [dated evidence and limits](../release-trust.md#dependency-qualification-draft-2026-12-30).
+
+## Merged validation outcome · 2026-12-30
+
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) passed all ten required
+checks on its final head. Its tree is identical to merged main
+`ec721a852d8e890af3996f044d9cd0b5f3742cf7`. Both native post-merge Python jobs
+report 97% coverage. Selected SBOM delivery, append-only and seccomp tests ran
+without skips; this is not a claim that the full suite has no skips.
+The package/installer and both signed upgrade/rollback baselines passed.
+The main-only documentation workflow deployed the merged revision to Pages.
+
+These results qualify the stated source and runner profiles. They do not
+establish an operator client's compatibility or a running relay's identity.
+The current-main advisory record retains two AnyIO holds across candidate
+and latest release. [Release review](../release-trust.md#merged-dependencies-and-release-hold-2026-12-30)
+remains separate from merge checks. No accepted ADR decision changes.
+
+## Owner disposition follow-up · 2026-12-30
+
+After the preceding review, the owner directed preparation to proceed with
+the qualified AnyIO fix and the remaining metadata uncertainty documented.
+The [release disposition](../release-trust.md#owner-release-disposition-2026-12-30)
+records that bounded decision without changing upstream facts or the checker.
+Rebind the private review to the actual release-preparation commit and retain
+the next-review date. The v0.8.1 wheel/source build and delivery inventories
+need fresh artifact hashes; v0.8.0 fixture hashes cannot identify them.
