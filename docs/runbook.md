@@ -1403,6 +1403,12 @@ immediately after checkout. `scripts/rehearse_release.py` archives the
 committed source into a disposable directory and executes the named release
 install/build/distribution-check and SBOM preparation/generation shell steps
 verbatim. It uses Python 3.14 and the same workflow-revision tooling locks.
+For the new delivery profiles (not in v0.8.0), it stages the trusted helper
+and supplies the exact wheel and source archive already built, verifies their
+hashes are unchanged and refuses an unexpected SBOM rebuild. It retains all
+nine SBOM outputs alongside both distributions; missing or extra outputs fail
+the rehearsal. Historical checkouts without delivery profiles retain the
+explicit runtime JSON/XML pair.
 The receipt's `bootstrap_pip` records the pip version checked in the build
 and SBOM environments against the generated inventory.
 The release workflow keeps Hypothesis storage under the runner temporary directory

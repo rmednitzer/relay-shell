@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Tests
 
+- Rehearse the release-to-SBOM handoff with the exact wheel and source archive
+  already built, stage the trusted helper and retain all nine SBOM outputs.
+  Reject missing or unexpected outputs instead of rebuilding release inputs.
+
 - Record private qualification of the real Relay Shell CLI behind Caddy 2.11.9
   with the updated dependency profiles: abrupt transport loss, modern parsing,
   legacy grant isolation/cancellation, header rejection, audit/log protection
