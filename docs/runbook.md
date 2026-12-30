@@ -1296,6 +1296,10 @@ artifact binding separate from newly generated delivery SBOMs.
 
 #### Delivery profiles in the CI draft
 
+This section describes the unreleased CI path.
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) records adoption
+and hosted checks; published v0.8.0 remains unchanged.
+
 <span class="rs-unreleased">Not in v0.8.0</span>
 
 The [local CI draft](release-trust.md#local-ci-adoption-draft) uses the release

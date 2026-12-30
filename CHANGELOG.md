@@ -56,8 +56,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Draft A24-D15 CI adoption: use the exact release build artifacts for delivery
-  SBOMs and censuses, retain creator/time and explicit coverage assertions, and
+- Adopt A24-D15 CI validation for future releases: use the exact release build
+  artifacts for delivery SBOMs and censuses, retain creator/time and explicit coverage assertions, and
   gate PyPI publication on SBOM checks and attestation. Keep historical release
   assets unchanged and the reference reader outside CI dependencies.
 

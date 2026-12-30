@@ -629,12 +629,11 @@ checks and authority.
 
 <span class="rs-unreleased">Not in v0.8.0</span>
 
-The dependency and artifact-delivery updates are under review in
-[#353](https://github.com/rmednitzer/relay-shell/pull/353), pending all
-actual-revision checks.
-That assessment is separate from permission to publish a package or accept a
-production deployment. The local records above remain dated evidence; their
-private logs, synthetic stores and diagnostic harnesses are not PR contents.
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) tracks the dependency
+and artifact-delivery updates, their exact-revision checks and adoption status.
+Merge, package publication and production deployment require separate authority.
+The local records above remain dated evidence; their private logs, synthetic
+stores and diagnostic harnesses are not PR contents.
 
 The socket advisory hold now has direct implementation evidence. The exact
 4.16.0 and 4.17.0 socket source files installed from the locked wheels match
@@ -668,4 +667,5 @@ included a compressed Hypothesis cache. The follow-up supplies the exact
 built distributions and trusted helper, checks and retains the complete nine-file
 set, and keeps generated caches outside CI builds. The archive regression also
 checks cache exclusion for local builds. Required checks and the nested-archive
-rejection remain intact; adoption awaits the corrected revision's results.
+rejection remain intact. The PR records results on the corrected revision;
+all required checks must pass before adoption.
