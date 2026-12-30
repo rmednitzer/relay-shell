@@ -101,12 +101,33 @@ jobs:
 
       - name: Test (pytest with coverage)
         env:
+          # runner is available here, after the job has been assigned a host.
+          HYPOTHESIS_STORAGE_DIRECTORY: ${{ runner.temp }}/ci-hypothesis
           COVERAGE_PROCESS_START: ${{ github.workspace }}/pyproject.toml
         run: |
           coverage erase
           coverage run -m pytest -q
           coverage combine
           coverage report
+
+      - name: Qualify SBOM delivery profiles with the locked tool
+        if: matrix.python-version == '3.14'
+        env:
+          RELAY_SBOM_TOOL_PYTHON: ${{ runner.temp }}/sbom-tool/bin/python
+          RELAY_SBOM_RUNTIME_PYTHON: ${{ runner.temp }}/sbom-runtime/bin/python
+          RELAY_SBOM_DISTRIBUTIONS: ${{ runner.temp }}/sbom-dist
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/sbom-tool"
+          "$RELAY_SBOM_TOOL_PYTHON" -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r requirements-bootstrap.txt
+          "$RELAY_SBOM_TOOL_PYTHON" -m pip install --only-binary=:all: --require-hashes -r requirements-sbom.txt
+          python -m build --no-isolation --outdir "$RELAY_SBOM_DISTRIBUTIONS"
+          python -m venv "$RUNNER_TEMP/sbom-runtime"
+          "$RELAY_SBOM_RUNTIME_PYTHON" -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r requirements-bootstrap.txt
+          "$RELAY_SBOM_RUNTIME_PYTHON" -m pip install --only-binary=:all: --require-hashes -r requirements/runtime-py3.14.txt
+          "$RELAY_SBOM_RUNTIME_PYTHON" -m pip install --no-index --no-deps "$RELAY_SBOM_DISTRIBUTIONS/"*.whl
+          "$RELAY_SBOM_RUNTIME_PYTHON" -m pip check
+          pytest -q tests/test_sbom_profiles.py
 
       # A24-T2: use the disposable, read-only hosted job. Check actual
       # passes because pytest can exit successfully after two skips.

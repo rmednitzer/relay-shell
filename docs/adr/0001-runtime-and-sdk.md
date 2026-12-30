@@ -128,3 +128,19 @@ The lack of user login on the authorization route remains material for a
 public client. Review the [residual risk](../auth.md#residual-approval-gates-the-client-not-each-authorization)
 and the edge allowlist before admitting a client. Restoring older code does
 not revoke credentials already issued.
+
+## Dependency qualification draft · 2026-12-30
+
+The private draft deliberately moves MCP 2.4.0 to 2.4.1 and its supported floor
+to `mcp>=2.4.1,<3`, with the SDK's exact `mcp-types==2.4.1` dependency. AnyIO
+moves from 4.16.0 to 4.17.0, with floor `>=4.17.0,<5`. No other selected lock
+version changes. The accepted runtime, execution and SSH decisions above stand.
+Matching SDK source and signatures retain registration, transport, Context and
+the nine OAuth provider methods. Callback selection and client authentication
+are byte-identical to 2.4.0; this is not a remedy for separate client defects.
+
+The [dated qualification](../release-trust.md#dependency-qualification-draft-2026-12-30)
+records bounds, cancellation, advisories and limits. Relay still launches local
+programs through its asyncio helpers, and Ruff still flags direct AnyIO process
+launch. The SDK and Codex client work remains separate. These private changes
+do not alter v0.8.0, a live deployment or a published compatibility claim.

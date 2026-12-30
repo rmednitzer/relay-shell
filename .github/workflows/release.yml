@@ -18,10 +18,11 @@ name: release
 #                   id-token / attestations permissions never share a job
 #                   with third-party package installs (A14-D7).
 #   4. sbom       - calls sbom.yml after verify and build passed: a read-only
-#                   job generates the runtime CycloneDX SBOM, a separate job
-#                   that installs nothing attests it
+#                   job uses the exact build artifacts for runtime and delivery
+#                   SBOMs; a separate job that installs nothing attests them
 #   5. publish    - downloads the dist artifact and uploads to PyPI via
-#                   OIDC, gated on the `pypi` environment so a human can
+#                   OIDC, only after build and SBOM attestation succeed, and
+#                   gated on the `pypi` environment so a human can
 #                   require an approval click before the release goes live
 #   6. github-release - contents: write, installs nothing. Creates the immutable
 #                   GitHub release with the SBOM assets in one request, and only
@@ -267,7 +268,7 @@ jobs:
 
   publish:
     name: Publish to PyPI (OIDC)
-    needs: [verify, build, attest]
+    needs: [verify, build, attest, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -311,6 +312,7 @@ jobs:
     uses: ./.github/workflows/sbom.yml
     with:
       tag: ${{ needs.verify.outputs.tag }}
+      distributions-artifact: dist-${{ needs.verify.outputs.version }}
 
   github-release:
     name: Create the immutable GitHub release
@@ -346,9 +348,17 @@ jobs:
             echo "::notice::Release $TAG already exists; not mutating release assets"
             exit 0
           fi
-          gh release create "$TAG" \
-            "sbom/relay-shell-${TAG}.cdx.json" \
-            "sbom/relay-shell-${TAG}.cdx.xml" \
+          assets=("sbom/relay-shell-${TAG}.cdx.json" "sbom/relay-shell-${TAG}.cdx.xml")
+          if [ -f "sbom/relay-shell-${TAG}.sbom-receipt.json" ]; then
+            assets+=("sbom/relay-shell-${TAG}.wheel.cdx.json"
+                     "sbom/relay-shell-${TAG}.wheel.cdx.xml"
+                     "sbom/relay-shell-${TAG}.source.cdx.json"
+                     "sbom/relay-shell-${TAG}.source.cdx.xml"
+                     "sbom/relay-shell-${TAG}.wheel.files.json"
+                     "sbom/relay-shell-${TAG}.source.files.json"
+                     "sbom/relay-shell-${TAG}.sbom-receipt.json")
+          fi
+          gh release create "$TAG" "${assets[@]}" \
             --repo "$REPO" \
             --verify-tag \
             --title "$TAG" \

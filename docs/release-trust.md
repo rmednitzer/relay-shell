@@ -366,7 +366,7 @@ inventory and dependency graph as a 1.5 control generated from the same
 candidate wheel and environment. These checks cover one candidate, not every
 future build or a downstream importer.
 
-**A24-D15 remains open.** No downstream consumer build has been qualified.
+**At this format review, A24-D15 remained open.** No downstream consumer build had been qualified.
 The reproducible output also lacks an explicit SBOM creator and compilation
 timestamp required by BSI section 5.2.1. Component attribution, delivered-file
 coverage and hashes, and dependency completeness need their own assessment
@@ -378,6 +378,121 @@ Published v0.8.0 assets retain their attested CycloneDX 1.5 bytes. This source
 change neither replaces those files nor publishes a package release. A consumer
 that only accepts 1.5 needs qualification or a separately reviewed compatibility
 path before adopting future release SBOMs.
+
+## Local importer and content follow-up — 2026-12-29
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+This private follow-up implements a bounded remediation prototype after the
+format-only change. It follows ADRs 0001, 0002 and 0005: qualify the shipped
+packages and their declared dependency profiles, without turning a Python
+package inventory into a promise about the host or arbitrary operator commands.
+The local CI draft below adopts this evidence. Runtime behavior, the MCP SDK
+and Codex implementation are unchanged.
+
+### Maintained reference reader
+
+The original CycloneDX CLI 0.33.1 binary named .NET 10.0.10. A private Linux x64
+build uses the same pinned source commit
+`b3cfa4b0edc356dad07e0b6e7ab6da0a94af0246`, vendor SDK 10.0.405 and runtime
+10.0.16. Its only dependency edit moves `System.Security.Cryptography.Xml`
+from 10.0.10 to 10.0.16. It is labeled `0.33.1-local.d15.1`, not an official
+upstream release. The source patch, resolved NuGet lock, runtime configuration,
+binary hashes and build/audit receipts are retained privately. The transitive
+NuGet advisory check reported no findings at the check time; that is not a
+claim that every possible parsing path is free of defects.
+
+The maintained build passes explicit-version JSON/XML validation and round trips
+for the frozen candidate 1.7 inventory, published v0.8.0 1.5 controls, synthetic
+fields, attributed inventory and both delivery profiles. Populated identities,
+versions, package URLs, hashes, licenses, creator/time fields, dependency edges,
+compositions and BSI properties survive. The comparison ignores array order,
+retains multiplicity and records the optional `$schema` locator and schema-valid
+empty arrays added by XML serialization. Negative controls detect actual loss.
+Converted 1.7 outputs independently pass the released 1.7.2 schemas.
+
+Malformed JSON, a wrong XML namespace and an external-entity input are refused.
+A schema-valid dangling reference still passes the schema check and fails the
+independent content check. These tests run with an unshared network namespace,
+no private workspace mounted and no Internet syscalls observed. This qualifies
+one private reference build and the exercised fields, not every CycloneDX
+feature or an operator's production importer. No reader dependency is added to
+Relay Shell.
+
+### Attribution, delivery and licenses
+
+| Assessment object | Local remediation and boundary |
+| --- | --- |
+| Existing 33-distribution inventory | Add the actual UTC compilation event and project SBOM creator. Match all 33 names/versions to installed metadata; use declared author/maintainer email addresses or the declared project/source URL. Preserve the original artifact reference and graph. These are reviewed declarations, not authenticated legal identities. Coverage remains explicitly incomplete for this environment inventory. |
+| Wheel delivery | Census every regular file and represent every delivered executable Python file. Record archive/member SHA-512, file identity, archive timestamps and BSI classifications. Deliver both LICENSE and NOTICE; the original wheel omitted NOTICE. The reviewed distribution-license conclusion is Apache-2.0. |
+| Source delivery | Census every regular file and represent interpreted Python, Shell, JavaScript and Jinja code, including files without an executable mode bit. Attribute the adapted Zensical UI 0.0.46 partial and retain its exact MIT notice at `docs/.overrides/LICENSE`. The project declaration remains Apache-2.0; the delivery's reviewed combined license obligations are Apache-2.0 AND MIT. The wheel does not contain this template. |
+| First external package dependencies | Check all ten active no-extra `Requires-Dist` entries against the qualified package versions. Identify CPython 3.14.10 and, for the source build, the locked Hatchling 1.33.0 backend. Stop recursion at this delivery boundary. Do not silently add an inactive development extra or claim that separately installed libraries are shipped inside the archive. |
+| Completeness | Complete file census, mandatory code-component coverage and declared package dependency coverage are checked separately. Assembly coverage is marked complete for the modeled delivery components. Overall dependency enumeration remains `unknown`: per-file dynamic commands and optional helper/deployment profiles are not qualified here. Missing dependency evidence is never encoded as an empty leaf or an unjustified `complete` assertion. |
+
+File versions without a separately assigned identifier use the archive member's
+modification timestamp, following BSI 5.2.2. Hatchling's reproducible packaging
+time is labeled as such; it is not a source-authoring time. The CPython version
+is the measured qualified profile, with the upstream `>=3.12` requirement
+retained. It is not an invented minimum patch version. Non-executable data,
+configuration and license text remain in the full census without fabricated
+file-level creator or license assignments.
+
+The [BSI property taxonomy v0.1.2](https://github.com/BSI-Bund/tr-03183-cyclonedx-property-taxonomy)
+uses `executable` / `non-executable`, `archive` / `no archive`, and
+`structured` / `unstructured`. Boolean strings are invalid vocabulary values.
+The prototype uses the released CycloneDX schema, not the illustrative mapping
+tables as a substitute. Its effective-license conclusions record the reviewed
+basis and preserve the applicable notice text; they are not legal certification.
+
+Independent checks reject missing components, changed file/manifest hashes,
+unreviewed creators or licenses, invalid classifications, omitted external
+dependencies, dangling references and false completeness assertions. Package
+build tests inspect the actual wheel and source archive and compare notice bytes.
+
+**A24-D15 has a private CI adoption draft; broader consumer/profile
+qualification and public adoption remain separate.** The artifact-bound local remediation does not claim complete
+BSI conformance, qualify every source helper's execution dependencies or qualify
+a different importer build. Rebuild and reassess after input/tool changes.
+Publication requires separate authority. Keep byte-bound attestations specific
+to the new SBOM envelopes. Published v0.8.0 assets and the public workflow remain
+unchanged; local candidates sharing its project version are unpublished test
+builds, never replacement release assets.
+
+### Local CI adoption draft
+
+The release caller passes the existing build job's wheel/source artifact to the
+read-only SBOM job. The runtime install and all delivery hashes use those exact
+files. A manual recovery without that artifact builds locally; a signed source
+tree predating `scripts/sbom_profiles.py` retains the historical two-file path.
+The helper and tooling locks come from the workflow revision by SHA. Source
+metadata is data, never authority to run code in the attestation job.
+
+For opted-in trees, `scripts/sbom_profiles.py` prepares nine files: the runtime
+inventory pair, wheel and source delivery pairs, two full census sidecars and a
+receipt with input/output hashes and compilation time. All checks finish in
+runner temporary storage before those names reach the uploader. The existing
+attestation job covers the new bytes without installing packages. The release
+creation job selects the complete fixed asset set; an existing release is left
+alone. PyPI publication now depends on successful SBOM generation and attestation
+as well as package build provenance and its existing environment approval.
+
+The locked Python model 11.14.0 omits compositions and adds empty external
+dependency leaves during ordinary serialization. A bounded adapter retains the
+explicit graph and composition assertions. The check reads those fields back
+from the actual XML, validates both released schemas and compares every populated
+field. It never treats a missing external dependency node as a known empty leaf.
+A lost or changed assertion stops the job. The .NET reference reader stays a
+local qualification tool; CI acquires no .NET or NuGet dependency.
+
+The read-only Python 3.14 check uses the existing hashed SBOM/runtime locks in
+separate environments, executes the normal generation step and exercises failure
+before upload. Ordinary policy tests also run on Python 3.12. This release SBOM
+profile describes the actual Python 3.14 runtime, not a second 3.12 installation.
+No action permissions, trusted signing identities or release version change.
+If adopted, the extra acquisitions contact the existing PyPI and GitHub services
+with public package/source identifiers. The helper sends no SBOM or private
+source to an external analysis service. These are local workflow drafts, not a
+remote CI run, release or Pages deployment.
 
 ## Policy
 
@@ -397,3 +512,161 @@ path before adopting future release SBOMs.
 
 This policy is scoped to release provenance, not a claim that existing
 PyPI/GitHub artifacts have been reproduced.
+
+## Dependency qualification draft · 2026-12-30
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+The private candidate updates AnyIO 4.16.0 to 4.17.0 and MCP 2.4.0 to 2.4.1,
+including its required mcp-types 2.4.1. All other selected versions in the
+four runtime/development locks remain unchanged. Package floors move to
+`anyio>=4.17.0,<5` and `mcp>=2.4.1,<3`. This is a local dependency draft;
+published v0.8.0 packages, tags, SBOMs and attestations remain unchanged.
+
+- The [AnyIO release](https://github.com/agronholm/anyio/releases/tag/4.17.0)
+  names the PathLike process-launch fix. Matching asyncio and Trio source
+  treats a PathLike command as one executable. A bounded literal filename
+  check distinguishes asyncio 4.16.0 and 4.17.0. Relay and reviewed SDK server
+  paths do not launch programs through AnyIO; the two Ruff guards remain.
+- The [PathLike advisory](https://github.com/agronholm/anyio/security/advisories/GHSA-g36m-r6gw-cj73)
+  still lists affected versions through 4.16.0 and "Patched versions: None"
+  at this review. Release/source evidence differs from the patch metadata.
+  Reconcile this before a future release; an empty package feed cannot
+  resolve the discrepancy.
+- AnyIO's release also reports a UNIX-socket permission race fix. Matching
+  source sets Linux socket mode before bind and uses `follow_symlinks=False`
+  afterward. A bounded Linux check retains the requested mode under a
+  restrictive umask. Unverified: the linked
+  [socket advisory](https://github.com/agronholm/anyio/security/advisories/GHSA-rj4j-hmqp-rh3q)
+  returned HTTP 404, leaving its full affected-version range unavailable.
+  No deployed exposure is inferred. Recheck before tagging.
+- The [MCP release](https://github.com/modelcontextprotocol/python-sdk/releases/tag/v2.4.1)
+  and matching source bound modern JSON decoding, elicitation multi-select
+  lists at 1,000 values and formatted SDK messages at 4,096 characters.
+  Synthetic tests check valid/invalid boundaries, recoverable request IDs,
+  rejection before tool dispatch, continued service and both logging handlers.
+  Native cancellation checks retain worker capacity until the thread finishes,
+  with and without abandonment. Six checks fail against the old dependency
+  control and pass against the candidate. Callback selection and client
+  authentication are byte-identical; separate client work stays separate.
+
+Both dependencies remain MIT-licensed, self-hostable libraries with no added
+runtime endpoint or service. Package acquisition and the existing audit service
+use public names and versions at PyPI; private source, evidence and credentials
+are not submitted. Technical fit is the existing SDK/async interface. These
+updates do not improve vendor control or jurisdiction: the official MCP project
+includes US-controlled maintainers. No new hosted control plane is adopted.
+Open source, package hashes and the pinned interface support replacement,
+but it would require a separately qualified protocol implementation.
+
+A24-D15 must be regenerated from these candidate bytes. Retain the source-only
+MIT attribution, wheel/source notices, artifact-bound receipt and all populated
+XML values. The maintained reference reader stays outside CI; assembly coverage
+and declared package dependencies remain distinct from unknown dynamic/helper
+coverage. Reusing the previous 33-distribution inventory cannot qualify changed
+packages or delivered files. The private local record carries exact suite,
+schema, content and importer results. Ubuntu runner/recovery, hosted artifact/
+OIDC and deployment acceptance remain separate. No SDK/Codex client, Trio
+execution profile or full BSI conformance claim is added.
+
+## Local edge follow-up · 2026-12-30
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+Private raw-protocol checks exercise the normal Relay Shell CLI behind cached
+Caddy 2.11.9 on both CPython 3.12.14 and 3.14.10, with AnyIO 4.17.0 and
+MCP/mcp-types 2.4.1. The 3.14 listener runs the actual unpublished wheel;
+the 3.12 listener uses the matching qualified source and package profile.
+The shipped edge routing is retained. Only fixture listener, private CA,
+administration and log destinations differ; no system trust root is installed.
+No SDK or Codex client patch is used.
+
+The probes run in isolated network and PID namespaces and trace connection
+operations without recording payload bytes. They attempt no non-loopback
+connection. Checks cover an unauthenticated 401; stateless modern discovery;
+bounded deep-JSON rejection with its request ID before tool dispatch; abrupt
+TLS transport loss killing the owned command and recording cancellation; and
+reuse of the single execution slot. Legacy checks refuse a second grant for the
+same client ID, reject duplicate session headers, accept only the owner's
+cancellation, delete the session and refuse its reuse. Audit outcomes match the
+calls, output bodies remain absent, and synthetic bearer tokens, protocol
+session IDs and OAuth state remain absent from the checked logs. Both owned
+servers exit normally and no synthetic command survives cleanup.
+
+An initial orderly TLS shutdown probe raised
+`APPLICATION_DATA_AFTER_CLOSE_NOTIFY` in the client's shutdown wait. The server
+recorded cancellation and Caddy recorded status 499 after about 29 ms; the command
+did not time out. The partial probe is retained, not counted as a complete pass.
+The complete successful runs qualify abrupt transport loss and an explicit
+cancellation notification, not every client's TLS-close behavior. Retain bounded tool timeouts and qualify
+the actual operator client separately (A24-R9). Public TLS, live recovery,
+SPIFFE issuers and a new Ubuntu deployment remain unqualified by these checks.
+
+The eight shipped Caddy routing tests also pass on both Python versions with
+this cached binary. The Python 3.14 masked-getpass case passes under both
+qualified interpreters once its executable is on PATH. Those nine cases were
+skipped by each ordinary local suite; they are separately executed here, not
+retroactively counted as passes in the original suite receipts. The dedicated
+SBOM integration separately covers another original skip. Privilege and other
+missing-program skips remain visible.
+
+The maintainer advisory recheck has no new fix metadata. The PathLike advisory's
+JSON and HTML still list affected versions through 4.16.0 and no patched version;
+its update timestamp precedes the 4.17.0 release. The newer release/source and
+bounded behavior evidence identify the fix, while the advisory metadata stays
+stale. The socket advisory still returns HTTP 404 through both public HTML and
+the maintainer API. Unverified: its complete affected-version range. Preserve
+the release-review hold rather than clearing it from a blank package feed.
+
+This follow-up changes documentation only. Runtime source, dependency pins,
+CI/helper behavior, v0.8.0 and separate SDK/Codex patches are unchanged. Rebuild
+the unpublished source archive and regenerate its A24-D15 receipt, censuses and
+JSON/XML import evidence after these documentation changes; older source hashes
+cannot attest the new archive. Public adoption still needs its own revision
+checks and authority.
+
+## Review readiness · 2026-12-30
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+[#353](https://github.com/rmednitzer/relay-shell/pull/353) tracks the dependency
+and artifact-delivery updates, their exact-revision checks and adoption status.
+Merge, package publication and production deployment require separate authority.
+The local records above remain dated evidence; their private logs, synthetic
+stores and diagnostic harnesses are not PR contents.
+
+The socket advisory hold now has direct implementation evidence. The exact
+4.16.0 and 4.17.0 socket source files installed from the locked wheels match
+their maintainer tags. A bounded Linux fixture distinguishes the old and new
+mode-setting behavior on Python 3.12 and 3.14: 4.17.0 preserves the unrelated
+fixture's mode and closes the owned socket when the operation cannot complete
+safely. The normal listener-mode checks also pass. The reviewed Relay and
+installed server dependency closure has no caller of those AnyIO mode-setting
+UNIX listener/datagram APIs outside AnyIO itself. This is a scoped source review,
+not a claim about every optional helper or an observed deployed instance.
+
+Together with the official 4.17.0 release and PathLike checks, this supports
+reviewing the upgrade without waiting for package-feed metadata to catch up.
+Unverified: the complete socket advisory affected-version range; its maintainer
+HTML and API still return 404. The PathLike advisory still has a null patched
+version. Preserve both facts in the actual-revision release review, and retain
+the release hold until the maintainer evidence is sufficient. A passing PR does
+not itself clear that hold. No advisory is suppressed or scan weakened.
+
+Routine Renovate updates have a three-day release-age status; the repository
+also defines its separate security-alert exception. This review does not enable
+automatic merging or change that policy. All required checks, signed commits,
+fresh base and resolved threads still apply. The existing main-only Pages job
+does not deploy from a topic PR. v0.8.0, its tag/assets and separate SDK/Codex
+work remain unchanged. Qualify privileged Ubuntu runners and hosted artifact
+transfer on the actual PR revision before adopting the CI draft.
+
+The first hosted run found two integration gaps: the rehearsal controller did
+not model the release artifact/helper handoff, and a post-test source build
+included a compressed Hypothesis cache. The follow-up supplies the exact
+built distributions and trusted helper, checks and retains the complete nine-file
+set, and keeps generated caches outside CI builds. Cache storage is set on the
+test step, where the Actions `runner` context is available. The archive regression also
+checks cache exclusion for local builds. Required checks and the nested-archive
+rejection remain intact. The PR records results on the corrected revision;
+all required checks must pass before adoption.

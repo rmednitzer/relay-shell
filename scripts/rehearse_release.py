@@ -52,6 +52,48 @@ def inventory(root: Path) -> dict[str, str]:
     }
 
 
+def prepare_sbom(checkout: Path, tooling: Path, env: dict[str, str]) -> bool:
+    """Model the release caller's artifact handoff without a GitHub download."""
+    shutil.copytree(checkout / "dist", checkout / ".sbom-dist")
+    helper = checkout / "scripts/sbom_profiles.py"
+    if helper.is_file():
+        shutil.copy2(helper, tooling / helper.name)
+    sbom_env = {**env, "DISTRIBUTIONS_ARTIFACT": "rehearsal-built-distributions"}
+    workflow_step(
+        "sbom.yml",
+        "sbom",
+        "Install runtime dependencies and the hash-locked SBOM tool",
+        checkout,
+        sbom_env,
+    )
+    workflow_step("sbom.yml", "sbom", "Generate CycloneDX SBOM", checkout, sbom_env)
+    if (checkout / ".sbom-builder").exists():
+        raise ValueError("rehearsal rebuilt the supplied release distributions")
+    for path in (checkout / "dist").iterdir():
+        if digest(path) != digest(checkout / ".sbom-dist" / path.name):
+            raise ValueError("rehearsal SBOM inputs differ from release build")
+    return (checkout / "requirements/runtime-py3.14.txt").is_file()
+
+
+def sbom_files(checkout: Path, version: str) -> list[Path]:
+    """Retain the complete opted-in set, or the explicit historical pair."""
+    suffixes = ["cdx.json", "cdx.xml"]
+    if (checkout / "scripts/sbom_profiles.py").is_file():
+        suffixes += [
+            "wheel.cdx.json",
+            "wheel.cdx.xml",
+            "source.cdx.json",
+            "source.cdx.xml",
+            "wheel.files.json",
+            "source.files.json",
+            "sbom-receipt.json",
+        ]
+    paths = [checkout / f"relay-shell-v{version}.{suffix}" for suffix in suffixes]
+    if set(checkout.glob(f"relay-shell-v{version}.*")) != set(paths):
+        raise ValueError("rehearsal SBOM output set is incomplete or unexpected")
+    return paths
+
+
 def rehearse(python: str, output: Path) -> None:
     if output.exists():
         raise ValueError("output must be a new directory")
@@ -100,14 +142,7 @@ def rehearse(python: str, output: Path) -> None:
             "Check distributions",
         ):
             workflow_step("release.yml", "build", name, checkout, env)
-        workflow_step(
-            "sbom.yml",
-            "sbom",
-            "Install runtime dependencies and the hash-locked SBOM tool",
-            checkout,
-            env,
-        )
-        workflow_step("sbom.yml", "sbom", "Generate CycloneDX SBOM", checkout, env)
+        build_artifacts_reused = prepare_sbom(checkout, tooling, env)
 
         runtime = checkout / ".sbom-venv"
         sbom_path = checkout / f"relay-shell-v{version}.cdx.json"
@@ -118,8 +153,6 @@ def rehearse(python: str, output: Path) -> None:
             item["version"] for item in sbom["components"] if item["name"].lower() == "pip"
         ]
         environments = [work / "release-env", runtime, checkout / ".sbom-tool"]
-        if (checkout / "requirements/runtime-py3.14.txt").is_file():
-            environments.append(checkout / ".sbom-builder")
         for root in environments:
             installed = subprocess.check_output(
                 [
@@ -179,7 +212,7 @@ def rehearse(python: str, output: Path) -> None:
         if len(artifacts) != 2 or sum(p.suffix == ".whl" for p in artifacts) != 1:
             raise ValueError("expected exactly one wheel and one source distribution")
         output.mkdir(parents=True)
-        files = [*artifacts, sbom_path, checkout / f"relay-shell-v{version}.cdx.xml"]
+        files = [*artifacts, *sbom_files(checkout, version)]
         receipt = {
             "source_commit": source,
             "python": target_version,
@@ -191,6 +224,7 @@ def rehearse(python: str, output: Path) -> None:
             "complete_restore_identical": True,
             "restored_dependency_check": "passed",
             "restored_application_import": "passed",
+            "release_build_artifacts_reused": build_artifacts_reused,
             "scope": (
                 "disposable package environments; no tag admission, signing, "
                 "publication or service deployment"

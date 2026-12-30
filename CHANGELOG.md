@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Qualify AnyIO 4.17.0 and MCP 2.4.1 with the required matching
+  `mcp-types` 2.4.1. Raise the supported floors and refresh all four runtime
+  and development locks without other version changes. AnyIO fixes PathLike
+  process launch and worker cancellation; MCP bounds modern JSON decoding,
+  elicitation lists and formatted SDK logs. Keep the AnyIO launch guard and
+  independent maintainer-advisory review (A24-D17/D16). Not in v0.8.0.
+
 - Require HTTPX2 2.18.4 and update its matching HTTPCore2 in both locked
   profiles. This fixes [GHSA-7px4-cqxm-cg2p](https://github.com/pydantic/httpx2/security/advisories/GHSA-7px4-cqxm-cg2p),
   which affects response text decoding in the dependency. The source-qualified
@@ -16,16 +23,47 @@ All notable changes to this project are documented here. The format follows
 
 ### Tests
 
+- Rehearse the release-to-SBOM handoff with the exact wheel and source archive
+  already built, stage the trusted helper and retain all nine SBOM outputs.
+  Reject missing or unexpected outputs instead of rebuilding release inputs.
+  Keep generated Hypothesis caches outside CI's checkout and exclude them from
+  local source builds; verify this with a compressed cache fixture.
+
+- Record private qualification of the real Relay Shell CLI behind Caddy 2.11.9
+  with the updated dependency profiles: abrupt transport loss, modern parsing,
+  legacy grant isolation/cancellation, header rejection, audit/log protection
+  and normal cleanup. Exercise the cached edge routing and masked-getpass cases
+  that the ordinary local suites skipped. Operator clients remain separate.
+
+- Exercise native worker cancellation, bounded modern HTTP errors and request
+  identity, elicitation-list boundaries and SDK logging with synthetic data.
+  Reconcile A24-D15's artifact-bound inventories against the updated locks;
+  prior SBOM evidence does not qualify changed package bytes.
+
 - Check CR/LF Enter equivalence in declared terminal fields, while retaining
   key and command visibility checks for ambiguous input. Add regressions for
   literal carriage returns in scripts. Production redaction is unchanged.
 
 ### Documentation
 
+- Record private A24-D15 remediation: reviewed creator declarations, actual
+  compilation time, separate wheel/source delivery profiles and maintained
+  reference-reader tests. Distinguish declared dependency coverage from unknown
+  helper/host dependencies. Keep the tool outside project dependencies and CI.
+
 - Clarify client/proxy acceptance checks and the separate deployment and
   command rollback decisions. Update the docs UI source-request status.
 
 ### Changed
+
+- Adopt A24-D15 CI validation for future releases: use the exact release build
+  artifacts for delivery SBOMs and censuses, retain creator/time and explicit coverage assertions, and
+  gate PyPI publication on SBOM checks and attestation. Keep historical release
+  assets unchanged and the reference reader outside CI dependencies.
+
+- Include NOTICE with LICENSE in future wheels. Attribute the source-only
+  Zensical template override and retain its MIT notice. Add an actual archive
+  build regression for notice delivery (A24-D15). Published v0.8.0 is unchanged.
 
 - Generate future release SBOMs as CycloneDX 1.7 JSON and XML (ECMA-424,
   second edition) using the existing locked tooling. Preserve published

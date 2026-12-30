@@ -20,7 +20,7 @@ step that made the decision.
 <div class="rs-flow" markdown>
 
 - **Client call.** An MCP client sends a tool call over `stdio`, or over streamable HTTP
-  behind a TLS and CIDR proxy, with optional OAuth 2.1. `MCPServer` (`mcp>=2.4.0,<3`) passes
+  behind a TLS and CIDR proxy, with optional OAuth 2.1. `MCPServer` (`mcp>=2.4.1,<3`) passes
   it to `Relay.run`.
 
 - **1. [Identify](#1-identify).** Take the request and client ids. Prepare the redacted copy of
