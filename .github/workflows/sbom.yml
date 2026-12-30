@@ -1,13 +1,15 @@
 name: sbom
 
-# Generates a CycloneDX SBOM (JSON + XML) of the package's RUNTIME environment
+# Generates a CycloneDX runtime inventory plus opted-in wheel/source delivery SBOMs
 # for a release tag. Two jobs keep the privileges away from the package installs
 # (A14-D7):
 #
 #   sbom     - read-only token. Verifies the signed tag, builds a clean venv with
 #              pinned pip and the runtime dependencies (complete hashed profile for current
 #              tags, legacy direct constraints for historical tags), runs hash-locked
-#              cyclonedx-bom from a separate venv against it, and uploads the files as an artifact.
+#              cyclonedx-bom from a separate venv against it, validates delivery
+#              profiles and uploads the files as an artifact. Release calls use
+#              the exact build-job distributions; manual recovery builds locally.
 #   attest   - OIDC + attestations. Installs nothing: downloads the artifact and
 #              attests it.
 #
@@ -31,6 +33,11 @@ on:
       tag:
         description: "Verified release tag (passed by release.yml)"
         required: true
+        type: string
+      distributions-artifact:
+        description: "Exact wheel and source artifact from the verified release build"
+        required: false
+        default: ""
         type: string
   workflow_dispatch:
     inputs:
@@ -67,6 +74,13 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Download the verified release distributions
+        if: inputs.distributions-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: ${{ inputs.distributions-artifact }}
+          path: .sbom-dist/
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
@@ -132,18 +146,26 @@ jobs:
           test -s "$RUNNER_TEMP/requirements-bootstrap.txt"
           test -s "$RUNNER_TEMP/requirements-sbom.txt"
           test -s "$RUNNER_TEMP/requirements-build.txt"
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPO}/contents/scripts/sbom_profiles.py?ref=${WORKFLOW_SHA}" \
+            > "$RUNNER_TEMP/sbom_profiles.py"
+          test -s "$RUNNER_TEMP/sbom_profiles.py"
 
       - name: Install runtime dependencies and the hash-locked SBOM tool
+        env:
+          DISTRIBUTIONS_ARTIFACT: ${{ inputs.distributions-artifact }}
         run: |
           # CycloneDX includes pip. Replace the runner's seed in every venv,
           # including the runtime on historical tags, before other installs.
           python -m venv .sbom-venv
           .sbom-venv/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
           if [ -r requirements/runtime-py3.14.txt ]; then
-            python -m venv .sbom-builder
-            .sbom-builder/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
-            .sbom-builder/bin/python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
-            .sbom-builder/bin/python -m build --wheel --no-isolation --outdir .sbom-dist
+            if [ -z "$DISTRIBUTIONS_ARTIFACT" ]; then
+              python -m venv .sbom-builder
+              .sbom-builder/bin/python -m pip install --only-binary=:all: --no-deps --force-reinstall --require-hashes -r "$RUNNER_TEMP/requirements-bootstrap.txt"
+              .sbom-builder/bin/python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/requirements-build.txt"
+              .sbom-builder/bin/python -m build --no-isolation --outdir .sbom-dist
+            fi
             .sbom-venv/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements/runtime-py3.14.txt
             .sbom-venv/bin/python -m pip install --no-index --no-deps .sbom-dist/*.whl
           else
@@ -371,7 +393,19 @@ jobs:
               if validator.validate_str(Path(path).read_text(encoding="utf-8")) is not None:
                   raise SystemExit("SBOM_SCHEMA_REFUSED")
           VALIDATE
-          mv -- "$OUT_JSON" "$OUT_XML" .
+          if [ -f scripts/sbom_profiles.py ]; then
+            # New source trees opt into artifact-bound delivery profiles. Older
+            # signed trees retain their historical two-file inventory path.
+            profiles=$(mktemp -d "$RUNNER_TEMP/sbom-profiles.XXXXXXXX")
+            .sbom-tool/bin/python -I "$RUNNER_TEMP/sbom_profiles.py" \
+              --runtime-json "$OUT_JSON" --runtime-python .sbom-venv/bin/python \
+              --runtime-lock requirements/runtime-py3.14.txt \
+              --build-lock "$RUNNER_TEMP/requirements-build.txt" \
+              --dist-dir .sbom-dist --output-dir "$profiles" --tag "$TAG_NAME"
+            mv -- "$profiles"/relay-shell-"${TAG_NAME}"* .
+          else
+            mv -- "$OUT_JSON" "$OUT_XML" .
+          fi
 
       - name: Upload SBOM as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
@@ -380,6 +414,10 @@ jobs:
           path: |
             relay-shell-${{ steps.tag.outputs.name }}.cdx.json
             relay-shell-${{ steps.tag.outputs.name }}.cdx.xml
+            relay-shell-${{ steps.tag.outputs.name }}.*.cdx.json
+            relay-shell-${{ steps.tag.outputs.name }}.*.cdx.xml
+            relay-shell-${{ steps.tag.outputs.name }}.*.files.json
+            relay-shell-${{ steps.tag.outputs.name }}.sbom-receipt.json
           if-no-files-found: error
           retention-days: 90
 
@@ -412,3 +450,7 @@ jobs:
           subject-path: |
             sbom/relay-shell-${{ needs.sbom.outputs.tag }}.cdx.json
             sbom/relay-shell-${{ needs.sbom.outputs.tag }}.cdx.xml
+            sbom/relay-shell-${{ needs.sbom.outputs.tag }}.*.cdx.json
+            sbom/relay-shell-${{ needs.sbom.outputs.tag }}.*.cdx.xml
+            sbom/relay-shell-${{ needs.sbom.outputs.tag }}.*.files.json
+            sbom/relay-shell-${{ needs.sbom.outputs.tag }}.sbom-receipt.json

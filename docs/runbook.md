@@ -1245,6 +1245,101 @@ a remaining checkout path or a failed schema check stops the job before upload.
 Rebuild from the verified source after fixing the cause. Never edit an attested
 file in place. Check the published distribution's own provenance separately.
 
+#### Offline importer and content qualification
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+The [local follow-up](release-trust.md#local-importer-and-content-follow-up-2026-12-29)
+records the maintained private reference build, bounded delivery profiles and
+remaining adoption limits. Requalify the actual consumer build before adopting
+future release SBOMs.
+Use reviewed, pinned tools in a disposable offline environment without operator
+credentials or private workspaces. The local reference uses CLI 0.33.1 source with
+.NET 10.0.16 and an XML dependency update, labeled as a private build. Preserve
+its source patch, lock, runtime configuration, advisory check and binary hashes.
+It is not a new project dependency or an official upstream release.
+
+For a qualified reader exposing the tested CycloneDX CLI interface, validate
+the exact version and write conversions to new scratch files:
+
+```bash
+cyclonedx --version
+cyclonedx validate --input-file candidate.cdx.json --input-format json --input-version v1_7 --fail-on-errors
+cyclonedx validate --input-file candidate.cdx.xml --input-format xml --input-version v1_7 --fail-on-errors
+cyclonedx convert --input-file candidate.cdx.json --input-format json --output-format xml --output-version v1_7 --output-file scratch/converted.cdx.xml
+```
+
+Validate the output too. Compare populated fields, graph nodes/edges, hashes,
+license terms, creator/time fields and BSI properties. Account explicitly for
+the optional schema locator and empty defaults; do not normalize away lost
+populated values or duplicate entries. Check graph closure independently of
+schema validation, then assess delivery scope and completeness separately.
+Verify attestations against the original downloaded bytes. A converted file
+does not inherit their byte-bound verification.
+
+For delivery qualification, build new candidates without replacing release
+assets. Census all regular files; check mandatory executable/archive coverage,
+member hashes and actual delivered LICENSE/NOTICE bytes. Keep any adapted
+source template and its MIT notice together. Record all component creators from
+reviewed declarations and an actual SBOM compilation event. Reassess notices
+and attribution after file or upstream changes; do not reuse an old conclusion
+for changed bytes.
+
+Check active wheel requirements against the selected lock, identify the actual
+CPython profile and source build backend, and distinguish them from shipped
+files. Preserve an explicit unknown dependency assertion for unqualified
+helpers or dynamic programs. Complete assembly coverage and a closed declared
+package graph do not establish complete host/runtime coverage. Retest a missing
+file, changed hash/license/creator, omitted external dependency and unjustified
+completeness as failure cases. Keep the 33-distribution inventory's original
+artifact binding separate from newly generated delivery SBOMs.
+
+#### Delivery profiles in the CI draft
+
+<span class="rs-unreleased">Not in v0.8.0</span>
+
+The [local CI draft](release-trust.md#local-ci-adoption-draft) uses the release
+build artifact directly. Do not rebuild its wheel and describe the second build
+as the published one. Run `tests/test_sbom_profiles.py` with the locked SBOM tool,
+a clean no-extra runtime and the exact distribution directory. The dedicated
+Python 3.14 CI step sets `RELAY_SBOM_TOOL_PYTHON`, `RELAY_SBOM_RUNTIME_PYTHON` and
+`RELAY_SBOM_DISTRIBUTIONS`; a partial or invalid configuration must fail. Without
+these variables the normal suite reports the locked-tool integration as skipped;
+the dedicated step must execute it successfully.
+
+Expect the runtime pair, two delivery pairs, two file censuses and one receipt
+for an opted-in source tree. Verify all eight output digests in the receipt and
+both artifact digests. Check that the signed source, release build artifact,
+runtime wheel reference and receipt agree before approving publication. The
+separate attestation job covers the nine new bytes; conversion cannot inherit
+an older file's attestation. Keep the existing two-file historical path for
+source trees that predate the helper, and never replace published v0.8.0 assets.
+
+After a runtime lock or package-floor change, rebuild the unpublished candidate,
+install that exact wheel with the matching runtime lock and regenerate all nine
+outputs. Recheck declared creators, delivered notices, archive censuses, receipt
+digests and active requirements. Repeat both schema checks and the qualified
+reader's JSON/XML imports; retain populated-value comparisons and negative
+fixtures. A previous inventory cannot qualify new package bytes. The
+[2026-12-30 dependency draft](release-trust.md#dependency-qualification-draft-2026-12-30)
+applies this procedure to AnyIO 4.17.0 and MCP/mcp-types 2.4.1. Keep the optional
+reference reader out of CI and leave released artifacts unchanged.
+
+The [local edge follow-up](release-trust.md#local-edge-follow-up-2026-12-30)
+records raw-protocol CLI/Caddy evidence on these profiles. Keep an abrupt
+transport loss distinct from an orderly TLS close notification and an explicit
+legacy cancellation request. Observe child exit, cancellation audit outcome and
+reuse of the execution slot; do not infer them from a client exception alone.
+Use only a private test CA and loopback fixtures, retain the failed probes, and
+qualify the operator's actual client separately. Such checks do not qualify
+public TLS or live recovery.
+
+If generation fails, preserve runner evidence and fix the source, metadata or
+profile mismatch. Do not remove the failed assertion or mark unknown dependencies
+complete. A PyPI publish now waits for this gate as well as package provenance.
+Re-running a failed generation uses fresh staging; publication/release recovery
+still follows the existing immutability procedure.
+
 After publication, append the verified tag/artifact evidence to
 `docs/release-trust.md` and merge it through the normal review path. Verify the
 Pages deployment job for that main revision, then inspect the public overview

@@ -9,7 +9,7 @@ description = "A highly reliable, maximally capable MCP server for complete shel
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "rmednitzer" }]
 keywords = ["mcp", "model-context-protocol", "shell", "ssh", "automation", "fleet", "relay"]
 classifiers = [
@@ -22,13 +22,13 @@ classifiers = [
   "Topic :: System :: Shells",
 ]
 dependencies = [
-  "mcp>=2.4.0,<3",
+  "mcp>=2.4.1,<3",
   "pydantic>=2.14.2,<3",
   "pydantic-settings>=2.14.2,<3",
   "asyncssh>=2.25.0,<3",
   "uvicorn>=0.34,<1",
   "starlette>=1.11.2,<2",
-  "anyio>=4.14.2,<5",
+  "anyio>=4.17.0,<5",
   # Security floors for MCP dependencies when installing the wheel without a lock.
   "httpx2>=2.18.4,<3",
   "PyJWT>=2.15.0,<3",

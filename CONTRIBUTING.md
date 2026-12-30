@@ -109,6 +109,20 @@ the upstream tag and hook manifest before accepting a new ID from
 development profiles. The hook revision alone does not pin every tool
 its installer can fetch.
 
+### Distribution notices
+
+Retain LICENSE and NOTICE in both package forms. For adapted third-party files,
+retain their attribution and applicable notice beside the delivered source.
+`tests/test_distribution_licenses.py` builds and inspects the actual wheel and
+source archive; run it after changing package inclusion or notices. Keep source
+files and wheel-only contents distinct when recording distribution licenses.
+
+The SBOM delivery helper belongs to the separate `requirements-sbom.txt`
+environment. Its archive/metadata policy tests use the development profile;
+the dedicated Python 3.14 CI step runs the normal generation integration with
+locked tool/runtime environments. Keep those tools out of the relay runtime.
+Do not replace an unknown dependency assertion with a serializer's empty leaf.
+
 ### Documentation build
 
 Documentation validation runs on every PR and is required by the CI aggregate.

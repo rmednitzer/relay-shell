@@ -1,7 +1,7 @@
 # Relay Shell
 
 v0.8.0 · Python 3.12 / 3.14 · transports `stdio` and `streamable-http` · MCP SDK
-`mcp>=2.4.0,<3` · Apache-2.0
+`mcp>=2.4.1,<3` · Apache-2.0
 
 [Documentation](https://rmednitzer.github.io/relay-shell/) ·
 [Get started](https://rmednitzer.github.io/relay-shell/getting-started/) ·
@@ -11,6 +11,9 @@ This README describes `main`. For a released installation use the
 [v0.8.0 guides](https://github.com/rmednitzer/relay-shell/tree/v0.8.0/docs).
 Before upgrading, compare the [v0.8.0 changes](CHANGELOG.md#080---2026-12-29)
 and the [dependency review](docs/release-trust.md#dependency-review-2026-12-29).
+The unreleased dependency update uses AnyIO 4.17.0 and MCP 2.4.1; see its
+[local qualification](docs/release-trust.md#dependency-qualification-draft-2026-12-30).
+These updates are not in v0.8.0.
 
 `relay-shell` gives an authorized [Model Context Protocol](https://modelcontextprotocol.io)
 client a shell on hosts you administer. It runs local commands and scripts, keeps
@@ -280,7 +283,7 @@ Besides the audit record, notices and bounds above:
 | Host OS | Ubuntu 24.04 / 26.04 LTS | 24.04 uses Python 3.12; 26.04 uses Python 3.14. Both run full tests and installer/recovery rehearsals. macOS is development-only. |
 | Windows | SSH target only | Over OpenSSH with PowerShell 7; not supported as a host (no PTY contract, no systemd). |
 | Transports | `stdio`, `streamable-http` | stdio is the default; HTTP binds loopback and needs a TLS edge. |
-| MCP SDK | `mcp>=2.4.0,<3` (pinned 2.4.0) | Public clients need 2.4.0 or later to revoke tokens without a client secret. Revalidate each SDK update. |
+| MCP SDK | `mcp>=2.4.1,<3` (pinned 2.4.1 in the unreleased update) | Public-client revocation is retained. The update also bounds modern JSON decoding and SDK log formatting. Revalidate each SDK update. |
 | SSH library | `asyncssh>=2.25.0,<3` (pinned 2.25.0) | Native async; no shell-out to the system `ssh` (only `ssh_keyscan` runs `ssh-keyscan`). |
 
 ## Development
@@ -305,4 +308,7 @@ the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+Project code is Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+The source-only Zensical template override additionally retains its upstream
+MIT notice at `docs/.overrides/LICENSE`. The wheel does not ship that override.
+The notice-delivery correction is not in v0.8.0.

@@ -447,3 +447,36 @@ Execution belongs in a disposable non-publishing runner with the existing
 guard, read-only token and disabled caches. The release rehearsal must
 require both fixture results. This does not qualify public TLS, real
 operator clients, power loss or automatic rollback.
+
+## SBOM delivery validation draft · 2026-12-29
+
+A24-D15's local CI draft applies this ADR's matching-source method to the locked
+CycloneDX tooling, not to the separate MCP SDK/Codex work. Python model 11.14.0
+omits compositions and adds empty dependency leaves during serialization. The
+adapter retains those structures and compares populated values after reading
+actual XML. The ordinary released-schema check remains independent.
+
+L-SBOM is a false inventory or release claim. H-SBOM is attesting a rebuilt wheel
+as the delivered one, or presenting missing dependency evidence as completeness.
+SC-SBOM binds the receipt to the release build job's exact artifacts and keeps
+unknown assertions explicit. The package publisher waits for the SBOM gate;
+OIDC and package installs stay in separate jobs. Negative fixtures must stop
+before upload names exist. A changed input or tool invalidates earlier evidence.
+The private draft does not qualify every host/helper or claim BSI conformance.
+
+## Dependency and SBOM requalification draft · 2026-12-30
+
+AnyIO 4.17.0 and MCP/mcp-types 2.4.1 change the inputs of the A24-D15 draft.
+Prior receipts remain historical evidence, not proof for these bytes.
+Matching-source review, supported-interpreter suites and bounded cancellation,
+parser and logging tests precede new artifact-bound inventory checks. Fresh
+wheel/source censuses, creators, licenses, active requirements and independent
+JSON/XML imports must refer to the same candidate artifacts. Preserve the
+adapter's populated-value comparison and unknown dependency assertions.
+No reader, SDK or Codex source patch enters the relay project.
+
+L-SBOM and H-SBOM remain unchanged. A stale dependency receipt cannot authorize
+publication. SC-SBOM requires fresh hashes and a changed installed-wheel
+reference to fail before outputs are staged. Local qualification does not
+replace Ubuntu runner/recovery checks, hosted artifact transfer, attestation
+or deployment gates. See the [dated evidence and limits](../release-trust.md#dependency-qualification-draft-2026-12-30).
