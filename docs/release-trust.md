@@ -629,7 +629,9 @@ checks and authority.
 
 <span class="rs-unreleased">Not in v0.8.0</span>
 
-The dependency and artifact-delivery updates are ready for a review PR.
+The dependency and artifact-delivery updates are under review in
+[#353](https://github.com/rmednitzer/relay-shell/pull/353), pending all
+actual-revision checks.
 That assessment is separate from permission to publish a package or accept a
 production deployment. The local records above remain dated evidence; their
 private logs, synthetic stores and diagnostic harnesses are not PR contents.
@@ -659,3 +661,11 @@ fresh base and resolved threads still apply. The existing main-only Pages job
 does not deploy from a topic PR. v0.8.0, its tag/assets and separate SDK/Codex
 work remain unchanged. Qualify privileged Ubuntu runners and hosted artifact
 transfer on the actual PR revision before adopting the CI draft.
+
+The first hosted run found two integration gaps: the rehearsal controller did
+not model the release artifact/helper handoff, and a post-test source build
+included a compressed Hypothesis cache. The follow-up supplies the exact
+built distributions and trusted helper, checks and retains the complete nine-file
+set, and keeps generated caches outside CI builds. The archive regression also
+checks cache exclusion for local builds. Required checks and the nested-archive
+rejection remain intact; adoption awaits the corrected revision's results.
