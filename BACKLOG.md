@@ -88,12 +88,6 @@ heuristic classification. They are in [`SECURITY.md`](SECURITY.md) and ADRs
 Newest first. On 2026-12-24 pull request numbers were added, and statements that no longer held
 were updated.
 
-### 2026-12-30 dependency qualification
-
-| ID | Area | Finding | Resolution |
-|----|------|---------|------------|
-| A24-D17 | Dependencies | AnyIO 4.16.0 has an affected PathLike launch form; direct process-launch guards do not inspect indirect callers. | [#344](https://github.com/rmednitzer/relay-shell/pull/344) added the direct guards. [#353](https://github.com/rmednitzer/relay-shell/pull/353) adopted qualified 4.17.0 with matching-source and behavior checks. The [owner’s dated disposition](docs/release-trust.md#owner-release-disposition-2026-12-30) accepts the remaining metadata uncertainty for this upgrade. Keep both guards and review indirect callers on future bumps. Upstream monitoring remains A24-D16; no blanket exception or deployed-exposure claim. |
-
 ### 2026-12-29 repository controls
 
 | ID | Area | Finding | Resolution |
@@ -132,6 +126,7 @@ v0.7.0 for A24-D1. The table also records the 2026-12-28 follow-up.
 
 | ID | Area | Finding | Resolution |
 |----|------|---------|------------|
+| A24-D17 | Dependencies | LOW. AnyIO 4.16.0 has an affected PathLike launch form; direct process-launch guards do not inspect indirect callers `[R]`. | [#344](https://github.com/rmednitzer/relay-shell/pull/344) added the direct guards. [#353](https://github.com/rmednitzer/relay-shell/pull/353) adopted qualified 4.17.0 with matching-source and behavior checks. The [owner’s dated disposition](docs/release-trust.md#owner-release-disposition-2026-12-30) accepts the remaining metadata uncertainty for this upgrade. Keep both guards and review indirect callers on future bumps. Upstream monitoring remains A24-D16; no blanket exception or deployed-exposure claim. |
 | A24-S5 | SFTP | MEDIUM. The transfer `timeout` does not cover opening the SFTP channel. A connection lost during a transfer is reported as an error, not as an unknown outcome `[V]`. | SFTP setup and copying share one timeout. A connection loss during copying is an unknown outcome ([ADR 0018](docs/adr/0018-failure-output-and-unknown-outcomes.md#transfers-and-late-replies-2026-12-27)). Tests in `tests/test_ssh_channels.py` and `tests/test_sshpool_unit.py`. [#344](https://github.com/rmednitzer/relay-shell/pull/344) |
 | A24-S10 | SSH | LOW. If the server closes the channel after it received a command but before it answered, the call reports a refused session. The command may have run, so ADR 0018 asks for an unknown outcome `[V]`. | Track channel loss during a command or PTY request. Distinguish it from an explicit refusal without replaying the request. Covered by `tests/test_ssh_channels.py`. [#344](https://github.com/rmednitzer/relay-shell/pull/344) |
 | A24-R2 | Runner | MEDIUM. A background process that outlives its shell also survives a timeout, a cancel and a signal sent with `session_kill` `[V]`. | The relay signals the original process group after the leader exits ([ADR 0012](docs/adr/0012-cancel-safe-session-teardown.md#local-signals-after-the-shell-exits-2026-12-27)). `tests/test_http_cancel.py` covers a disconnect, a timeout and a signal without closing the PTY. [#344](https://github.com/rmednitzer/relay-shell/pull/344) |
