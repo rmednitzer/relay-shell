@@ -1411,8 +1411,9 @@ the rehearsal. Historical checkouts without delivery profiles retain the
 explicit runtime JSON/XML pair.
 The receipt's `bootstrap_pip` records the pip version checked in the build
 and SBOM environments against the generated inventory.
-The release workflow keeps Hypothesis storage under the runner temporary directory
-so its pre-build test run cannot add generated caches to the source distribution.
+The release and CI workflows keep Hypothesis storage under the runner temporary
+directory so pre-build test runs cannot add generated caches to the source
+distribution. The source build also excludes the local `.hypothesis/` cache.
 The normal two-profile Ubuntu/Python CI matrix runs the full test suite; the rehearsal does
 not run it again. Package and actual installer/recovery rehearsals run on both
 Ubuntu 24.04 and 26.04, using each host's native Python for the installed runtime. The

@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
 - Rehearse the release-to-SBOM handoff with the exact wheel and source archive
   already built, stage the trusted helper and retain all nine SBOM outputs.
   Reject missing or unexpected outputs instead of rebuilding release inputs.
+  Keep generated Hypothesis caches outside CI's checkout and exclude them from
+  local source builds; verify this with a compressed cache fixture.
 
 - Record private qualification of the real Relay Shell CLI behind Caddy 2.11.9
   with the updated dependency profiles: abrupt transport loss, modern parsing,

@@ -36,6 +36,9 @@ jobs:
             os-version: "26.04"
             python-version: "3.14"
     name: check (py${{ matrix.python-version }})
+    # Test-generated Unicode caches must not enter the later source build.
+    env:
+      HYPOTHESIS_STORAGE_DIRECTORY: ${{ runner.temp }}/ci-hypothesis
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
