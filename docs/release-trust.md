@@ -7,7 +7,7 @@ description: "How release tags are verified, the signing evidence per release, a
 The production release verifier loads authorized SSH signing keys from the
 protected main branch. Release commits must be ancestors of protected main.
 GitHub enforces tag creation and integrity rules outside the checkout.
-See the [v0.8.0 verification](#verification-update-2026-12-29-v080), the
+See the [v0.8.1 verification](#verification-update-2026-12-30-v081), the
 [dependency review](#dependency-review-2026-12-29) and the
 [current repository controls](runbook.md#release-codeql-disposition-and-merge-enforcement).
 
@@ -749,3 +749,90 @@ intact. No workflow or scanner suppression is introduced. Broader SBOM consumers
 operator clients and real deployment/recovery profiles remain open qualification
 work under the existing ADRs. SDK/Codex patches are separate. A package release
 does not deploy a running relay, and it cannot replace immutable v0.8.0 assets.
+
+
+## Verification update: 2026-12-30 — v0.8.1
+
+The annotated tag `v0.8.1` has object ID
+`e53ae7a21745ea57bf38ac3cb9260eddbb91261d` and targets main commit
+`20b96d86c6116b4cb36f795bde765852b1f4a1cb`, tree
+`e49bc4515968ef0cf8bade94a55e08815d639deb`. Its SSH signature passed
+locally against the independently fetched protected-main allowlist, with key
+fingerprint `SHA256:toiPb4c4HuVxGNLbPkfHOnRDO5k7ZvzownZfvmVQ7Lk`.
+GitHub also reported the tag signature as valid.
+
+[Preparation PR #354](https://github.com/rmednitzer/relay-shell/pull/354)
+passed all ten required checks on its final revision before its gated squash
+merge. The merged tree matched the reviewed tree. Post-merge CI passed on
+Ubuntu 24.04 / CPython 3.12.16 and Ubuntu 26.04 / CPython 3.14.11, with 97%
+branch coverage on both. The 3.14 profile also passed the locked SBOM,
+append-only rotation and privileged seccomp steps. Local complete suites on
+CPython 3.12.14 and 3.14.10 each passed 6,051 tests, with 29 skips and 21 fuzz
+tests deselected by the default selection. Those skips are not counted as passes.
+
+[Release workflow 52771282760](https://github.com/rmednitzer/relay-shell/actions/runs/52771282760)
+passed tag signature, version and protected-main ancestry checks, its complete
+build test suite, distribution validation and both attestation jobs before the
+owner-authorized PyPI gate was approved. The owner used the documented,
+configured owner-only tag-creation exception. Tag update/deletion protections,
+main merge checks and the PyPI reviewer/branch policies remained intact; no
+repository protection was changed for this release.
+
+The publisher's wheel and source archive matched the independently qualified
+local builds and both hosted package rehearsals byte for byte. GitHub CLI
+2.108.0 verified all eleven output attestations with this repository, the exact
+commit and `refs/tags/v0.8.1`, the expected workflow digest and the OIDC issuer
+`https://token.actions.githubusercontent.com`. Package verification required
+`release.yml`; the nine SBOM-related files required `sbom.yml`. The verified
+certificates and provenance identified this release run on hosted runners.
+
+The release completed on 2026-12-30. The GitHub API reported
+[v0.8.1](https://github.com/rmednitzer/relay-shell/releases/tag/v0.8.1) as
+immutable with all nine assets. Downloads of both packages from PyPI and all
+nine GitHub assets matched the attested workflow outputs:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `relay_shell-0.8.1-py3-none-any.whl` | `52cbe98e4729de8558676f4775c01db2d4a868b7c10ac3322aa655fe0e8d23fb` |
+| `relay_shell-0.8.1.tar.gz` | `c4c0040a020cc95e2433a783b57363dce773e69b34ae5dd818f50787956b0a9e` |
+| `relay-shell-v0.8.1.cdx.json` | `40b82b77f2b334a079dd4d5047bcbefa4536796e0a62cd2823a7573f6ae8cc1b` |
+| `relay-shell-v0.8.1.cdx.xml` | `c45cf0657610b96bdaac6367a8aff5c0a560bc38603e4f79366f2c39912db58f` |
+| `relay-shell-v0.8.1.sbom-receipt.json` | `5539d041cb64f300523cf60f9e81c00c638210d2ce6d013f2e0195cf2b04a185` |
+| `relay-shell-v0.8.1.source.cdx.json` | `6fcb247d2aec5829810df3add95c59127d36c54e24decbce4b116b321e1c2d56` |
+| `relay-shell-v0.8.1.source.cdx.xml` | `ccefae48d9946aa3ef03ebc7c6e4f19c16e2dbb4efd6576f1d4f295e631c0521` |
+| `relay-shell-v0.8.1.source.files.json` | `ff80643361e92c3feae830aa2880db658db657a90a45c4b9099a9663a6be4b65` |
+| `relay-shell-v0.8.1.wheel.cdx.json` | `e0b2688ad26e50b77dfbe9a1b5d4626f3e3ef1427e26991b2149cb8a9b765bdf` |
+| `relay-shell-v0.8.1.wheel.cdx.xml` | `f15f352b86643639c36433a859ca75939b5d3ae421877a0ce0fd28ad062e6c36` |
+| `relay-shell-v0.8.1.wheel.files.json` | `2db55ef888c65e144e7420272c32fae9d76f269fb8f6593ff802988c11eb96ef` |
+
+Independent offline checks of these actual publisher outputs passed all six
+CycloneDX 1.7 JSON/XML schema validations, twelve content rejection cases,
+receipt/input/output hashes and complete delivery censuses: 39 wheel files
+with 28 code components, and 289 source files with 149 code components.
+The private qualified reader (CLI 0.33.1 source, .NET/XML 10.0.16) passed twelve
+validation/import commands and retained all populated values in six
+comparisons, without Internet syscalls. This is a qualified reference build,
+not an upstream released CLI or acceptance by every production importer.
+Full BSI conformance and helper/dynamic execution-dependency completeness
+remain unclaimed.
+
+Fresh, isolated installations of the downloaded PyPI wheel passed dependency
+checks, `relay-shell --version`, stdio initialization, discovery of all 22
+tools, `server_info` and a bounded local shell command on CPython 3.12.14 and
+3.14.10. Both used the matching hash-locked runtime profile and MCP 2.4.1.
+These checks do not qualify unlocked resolution, an operator client, a proxy
+profile or a live deployment/recovery target.
+
+The [owner's AnyIO disposition](#owner-release-disposition-2026-12-30) applies
+to this qualified 4.17.0 upgrade. Unverified: the linked socket advisory's full
+affected range and conditions. The PathLike advisory's patched-version field
+remains null. The dated private candidate/latest-release review retained those
+facts, the source/behavior evidence and next-review date 2026-12-31. Future
+release reviews must use v0.8.1 as the latest signed release and assess changed
+notices or inputs afresh; this is not a permanent exception.
+
+Published v0.8.0 tag, package and SBOM identities remain unchanged. Separate
+SDK/Codex patches and private verification evidence were not published. No
+running relay was deployed. Reverting source or this documentation cannot
+withdraw immutable packages, the release tag/assets or public attestations;
+recovery needs a separately reviewed new patch release or package-yank action.

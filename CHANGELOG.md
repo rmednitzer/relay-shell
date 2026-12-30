@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Documentation
+
+- Record v0.8.1 publication, signed-tag identity, package and nine SBOM asset
+  digests, provenance, independent content/importer checks and installed-entry-point
+  verification. Reconcile the backlog with the published release while retaining
+  the scoped AnyIO disposition and outstanding qualification work.
+
 ## [0.8.1] - 2026-12-30
 
 ### Security

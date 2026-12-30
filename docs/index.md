@@ -89,6 +89,8 @@ This site follows `main`. For a released installation, read the
 [guides at the v0.8.1 tag](https://github.com/rmednitzer/relay-shell/tree/v0.8.1/docs)
 and the [dependency qualification and advisory disposition](release-trust.md#owner-release-disposition-2026-12-30).
 The version string alone cannot distinguish a checkout of `main` from that release.
+The [published-output verification](release-trust.md#verification-update-2026-12-30-v081)
+records package/SBOM digests, provenance and installation checks.
 The patch delivers the qualified dependency and SBOM updates. Historical packages
 and attestations remain unchanged.
 
